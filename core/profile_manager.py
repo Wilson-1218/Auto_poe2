@@ -1,0 +1,204 @@
+"""
+設定檔管理器 (Profile Manager)
+
+負責讀取與寫入 config/profiles.json，儲存各控制器的按鍵映射。
+首次執行若檔案不存在，會自動建立含有預設映射的設定檔。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+CONFIG_DIR = Path(__file__).parent.parent / "config"
+PROFILES_PATH = CONFIG_DIR / "profiles.json"
+
+CONTROLLER_COUNT = 2
+
+# 程式內建的預設映射（僅在 profiles.json 不存在時使用）
+_DEFAULT_PROFILE: dict = {
+    "controllers": [
+        {
+            "id": 0,
+            "name": "Controller 1",
+            "bindings": [
+                {"key": "w",     "button": "D-PAD UP"},
+                {"key": "s",     "button": "D-PAD DOWN"},
+                {"key": "space", "button": "A"},
+            ],
+            # Switch Pro Controller 完整預設映射（透過 Steam / BetterJoy XInput 包裝）
+            # Switch B(底)→A, A(右)→B, Y(左)→X, X(頂)→Y
+            "physical_bindings": [
+                {"physical_button": "BTN_SOUTH",  "button": "A"},
+                {"physical_button": "BTN_EAST",   "button": "B"},
+                {"physical_button": "BTN_WEST",   "button": "X"},
+                {"physical_button": "BTN_NORTH",  "button": "Y"},
+                {"physical_button": "BTN_TL",     "button": "LB"},
+                {"physical_button": "BTN_TR",     "button": "RB"},
+                {"physical_button": "BTN_SELECT", "button": "BACK"},
+                {"physical_button": "BTN_START",  "button": "START"},
+                {"physical_button": "BTN_THUMBL", "button": "L3"},
+                {"physical_button": "BTN_THUMBR", "button": "R3"},
+                {"physical_button": "DPAD_UP",    "button": "D-PAD UP"},
+                {"physical_button": "DPAD_DOWN",  "button": "D-PAD DOWN"},
+                {"physical_button": "DPAD_LEFT",  "button": "D-PAD LEFT"},
+                {"physical_button": "DPAD_RIGHT", "button": "D-PAD RIGHT"},
+            ],
+        },
+        {
+            "id": 1,
+            "name": "Controller 2",
+            "bindings": [],
+            "physical_bindings": [],
+        },
+    ],
+    "hidhide": {
+        "cloaking_on_start": False,
+        "hidden_devices": [],
+    },
+}
+
+
+def _deep_copy(obj: dict) -> dict:
+    """透過 JSON 往返實現簡單深拷貝，避免意外修改預設值。"""
+    return json.loads(json.dumps(obj))
+
+
+class ProfileManager:
+    """
+    管理 profiles.json 的讀寫。
+
+    使用方式：
+        pm = ProfileManager()
+        pm.load()                              # 讀取（或建立）設定檔
+        bindings = pm.get_bindings(0)          # 取得 Controller 1 的綁定
+        pm.set_bindings(0, new_bindings)       # 更新並立即存檔
+    """
+
+    def __init__(self, path: Path = PROFILES_PATH) -> None:
+        self.path = path
+        self._data: dict | None = None
+
+    def load(self) -> dict:
+        """
+        讀取設定檔。若不存在則寫入預設值後返回。
+
+        Returns:
+            設定資料 dict。
+        """
+        if not self.path.exists():
+            self._data = _deep_copy(_DEFAULT_PROFILE)
+            self.save()
+            print(f"[ProfileManager] 已建立預設設定檔：{self.path}")
+        else:
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    self._data = json.load(f)
+                self._validate_and_repair()
+            except (json.JSONDecodeError, KeyError, TypeError) as e:
+                print(f"[ProfileManager] 設定檔解析失敗（{e}），使用預設值並覆寫。")
+                self._data = _deep_copy(_DEFAULT_PROFILE)
+                self.save()
+
+        return self._data
+
+    def save(self) -> None:
+        """將目前資料寫回 JSON 檔案（自動建立目錄）。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(self._data, f, indent=2, ensure_ascii=False)
+
+    @property
+    def data(self) -> dict:
+        """懶載入：首次存取時自動呼叫 load()。"""
+        if self._data is None:
+            self.load()
+        return self._data
+
+    def get_bindings(self, controller_index: int) -> list[dict]:
+        """
+        取得指定控制器的綁定清單。
+
+        Args:
+            controller_index: 控制器索引 (0-based)。
+
+        Returns:
+            綁定清單，每項格式為 {"key": str, "button": str}。
+        """
+        return self.data["controllers"][controller_index]["bindings"]
+
+    def set_bindings(self, controller_index: int, bindings: list[dict]) -> None:
+        """
+        更新指定控制器的綁定清單，並立即存檔。
+
+        Args:
+            controller_index: 控制器索引 (0-based)。
+            bindings: 新的綁定清單。
+        """
+        self.data["controllers"][controller_index]["bindings"] = bindings
+        self.save()
+        print(
+            f"[ProfileManager] Controller {controller_index + 1} "
+            f"綁定已儲存（共 {len(bindings)} 條）。"
+        )
+
+    def get_physical_bindings(self, controller_index: int) -> list[dict]:
+        """
+        取得指定控制器的實體手把映射清單。
+
+        Returns:
+            清單每項格式為 {"physical_button": str, "button": str}。
+        """
+        return self.data["controllers"][controller_index].setdefault(
+            "physical_bindings", []
+        )
+
+    def set_physical_bindings(
+        self, controller_index: int, bindings: list[dict]
+    ) -> None:
+        """更新實體手把映射清單並立即存檔。"""
+        self.data["controllers"][controller_index]["physical_bindings"] = bindings
+        self.save()
+        print(
+            f"[ProfileManager] Controller {controller_index + 1} "
+            f"實體映射已儲存（共 {len(bindings)} 條）。"
+        )
+
+    def get_hidhide_settings(self) -> dict:
+        """取得 HidHide 相關設定（若不存在則回傳預設值）。"""
+        return self.data.setdefault(
+            "hidhide",
+            {"cloaking_on_start": False, "hidden_devices": []},
+        )
+
+    def set_hidhide_settings(self, settings: dict) -> None:
+        """更新 HidHide 設定並立即存檔。"""
+        self.data["hidhide"] = settings
+        self.save()
+
+    def _validate_and_repair(self) -> None:
+        """
+        檢查 JSON 結構完整性。
+        若缺少 controllers 欄位或數量不足，補全至 CONTROLLER_COUNT 個。
+        """
+        if "controllers" not in self._data:
+            self._data = _deep_copy(_DEFAULT_PROFILE)
+            return
+
+        controllers: list = self._data["controllers"]
+        while len(controllers) < CONTROLLER_COUNT:
+            idx = len(controllers)
+            controllers.append({
+                "id": idx,
+                "name": f"Controller {idx + 1}",
+                "bindings": [],
+                "physical_bindings": [],
+            })
+        # 為舊格式的 controller 補上 physical_bindings 欄位
+        for ctrl in controllers:
+            ctrl.setdefault("physical_bindings", [])
+        # 補上 hidhide 欄位（向後相容）
+        self._data.setdefault(
+            "hidhide",
+            {"cloaking_on_start": False, "hidden_devices": []},
+        )

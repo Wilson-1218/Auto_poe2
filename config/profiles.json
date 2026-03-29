@@ -1,0 +1,99 @@
+{
+  "controllers": [
+    {
+      "id": 0,
+      "name": "Controller 1",
+      "bindings": [
+        {
+          "key": "3",
+          "button": "A"
+        }
+      ],
+      "physical_bindings": [
+        {
+          "physical_button": "BTN_SOUTH",
+          "button": "A"
+        },
+        {
+          "physical_button": "BTN_EAST",
+          "button": "B"
+        },
+        {
+          "physical_button": "BTN_WEST",
+          "button": "X"
+        },
+        {
+          "physical_button": "BTN_NORTH",
+          "button": "Y"
+        },
+        {
+          "physical_button": "BTN_TL",
+          "button": "LB"
+        },
+        {
+          "physical_button": "BTN_TR",
+          "button": "RB"
+        },
+        {
+          "physical_button": "BTN_SELECT",
+          "button": "BACK"
+        },
+        {
+          "physical_button": "BTN_START",
+          "button": "START"
+        },
+        {
+          "physical_button": "BTN_THUMBL",
+          "button": "L3"
+        },
+        {
+          "physical_button": "BTN_THUMBR",
+          "button": "R3"
+        },
+        {
+          "physical_button": "DPAD_UP",
+          "button": "D-PAD UP"
+        },
+        {
+          "physical_button": "DPAD_DOWN",
+          "button": "D-PAD DOWN"
+        },
+        {
+          "physical_button": "DPAD_LEFT",
+          "button": "D-PAD LEFT"
+        },
+        {
+          "physical_button": "DPAD_RIGHT",
+          "button": "D-PAD RIGHT"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "name": "Controller 2",
+      "bindings": [
+        {
+          "key": "1",
+          "button": "A"
+        },
+        {
+          "key": "2",
+          "button": "B"
+        },
+        {
+          "key": "up",
+          "button": "D-PAD UP"
+        },
+        {
+          "key": "4",
+          "button": "RB"
+        }
+      ],
+      "physical_bindings": []
+    }
+  ],
+  "hidhide": {
+    "cloaking_on_start": false,
+    "hidden_devices": []
+  }
+}

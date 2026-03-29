@@ -1,0 +1,15 @@
+# Python 暫存檔
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 虛擬環境 (如果你有用的話)
+venv/
+env/
+.venv/
+
+# Cursor/VSCode 設定檔
+.vscode/
+
+# 設定檔 (可選：如果你不想把個人的按鍵設定存進版本庫，可以解除這行的註解)
+# config/profiles.json
