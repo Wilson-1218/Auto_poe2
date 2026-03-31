@@ -1,338 +1,79 @@
 """
-主視窗 (AppWindow) - Phase 4：實體手把映射 + HidHide 裝置屏蔽
+主視窗 (AppWindow) - Phase 5：自動化與巨集擴展
 
 架構：
   AppWindow (CTk)
   ├── 側邊欄 (CTkFrame)
   │     ├── 啟動/停止模擬按鈕
   │     └── HidHide 裝置屏蔽區塊（開關 + 管理按鈕）
-  └── 內容區 (CTkTabview) - 控制器 1 / 控制器 2
-        └── ControllerTab
-              ├── "鍵盤映射" 子分頁   (keyboard binding 清單 + 新增)
-              └── "實體手把映射" 子分頁 (physical binding 清單 + 新增)
+  └── 內容區 (CTkTabview)
+        ├── 控制器 1 / 控制器 2 (ControllerTab)
+        │     ├── "鍵盤映射" 子分頁
+        │     └── "實體手把映射" 子分頁
+        └── 自動化 (AutomationTab)
+              ├── 載入 JSON 腳本
+              ├── 動作清單顯示
+              └── 播放 / 暫停 / 停止控制
 
 執行緒安全：
   - keyboard.hook() 和 PhysicalGamepadListener._run() 皆在各自的背景執行緒。
+  - MacroEngine 在獨立執行緒執行，透過 on_progress/on_finished/on_error 回呼 GUI。
   - 所有跨執行緒 UI 更新透過 widget.after(0, fn) 排程至主執行緒。
 """
 
 from __future__ import annotations
 
-from tkinter import messagebox
+import tkinter as tk
+from tkinter import filedialog, messagebox
 from typing import Callable
 
 import customtkinter as ctk
 import keyboard
-import re
-
+from automation.macro_engine import MacroAction, MacroEngine, MacroScript
 from core.constants import (
     BUTTON_NAME_TO_CONST,
     BUTTON_NAMES,
     PHYSICAL_BUTTON_CODES,
     PHYSICAL_BUTTON_DISPLAY,
+    PHYSICAL_DISPLAY_TO_CODE,
+    STICK_NAME_TO_AXIS,
 )
 from core.gamepad_manager import GamepadManager
-from core.hidhide_manager import HidHideManager
-from core.mapper import ButtonBinding, InputMapper
-from core.physical_gamepad import XINPUT_AVAILABLE, PhysicalGamepadListener
-from core.profile_manager import ProfileManager
+from core.hotkey_spec import (
+    PAD_COMBO_NONE_LABEL,
+    format_hotkey_display,
+    is_pad_hotkey,
+    normalize_hotkey_spec,
+    parse_pad_code,
+)
+from core.hotkey_manager import HotkeyManager
+from core.mapper import ButtonBinding, InputMapper, StickBinding
+from core.physical_gamepad import (
+    XINPUT_AVAILABLE,
+    PhysicalEvent,
+    PhysicalGamepadListener,
+)
+from core.gamepad_preset_manager import GamepadPresetManager
+from core.profile_manager import ProfileManager, FOLLOW_SLOT_COUNT
+from ui.follow_slot_panel import FollowSlotPanel
+from vision.shared_minimap_grab import SharedMinimapGrabber, capture_regions_equal
+from ui.macro_editor import MacroEditorPanel
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
 CONTROLLER_COUNT = 2
-WINDOW_WIDTH = 980
-WINDOW_HEIGHT = 660
+WINDOW_WIDTH = 1180
+WINDOW_HEIGHT = 820
 SIDEBAR_WIDTH = 230
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# HidHide 裝置管理視窗
-# ──────────────────────────────────────────────────────────────────────────────
-
-
-class DeviceManagerWindow(ctk.CTkToplevel):
-    """
-    HidHide 裝置管理視窗。
-
-    改進重點（相較原版）：
-      - 裝置清單改用 Windows Registry 直接枚舉，不再呼叫 --dev-gaming
-        （原 CLI 指令在 HidHide 1.5.x 某些環境下會掛死）
-      - 自動區分 [實體] / [虛擬 ViGEm] 裝置，並以顏色區隔
-      - Nintendo Switch（VID=057E）顯示建議提示
-      - 顯示目前 HidHide 黑名單狀態（已隱藏 = 紅底標記）
-      - 「一鍵隱藏 Switch」快捷按鈕
-    """
-
-    _PHYS_COLOR  = ("#1a5c38", "#1a4d30")   # 實體 → 深綠
-    _VIRT_COLOR  = ("gray75", "gray22")      # 虛擬 → 灰
-    _HIDDEN_BADGE_COLOR = ("#cc3333", "#992222")
-
-    def __init__(self, parent: ctk.CTk, hidhide: HidHideManager) -> None:
-        super().__init__(parent)
-        self._hidhide = hidhide
-        self.title("HidHide 裝置管理")
-        self.geometry("700x500")
-        self.resizable(True, True)
-        self.grab_set()
-        self._blacklist: list[str] = []
-        self._build_ui()
-
-    # ── UI 建構 ────────────────────────────────────────────────────────
-
-    def _build_ui(self) -> None:
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
-
-        # ── 標題列 ─────────────────────────────────────────────────
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 4))
-        header.grid_columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(
-            header, text="遊戲裝置清單",
-            font=ctk.CTkFont(size=14, weight="bold"),
-        ).grid(row=0, column=0, padx=(0, 12), sticky="w")
-
-        # 提示
-        ctk.CTkLabel(
-            header,
-            text="綠色 = 實體手把（需隱藏）｜灰色 = 虛擬 ViGEm（毋需隱藏）",
-            font=ctk.CTkFont(size=11),
-            text_color="gray55",
-        ).grid(row=0, column=1, sticky="w")
-
-        # 右側按鈕組
-        btn_row = ctk.CTkFrame(header, fg_color="transparent")
-        btn_row.grid(row=0, column=2, sticky="e")
-
-        self._auto_btn = ctk.CTkButton(
-            btn_row, text="一鍵隱藏 Switch", width=120,
-            fg_color=("#1a6644", "#134d33"),
-            hover_color=("#22884e", "#1a6644"),
-            command=self._auto_hide_switch,
-        )
-        self._auto_btn.pack(side="left", padx=4)
-
-        ctk.CTkButton(
-            btn_row, text="重新整理", width=80,
-            command=self._refresh,
-        ).pack(side="left", padx=4)
-
-        # ── 裝置捲動清單 ────────────────────────────────────────────
-        self._list_frame = ctk.CTkScrollableFrame(self, label_text="")
-        self._list_frame.grid(row=1, column=0, sticky="nsew", padx=12, pady=4)
-        self._list_frame.grid_columnconfigure(0, weight=1)
-
-        # ── 底部說明 + 關閉 ─────────────────────────────────────────
-        footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=2, column=0, sticky="ew", padx=16, pady=(4, 14))
-        footer.grid_columnconfigure(0, weight=1)
-
-        ctk.CTkLabel(
-            footer,
-            text="⚠ 隱藏/取消隱藏 需以管理員身份執行，否則操作會失敗",
-            font=ctk.CTkFont(size=11),
-            text_color=("#cc8800", "#bb7700"),
-        ).grid(row=0, column=0, sticky="w")
-
-        ctk.CTkButton(
-            footer, text="關閉", width=80,
-            command=self.destroy,
-        ).grid(row=0, column=1, padx=(8, 0))
-
-        self._refresh()
-
-    # ── 資料層 ─────────────────────────────────────────────────────────
-
-    def _refresh(self) -> None:
-        """重新枚舉裝置並刷新清單。"""
-        for w in self._list_frame.winfo_children():
-            w.destroy()
-
-        # 查詢目前黑名單（需管理員，若失敗則空列表）
-        self._blacklist = self._hidhide.get_blacklisted_devices()
-
-        devices = self._hidhide.get_gaming_devices()
-
-        if not devices:
-            ctk.CTkLabel(
-                self._list_frame,
-                text="未找到任何遊戲控制器 HID 裝置。\n請確認手把已連接。",
-                text_color="gray60",
-                justify="center",
-            ).pack(pady=20)
-            return
-
-        # 排序：實體優先，再依廠商排列
-        physical = [d for d in devices if not d["is_virtual"]]
-        virtual  = [d for d in devices if d["is_virtual"]]
-
-        # 去重虛擬裝置：每個 IG_XX 只保留一條（歷史殘留記錄太多）
-        seen_ig: set[str] = set()
-        deduped_virtual: list[dict] = []
-        for dev in virtual:
-            iid = dev["instance_id"]
-            m = re.search(r"IG_([0-9A-Fa-f]+)", iid, re.IGNORECASE)
-            ig_key = m.group(0).upper() if m else iid
-            if ig_key not in seen_ig:
-                seen_ig.add(ig_key)
-                deduped_virtual.append(dev)
-
-        if physical:
-            ctk.CTkLabel(
-                self._list_frame,
-                text=f"── 實體手把（{len(physical)} 個）──",
-                font=ctk.CTkFont(size=12, weight="bold"),
-                text_color=("#1a8a50", "#22bb66"),
-            ).pack(anchor="w", padx=8, pady=(8, 2))
-            for dev in physical:
-                self._render_device_row(dev)
-
-        if deduped_virtual:
-            ctk.CTkLabel(
-                self._list_frame,
-                text=f"── 虛擬手把 ViGEm（{len(deduped_virtual)} 個，通常無需隱藏）──",
-                font=ctk.CTkFont(size=11),
-                text_color="gray55",
-            ).pack(anchor="w", padx=8, pady=(12, 2))
-            for dev in deduped_virtual:
-                self._render_device_row(dev)
-
-    def _render_device_row(self, dev: dict) -> None:
-        name     = dev.get("name", "Unknown Device")
-        iid      = dev.get("instance_id", "")
-        vendor   = dev.get("vendor", "")
-        is_virt  = dev.get("is_virtual", False)
-        is_switch = dev.get("vendor") == "Nintendo"
-        is_hidden = any(iid.lower() == h.lower() for h in self._blacklist)
-
-        bg = self._VIRT_COLOR if is_virt else self._PHYS_COLOR
-        row = ctk.CTkFrame(self._list_frame, fg_color=bg, corner_radius=8)
-        row.pack(fill="x", padx=4, pady=3)
-        row.grid_columnconfigure(0, weight=1)
-
-        # 裝置名稱列
-        name_row = ctk.CTkFrame(row, fg_color="transparent")
-        name_row.grid(row=0, column=0, padx=10, pady=(7, 1), sticky="w")
-
-        # 廠商 badge
-        if vendor:
-            ctk.CTkLabel(
-                name_row,
-                text=f" {vendor} ",
-                font=ctk.CTkFont(size=10, weight="bold"),
-                fg_color=("gray60", "gray40"),
-                corner_radius=4,
-                text_color="white",
-            ).pack(side="left", padx=(0, 6))
-
-        # 虛擬/實體 badge
-        kind_text  = "虛擬 ViGEm" if is_virt else "實體手把"
-        kind_color = ("gray55", "gray40") if is_virt else ("#1a6644", "#134d33")
-        ctk.CTkLabel(
-            name_row, text=f" {kind_text} ",
-            font=ctk.CTkFont(size=10),
-            fg_color=kind_color, corner_radius=4, text_color="white",
-        ).pack(side="left", padx=(0, 6))
-
-        if is_switch:
-            ctk.CTkLabel(
-                name_row, text=" 🎮 Switch ",
-                font=ctk.CTkFont(size=10, weight="bold"),
-                fg_color=("#cc0000", "#991111"), corner_radius=4, text_color="white",
-            ).pack(side="left", padx=(0, 6))
-
-        if is_hidden:
-            ctk.CTkLabel(
-                name_row, text=" ● 已隱藏 ",
-                font=ctk.CTkFont(size=10, weight="bold"),
-                fg_color=self._HIDDEN_BADGE_COLOR, corner_radius=4, text_color="white",
-            ).pack(side="left", padx=(0, 6))
-
-        ctk.CTkLabel(
-            name_row, text=name,
-            font=ctk.CTkFont(size=12, weight="bold"), anchor="w",
-        ).pack(side="left")
-
-        # Instance ID（小字）
-        ctk.CTkLabel(
-            row, text=iid,
-            font=ctk.CTkFont(size=10), text_color="gray60", anchor="w",
-        ).grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
-
-        # 操作按鈕
-        btn_frame = ctk.CTkFrame(row, fg_color="transparent")
-        btn_frame.grid(row=0, column=1, rowspan=2, padx=10, pady=6)
-
-        ctk.CTkButton(
-            btn_frame, text="隱藏", width=60, height=28,
-            fg_color=("#882222", "#661111"),
-            hover_color=("#AA2222", "#881818"),
-            command=lambda i=iid: self._hide(i),
-        ).pack(side="left", padx=2)
-
-        ctk.CTkButton(
-            btn_frame, text="取消隱藏", width=80, height=28,
-            fg_color="transparent", border_width=1,
-            command=lambda i=iid: self._unhide(i),
-        ).pack(side="left", padx=2)
-
-    # ── 操作 ────────────────────────────────────────────────────────────
-
-    def _auto_hide_switch(self) -> None:
-        """
-        自動找出所有 Nintendo（VID=057E）實體裝置並一次隱藏。
-        若找不到 Switch，顯示提示訊息。
-        """
-        devices = self._hidhide.get_gaming_devices()
-        switch_devs = [
-            d for d in devices
-            if d.get("vendor") == "Nintendo" and not d.get("is_virtual")
-        ]
-        if not switch_devs:
-            messagebox.showinfo(
-                "找不到 Switch",
-                "未在裝置清單中找到 Nintendo（VID=057E）手把。\n"
-                "請確認：\n"
-                "  1. Switch Pro Controller 已透過 USB 連接\n"
-                "  2. 若使用藍牙，也應出現在清單中\n"
-                "  3. 若透過 Steam 啟動，Steam 可能已做轉換",
-                parent=self,
-            )
-            return
-
-        ok_count = 0
-        for dev in switch_devs:
-            if self._hidhide.hide_device(dev["instance_id"]):
-                ok_count += 1
-
-        if ok_count:
-            messagebox.showinfo(
-                "一鍵隱藏 Switch",
-                f"已隱藏 {ok_count} 個 Nintendo 裝置。\n"
-                "若遊戲仍收到雙重輸入，請重新連接手把或重啟遊戲。",
-                parent=self,
-            )
-        else:
-            messagebox.showerror(
-                "隱藏失敗",
-                "操作失敗，請確認以管理員身份執行程式。",
-                parent=self,
-            )
-        self._refresh()
-
-    def _hide(self, instance_id: str) -> None:
-        ok = self._hidhide.hide_device(instance_id)
-        msg = "已成功加入隱藏清單。" if ok else "操作失敗，請確認以管理員身份執行。"
-        messagebox.showinfo("隱藏裝置", msg, parent=self)
-        self._refresh()
-
-    def _unhide(self, instance_id: str) -> None:
-        ok = self._hidhide.unhide_device(instance_id)
-        msg = "已取消隱藏。" if ok else "操作失敗，請確認以管理員身份執行。"
-        messagebox.showinfo("取消隱藏", msg, parent=self)
-        self._refresh()
+# ── 全局字體定義（三層：標題 / 內文 / 等寬資料）──────────────────────────────
+# 在整個 app_window.py 內所有 class 均使用此三組常數，保持視覺一致性。
+# AppWindow.__init__ 另外將其綁定到 self.font_title / font_body / font_mono
+# 供方法內以 self.font_* 存取，語意更清楚。
+FONT_TITLE = ("Microsoft JhengHei", 18, "bold")   # 大標題、啟動按鈕、重要狀態
+FONT_BODY  = ("Microsoft JhengHei", 14)            # 一般 Label、Button、Tab 名稱
+FONT_MONO  = ("Consolas", 14)                      # 座標、快捷鍵、巨集清單、Badge
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -357,6 +98,7 @@ class ControllerTab(ctk.CTkFrame):
         on_bindings_changed: Callable[[], None],
         on_capture_start: Callable[[], None],
         on_capture_end: Callable[[], None],
+        preset_manager: GamepadPresetManager | None = None,
     ) -> None:
         super().__init__(parent, fg_color="transparent")
 
@@ -365,11 +107,15 @@ class ControllerTab(ctk.CTkFrame):
         self._on_bindings_changed = on_bindings_changed
         self._on_capture_start = on_capture_start
         self._on_capture_end = on_capture_end
+        self._preset_manager = preset_manager or GamepadPresetManager()
 
         self._capture_in_progress = False
         self._captured_key: str | None = None
         self._capture_hook: Callable | None = None
         self._hook_fired = [False]
+
+        # 預設清單快取：[{name, description, is_builtin, path}, ...]
+        self._preset_list: list[dict] = []
 
         self._build_ui()
 
@@ -383,7 +129,7 @@ class ControllerTab(ctk.CTkFrame):
         self._slot_label = ctk.CTkLabel(
             self,
             text=f"控制器 {self.controller_index + 1}",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=FONT_TITLE,
             text_color="gray55",
             anchor="w",
         )
@@ -412,7 +158,7 @@ class ControllerTab(ctk.CTkFrame):
 
         self._kb_list = ctk.CTkScrollableFrame(
             parent, label_text="  目前鍵盤綁定",
-            label_font=ctk.CTkFont(size=12, weight="bold"),
+            label_font=FONT_TITLE,
         )
         self._kb_list.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 4))
 
@@ -422,7 +168,7 @@ class ControllerTab(ctk.CTkFrame):
 
         ctk.CTkLabel(
             add_card, text="新增 / 修改鍵盤綁定",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=FONT_TITLE,
         ).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
 
         ctk.CTkLabel(add_card, text="鍵盤按鍵：").grid(
@@ -456,32 +202,82 @@ class ControllerTab(ctk.CTkFrame):
 
     def _build_physical_tab(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
-        parent.grid_rowconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
 
         # 可用性提示
         if not XINPUT_AVAILABLE:
             ctk.CTkLabel(
                 parent,
                 text="⚠  無法載入 XInput DLL\n（需要 Windows + DirectX Runtime）",
-                font=ctk.CTkFont(size=12),
+                font=FONT_BODY,
                 text_color=("#BB8800", "#FFCC44"),
                 justify="center",
             ).pack(expand=True)
             return
 
+        # ── 預設面板 ────────────────────────────────────────────────────
+        preset_card = ctk.CTkFrame(parent, corner_radius=10)
+        preset_card.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        preset_card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            preset_card, text="手把預設設定檔",
+            font=FONT_TITLE,
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 4))
+
+        # 下拉選單
+        self._preset_combo = ctk.CTkComboBox(
+            preset_card,
+            values=["（無預設可用）"],
+            width=220, height=34,
+            command=self._on_preset_selected,
+        )
+        self._preset_combo.grid(row=1, column=0, columnspan=2, padx=(14, 6), pady=(4, 2), sticky="w")
+
+        ctk.CTkButton(
+            preset_card, text="載入", width=70, height=34,
+            command=self._load_preset,
+        ).grid(row=1, column=2, padx=(4, 14), pady=(4, 2))
+
+        # 說明 Label
+        self._preset_desc_label = ctk.CTkLabel(
+            preset_card,
+            text="",
+            font=("Microsoft JhengHei", 12),
+            text_color="gray55",
+            wraplength=330,
+            justify="left",
+            anchor="w",
+        )
+        self._preset_desc_label.grid(row=2, column=0, columnspan=2, padx=14, pady=(0, 4), sticky="w")
+
+        ctk.CTkButton(
+            preset_card, text="另存為自訂預設", width=130, height=28,
+            fg_color="transparent",
+            border_width=1,
+            border_color=("gray60", "gray45"),
+            text_color=("gray30", "gray75"),
+            hover_color=("gray85", "gray25"),
+            font=("Microsoft JhengHei", 12),
+            command=self._save_as_preset,
+        ).grid(row=2, column=2, padx=(4, 14), pady=(0, 6))
+
+        self._refresh_preset_combo()
+
+        # ── 現有映射清單 ──────────────────────────────────────────────
         self._phys_list = ctk.CTkScrollableFrame(
             parent, label_text="  目前實體手把映射",
-            label_font=ctk.CTkFont(size=12, weight="bold"),
+            label_font=FONT_TITLE,
         )
-        self._phys_list.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 4))
+        self._phys_list.grid(row=1, column=0, sticky="nsew", padx=8, pady=(4, 4))
 
         add_card = ctk.CTkFrame(parent, corner_radius=10)
-        add_card.grid(row=1, column=0, sticky="ew", padx=8, pady=(4, 8))
+        add_card.grid(row=2, column=0, sticky="ew", padx=8, pady=(4, 8))
         add_card.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
             add_card, text="新增 / 修改實體手把映射",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=FONT_TITLE,
         ).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
 
         ctk.CTkLabel(add_card, text="實體按鍵：").grid(
@@ -509,6 +305,103 @@ class ControllerTab(ctk.CTkFrame):
 
         self._refresh_phys_bindings()
 
+    # ── 預設管理 ──────────────────────────────────────────────────────
+
+    def _refresh_preset_combo(self) -> None:
+        """重新載入所有預設並更新下拉選單。"""
+        self._preset_list = self._preset_manager.list_all()
+        names = [p["name"] for p in self._preset_list]
+        if names:
+            self._preset_combo.configure(values=names)
+            self._preset_combo.set(names[0])
+            self._on_preset_selected(names[0])
+        else:
+            self._preset_combo.configure(values=["（無預設可用）"])
+            self._preset_combo.set("（無預設可用）")
+            self._preset_desc_label.configure(text="")
+
+    def _on_preset_selected(self, selected_name: str) -> None:
+        """下拉選單切換時，更新說明 Label。"""
+        for p in self._preset_list:
+            if p["name"] == selected_name:
+                desc = p["description"]
+                self._preset_desc_label.configure(
+                    text=desc if desc else "（無說明）"
+                )
+                return
+        self._preset_desc_label.configure(text="")
+
+    def _load_preset(self) -> None:
+        """載入選定預設，覆蓋目前 physical_bindings。"""
+        selected_name = self._preset_combo.get()
+        target = next(
+            (p for p in self._preset_list if p["name"] == selected_name), None
+        )
+        if target is None:
+            messagebox.showwarning(
+                "找不到預設", "請先選擇一個有效的預設設定檔。",
+                parent=self.winfo_toplevel(),
+            )
+            return
+        try:
+            bindings = self._preset_manager.load(target["path"])
+        except Exception as e:
+            messagebox.showerror(
+                "載入失敗", f"無法載入預設：{e}",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        self._profiles.set_physical_bindings(self.controller_index, bindings)
+        self._on_bindings_changed()
+        self._refresh_phys_bindings()
+        messagebox.showinfo(
+            "載入成功",
+            f"已套用預設「{selected_name}」\n共載入 {len(bindings)} 條映射。",
+            parent=self.winfo_toplevel(),
+        )
+
+    def _save_as_preset(self) -> None:
+        """將目前 physical_bindings 另存為使用者自訂預設。"""
+        bindings = list(self._profiles.get_physical_bindings(self.controller_index))
+        if not bindings:
+            messagebox.showwarning(
+                "無映射可儲存", "目前沒有任何實體手把映射，無法儲存為預設。",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        dialog = ctk.CTkInputDialog(
+            text="請輸入自訂預設名稱：",
+            title="另存為自訂預設",
+        )
+        name = dialog.get_input()
+        if not name or not name.strip():
+            return
+
+        desc_dialog = ctk.CTkInputDialog(
+            text="請輸入說明文字（可留空）：",
+            title="另存為自訂預設",
+        )
+        desc = desc_dialog.get_input() or ""
+
+        try:
+            self._preset_manager.save_user(name.strip(), desc.strip(), bindings)
+        except Exception as e:
+            messagebox.showerror(
+                "儲存失敗", f"無法儲存預設：{e}",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        self._refresh_preset_combo()
+        self._preset_combo.set(name.strip())
+        messagebox.showinfo(
+            "儲存成功",
+            f"已儲存自訂預設「{name.strip()}」。",
+            parent=self.winfo_toplevel(),
+        )
+
     # ── 鍵盤綁定清單 ─────────────────────────────────────────────────
 
     def _refresh_kb_bindings(self) -> None:
@@ -520,7 +413,7 @@ class ControllerTab(ctk.CTkFrame):
         if not bindings:
             ctk.CTkLabel(
                 self._kb_list, text="尚無鍵盤綁定",
-                text_color="gray60", font=ctk.CTkFont(size=12),
+                text_color="gray60", font=FONT_BODY,
             ).pack(pady=16)
             return
         for i, b in enumerate(bindings):
@@ -539,18 +432,18 @@ class ControllerTab(ctk.CTkFrame):
 
         ctk.CTkLabel(
             row, text=f"  {src_text}  ",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=FONT_MONO,
             fg_color=("gray78", "gray30"), corner_radius=6,
             width=90, anchor="center",
         ).pack(side="left", padx=(8, 4), pady=7)
 
         ctk.CTkLabel(
-            row, text="→", text_color="gray60", font=ctk.CTkFont(size=14)
+            row, text="→", text_color="gray60", font=FONT_BODY
         ).pack(side="left", padx=4)
 
         ctk.CTkLabel(
             row, text=f"  {dst_text}  ",
-            font=ctk.CTkFont(size=13),
+            font=FONT_BODY,
             fg_color=("gray72", "gray35"), corner_radius=6,
             width=115, anchor="center",
         ).pack(side="left", padx=(4, 8), pady=7)
@@ -565,7 +458,7 @@ class ControllerTab(ctk.CTkFrame):
             fg_color="transparent",
             hover_color=("gray70", "gray28"),
             text_color=("gray45", "gray60"),
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=FONT_TITLE,
             command=delete_cmd,
         ).pack(side="right", padx=(4, 8), pady=7)
 
@@ -581,7 +474,7 @@ class ControllerTab(ctk.CTkFrame):
             ctk.CTkLabel(
                 self._phys_list,
                 text="尚無實體手把映射",
-                text_color="gray60", font=ctk.CTkFont(size=12),
+                text_color="gray60", font=FONT_BODY,
             ).pack(pady=16)
             return
         for i, b in enumerate(bindings):
@@ -668,7 +561,10 @@ class ControllerTab(ctk.CTkFrame):
             )
             return
         selected = self._kb_btn_combo.get()
-        if not selected or selected not in BUTTON_NAME_TO_CONST:
+        if not selected or (
+            selected not in BUTTON_NAME_TO_CONST
+            and selected not in STICK_NAME_TO_AXIS
+        ):
             messagebox.showwarning(
                 "按鍵無效", "請從下拉選單選擇有效的手把按鍵。",
                 parent=self.winfo_toplevel(),
@@ -734,37 +630,692 @@ class ControllerTab(ctk.CTkFrame):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# MacroSlotWidget（單一巨集執行槽位）
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class MacroSlotWidget(ctk.CTkFrame):
+    """
+    單一巨集執行槽位 UI 元件。
+
+    每個槽位擁有獨立的 MacroEngine 實例，互相不干擾，
+    可同時在不同（或相同）虛擬控制器上執行不同腳本。
+
+    生命週期：
+      - activate(manager)  → 模擬啟動後，建立引擎並自動套用暫存腳本
+      - deactivate()       → 模擬停止後，停止引擎並清除引用
+    """
+
+    _TYPE_COLORS: dict[str, tuple[str, str]] = {
+        "button_press":   ("#1a5c38", "#1a4d30"),
+        "button_hold":    ("#1a4060", "#0e2a45"),
+        "button_release": ("gray35", "gray28"),
+        "joystick":       ("#4a2a7a", "#321a55"),
+        "trigger":        ("#5a3a10", "#3a2508"),
+        "wait":           ("gray22", "gray18"),
+    }
+    _TYPE_LABELS: dict[str, str] = {
+        "button_press":   "按壓",
+        "button_hold":    "按住",
+        "button_release": "放開",
+        "joystick":       "搖桿",
+        "trigger":        "板機",
+        "wait":           "等待",
+    }
+
+    def __init__(
+        self,
+        parent,
+        slot_index: int,
+        controller_count: int,
+        on_remove: Callable[[MacroSlotWidget], None],
+        on_hotkey_capture_start: Callable[[], None] | None = None,
+        on_hotkey_capture_end: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(parent, corner_radius=10, fg_color=("gray88", "gray20"))
+        self._slot_index = slot_index
+        self._controller_count = controller_count
+        self._on_remove = on_remove
+        self._on_hotkey_capture_start = on_hotkey_capture_start
+        self._on_hotkey_capture_end = on_hotkey_capture_end
+
+        self._engine: MacroEngine | None = None
+        self._manager: GamepadManager | None = None
+        self._script_path: str | None = None   # 已選取的腳本路徑（跨模擬啟停保留）
+        self._script: MacroScript | None = None
+
+        # 熱鍵捕獲狀態
+        self._hotkey_str: str | None = None
+        self._hk_capture_active: bool = False
+        self._hk_capture_hook: Callable | None = None
+        self._hk_hook_fired: list[bool] = [False]
+        self._hk_pad_combo_suppress: bool = False
+
+        # 外部回呼
+        self.on_hotkey_changed: Callable[[str | None], None] | None = None
+        # 腳本路徑變更時通知 AppWindow 存檔（None = 取消選取）
+        self.on_script_path_changed: Callable[[str | None], None] | None = None
+
+        self._build_ui()
+
+    # ── UI 建構 ──────────────────────────────────────────────────────────
+
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+
+        # ── 標題列 ──────────────────────────────────────────────────
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 2))
+        header.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text=f" #{self._slot_index + 1} ",
+            font=FONT_MONO,
+            fg_color=("gray55", "gray38"),
+            corner_radius=4,
+            text_color="white",
+        ).grid(row=0, column=0, padx=(0, 8))
+
+        self._name_label = ctk.CTkLabel(
+            header,
+            text="尚未載入腳本…",
+            font=FONT_BODY,
+            text_color="gray55",
+            anchor="w",
+        )
+        self._name_label.grid(row=0, column=1, sticky="ew")
+
+        # 移除按鈕
+        ctk.CTkButton(
+            header,
+            text="✕",
+            width=26, height=26,
+            fg_color="transparent",
+            hover_color=("gray70", "gray32"),
+            text_color=("gray45", "gray60"),
+            font=FONT_TITLE,
+            command=lambda: self._on_remove(self),
+        ).grid(row=0, column=2, padx=(8, 0))
+
+        # ── 控制列 ──────────────────────────────────────────────────
+        ctrl_row = ctk.CTkFrame(self, fg_color="transparent")
+        ctrl_row.grid(row=1, column=0, sticky="ew", padx=10, pady=2)
+
+        ctk.CTkButton(
+            ctrl_row, text="載入 JSON", width=88, height=28,
+            font=FONT_BODY,
+            command=self._on_load,
+        ).pack(side="left", padx=(0, 10))
+
+        ctk.CTkLabel(
+            ctrl_row, text="執行在：",
+            font=FONT_BODY, text_color="gray60",
+        ).pack(side="left")
+
+        ctrl_options = [f"控制器 {i + 1}" for i in range(self._controller_count)]
+        self._ctrl_combo = ctk.CTkComboBox(
+            ctrl_row,
+            values=ctrl_options,
+            width=100, height=28,
+            font=FONT_BODY,
+            state="readonly",
+        )
+        self._ctrl_combo.set(ctrl_options[0])
+        self._ctrl_combo.pack(side="left", padx=(0, 12))
+
+        self._status_label = ctk.CTkLabel(
+            ctrl_row,
+            text="● 停止",
+            font=FONT_BODY,
+            text_color="gray55",
+        )
+        self._status_label.pack(side="left", padx=(0, 8))
+
+        self._progress_label = ctk.CTkLabel(
+            ctrl_row,
+            text="",
+            font=FONT_MONO,
+            text_color="gray55",
+            width=46,
+            anchor="w",
+        )
+        self._progress_label.pack(side="left")
+
+        # ── 進度條 ──────────────────────────────────────────────────
+        self._progress_bar = ctk.CTkProgressBar(self, height=6)
+        self._progress_bar.set(0)
+        self._progress_bar.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 4))
+
+        # ── 熱鍵列 ──────────────────────────────────────────────────
+        hk_row = ctk.CTkFrame(self, fg_color="transparent")
+        hk_row.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 2))
+
+        ctk.CTkLabel(
+            hk_row, text="熱鍵：",
+            font=FONT_BODY, text_color="gray55",
+        ).pack(side="left", padx=(0, 4))
+
+        self._hk_set_btn = ctk.CTkButton(
+            hk_row, text="點擊設定", width=90, height=24,
+            font=FONT_BODY,
+            fg_color="transparent", border_width=1,
+            command=self._start_hk_capture,
+        )
+        self._hk_set_btn.pack(side="left", padx=(0, 4))
+
+        self._hk_badge = ctk.CTkLabel(
+            hk_row, text="",
+            font=FONT_MONO,
+            fg_color=("gray55", "gray38"), corner_radius=4,
+            text_color="white",
+        )
+        self._hk_badge.pack_forget()
+
+        self._hk_clear_btn = ctk.CTkButton(
+            hk_row, text="✕", width=22, height=22,
+            fg_color="transparent",
+            hover_color=("gray70", "gray32"),
+            text_color=("gray45", "gray60"),
+            font=FONT_TITLE,
+            command=self._clear_hotkey,
+        )
+        self._hk_clear_btn.pack_forget()
+
+        # 說明文字
+        self._hk_hint = ctk.CTkLabel(
+            hk_row, text="（啟動模擬後觸發）",
+            font=FONT_BODY, text_color="gray45",
+        )
+        self._hk_hint.pack(side="left", padx=(8, 0))
+
+        _macro_pad_vals = [PAD_COMBO_NONE_LABEL] + list(PHYSICAL_BUTTON_DISPLAY.values())
+        self._hk_pad_combo = ctk.CTkComboBox(
+            hk_row,
+            values=_macro_pad_vals,
+            width=260,
+            height=24,
+            font=FONT_BODY,
+            state="readonly" if XINPUT_AVAILABLE else "disabled",
+            command=self._on_hk_pad_combo_change,
+        )
+        self._hk_pad_combo.set(PAD_COMBO_NONE_LABEL)
+        self._hk_pad_combo.pack(side="left", padx=(8, 0))
+
+        # ── 操作按鈕列 ──────────────────────────────────────────────
+        btn_row = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row.grid(row=4, column=0, sticky="e", padx=10, pady=(0, 8))
+
+        self._play_btn = ctk.CTkButton(
+            btn_row, text="▶  播放", width=88, height=28,
+            font=FONT_TITLE,
+            command=self._on_play,
+            state="disabled",
+        )
+        self._play_btn.pack(side="left", padx=(0, 4))
+
+        self._pause_btn = ctk.CTkButton(
+            btn_row, text="⏸  暫停", width=78, height=28,
+            fg_color="transparent", border_width=1,
+            command=self._on_pause,
+            state="disabled",
+        )
+        self._pause_btn.pack(side="left", padx=(0, 4))
+
+        self._stop_btn = ctk.CTkButton(
+            btn_row, text="⏹  停止", width=78, height=28,
+            fg_color="transparent", border_width=1,
+            command=self._on_stop,
+            state="disabled",
+        )
+        self._stop_btn.pack(side="left")
+
+    # ── 生命週期 ─────────────────────────────────────────────────────────
+
+    def activate(self, manager: GamepadManager) -> None:
+        """模擬啟動後呼叫：建立 MacroEngine，並自動套用暫存腳本路徑。"""
+        self._manager = manager
+        self._engine = MacroEngine(manager)
+        self._engine.on_progress = self._on_engine_progress
+        self._engine.on_finished = self._on_engine_finished
+        self._engine.on_error    = self._on_engine_error
+
+        if self._script_path:
+            try:
+                self._engine.load_script(self._script_path)
+                self._script = self._engine.script
+            except Exception:
+                pass
+
+        self._refresh_ui()
+
+    def deactivate(self) -> None:
+        """模擬停止後呼叫：停止引擎，清除引用。"""
+        if self._engine and self._engine.is_running:
+            self._engine.stop()
+        self._engine = None
+        self._manager = None
+        self._refresh_ui()
+
+    def update_slot_number(self, new_index: int) -> None:
+        """槽位移除後重新編號（更新 badge）。"""
+        self._slot_index = new_index
+
+    # ── 熱鍵公開介面 ─────────────────────────────────────────────────────
+
+    def get_hotkey(self) -> str | None:
+        """回傳目前設定的熱鍵字串（None 表示未設定）。"""
+        return self._hotkey_str
+
+    def set_hotkey_display(self, key_str: str | None) -> None:
+        """由外部設定熱鍵字串並更新 UI（不觸發 on_hotkey_changed 回呼）。"""
+        if key_str:
+            n = normalize_hotkey_spec(key_str)
+            self._hotkey_str = n if n else None
+        else:
+            self._hotkey_str = None
+        self._update_hk_ui()
+
+    def toggle(self) -> None:
+        """熱鍵觸發：執行中→停止，停止→播放。由 AppWindow 排程至主執行緒呼叫。"""
+        if self._engine is None:
+            return
+        if self._engine.is_running:
+            self._engine.stop()
+            self._refresh_ui()
+        else:
+            self._on_play()
+
+    # ── 熱鍵捕獲 ─────────────────────────────────────────────────────────
+
+    def _start_hk_capture(self) -> None:
+        if self._hk_capture_active:
+            return
+        self._hk_capture_active = True
+        self._hk_hook_fired[0] = False
+
+        self._hk_set_btn.configure(
+            text="按任意鍵…（取消點此）",
+            fg_color=("#C87020", "#7A4400"),
+            hover_color=("#A85E10", "#5A3200"),
+            command=self._cancel_hk_capture,
+            width=145,
+        )
+        self._hk_badge.pack_forget()
+        self._hk_clear_btn.pack_forget()
+
+        if self._on_hotkey_capture_start:
+            self._on_hotkey_capture_start()
+
+        def _one_shot(event: keyboard.KeyboardEvent) -> None:
+            if event.event_type == keyboard.KEY_DOWN and not self._hk_hook_fired[0]:
+                self._hk_hook_fired[0] = True
+                captured = event.name
+                self.after(0, lambda k=captured: self._finalize_hk_capture(k))
+
+        self._hk_capture_hook = keyboard.hook(_one_shot, suppress=False)
+
+    def _finalize_hk_capture(self, key: str) -> None:
+        if self._hk_capture_hook is not None:
+            try:
+                keyboard.unhook(self._hk_capture_hook)
+            except Exception:
+                pass
+            self._hk_capture_hook = None
+
+        self._hk_capture_active = False
+        self._hotkey_str = key.lower().strip()
+        self._update_hk_ui()
+
+        if self._on_hotkey_capture_end:
+            self._on_hotkey_capture_end()
+        if self.on_hotkey_changed:
+            self.on_hotkey_changed(self._hotkey_str)
+
+    def _cancel_hk_capture(self) -> None:
+        if self._hk_capture_hook is not None:
+            try:
+                keyboard.unhook(self._hk_capture_hook)
+            except Exception:
+                pass
+            self._hk_capture_hook = None
+        self._hk_capture_active = False
+        self._update_hk_ui()
+
+        if self._on_hotkey_capture_end:
+            self._on_hotkey_capture_end()
+
+    def _clear_hotkey(self) -> None:
+        self._hotkey_str = None
+        self._update_hk_ui()
+        if self.on_hotkey_changed:
+            self.on_hotkey_changed(None)
+
+    def _sync_hk_pad_combo(self) -> None:
+        if not hasattr(self, "_hk_pad_combo"):
+            return
+        self._hk_pad_combo_suppress = True
+        try:
+            k = self._hotkey_str
+            if k and is_pad_hotkey(k):
+                code = parse_pad_code(k)
+                disp = PHYSICAL_BUTTON_DISPLAY.get(code or "", PAD_COMBO_NONE_LABEL)
+                self._hk_pad_combo.set(disp)
+            else:
+                self._hk_pad_combo.set(PAD_COMBO_NONE_LABEL)
+        finally:
+            self._hk_pad_combo_suppress = False
+
+    def _on_hk_pad_combo_change(self, choice: str) -> None:
+        if self._hk_pad_combo_suppress:
+            return
+        if choice == PAD_COMBO_NONE_LABEL:
+            if self._hotkey_str and is_pad_hotkey(self._hotkey_str):
+                self._clear_hotkey()
+            return
+        code = PHYSICAL_DISPLAY_TO_CODE.get(choice)
+        if not code:
+            return
+        spec = normalize_hotkey_spec(f"pad:{code}")
+        self._hotkey_str = spec
+        self._update_hk_ui()
+        if self.on_hotkey_changed:
+            self.on_hotkey_changed(spec)
+
+    def _update_hk_ui(self) -> None:
+        """根據 _hotkey_str 刷新熱鍵列的顯示狀態。"""
+        if not hasattr(self, "_hk_set_btn"):
+            return
+        if self._hotkey_str:
+            self._hk_set_btn.configure(
+                text="重新設定",
+                fg_color="transparent", border_width=1,
+                hover_color=("gray70", "gray32"),
+                command=self._start_hk_capture,
+                width=72,
+            )
+            disp = format_hotkey_display(self._hotkey_str)
+            self._hk_badge.configure(text=f"  {disp}  ")
+            self._hk_badge.pack(side="left", padx=(0, 4))
+            self._hk_clear_btn.pack(side="left", padx=(0, 4))
+        else:
+            self._hk_set_btn.configure(
+                text="點擊設定",
+                fg_color="transparent", border_width=1,
+                hover_color=("gray70", "gray32"),
+                command=self._start_hk_capture,
+                width=72,
+            )
+            self._hk_badge.pack_forget()
+            self._hk_clear_btn.pack_forget()
+        self._sync_hk_pad_combo()
+
+    def load_path(self, path: str) -> None:
+        """
+        外部呼叫：從指定路徑設定腳本（初始化還原用，不觸發 on_script_path_changed）。
+        若引擎已啟動則立即載入；否則預覽並暫存路徑。
+        """
+        from pathlib import Path as _Path
+        if not _Path(path).exists():
+            self._name_label.configure(
+                text=f"⚠ 找不到：{_Path(path).name}",
+                text_color=("#CC8800", "#FFCC44"),
+            )
+            return
+
+        self._script_path = path
+        if self._engine is None:
+            self._preview_script(path)
+        else:
+            try:
+                self._engine.load_script(path)
+                self._script = self._engine.script
+            except Exception:
+                self._name_label.configure(
+                    text=f"⚠ 載入失敗：{_Path(path).name}",
+                    text_color=("#CC8800", "#FFCC44"),
+                )
+                self._script_path = None
+                return
+        self._refresh_ui()
+
+    # ── 腳本載入 ─────────────────────────────────────────────────────────
+
+    def _on_load(self) -> None:
+        path = filedialog.askopenfilename(
+            title="選擇巨集腳本",
+            filetypes=[("JSON 腳本", "*.json"), ("所有檔案", "*.*")],
+            initialdir="macros",
+            parent=self.winfo_toplevel(),
+        )
+        if not path:
+            return
+
+        if self._engine is None:
+            self._script_path = path
+            self._preview_script(path)
+        else:
+            try:
+                self._engine.load_script(path)
+                self._script = self._engine.script
+            except Exception as e:
+                messagebox.showerror("腳本載入失敗", str(e), parent=self.winfo_toplevel())
+                return
+            self._script_path = path
+
+        self._refresh_ui()
+
+        if self.on_script_path_changed:
+            self.on_script_path_changed(path)
+
+    def _preview_script(self, path: str) -> None:
+        """不依賴 MacroEngine，直接解析 JSON 以便顯示預覽資訊。"""
+        import json as _json
+        from pathlib import Path as _Path
+
+        try:
+            with _Path(path).open(encoding="utf-8") as f:
+                data = _json.load(f)
+            actions_raw = data.get("actions", [])
+            actions = [
+                MacroAction(
+                    type=a.get("type", "wait"),
+                    button=a.get("button"),
+                    stick=str(a.get("stick", "left")),
+                    x=float(a.get("x", 0.0)),
+                    y=float(a.get("y", 0.0)),
+                    value=int(a.get("value", 0)),
+                    duration_ms=int(a.get("duration_ms", 0)),
+                )
+                for a in actions_raw if isinstance(a, dict)
+            ]
+            self._script = MacroScript(
+                name=str(data.get("name", "未命名腳本")),
+                controller=int(data.get("controller", 0)),
+                loop=bool(data.get("loop", False)),
+                actions=actions,
+            )
+        except Exception as e:
+            messagebox.showerror("腳本預覽失敗", str(e), parent=self.winfo_toplevel())
+
+    # ── 播放控制 ─────────────────────────────────────────────────────────
+
+    def _on_play(self) -> None:
+        if self._engine is None:
+            return
+        if self._engine.is_running and self._engine.is_paused:
+            self._engine.resume()
+            self._refresh_ui()
+            return
+        # 從下拉選單解析目標控制器（0-based）
+        try:
+            ctrl_override = int(self._ctrl_combo.get().split()[-1]) - 1
+        except Exception:
+            ctrl_override = 0
+        try:
+            self._engine.start(controller_override=ctrl_override)
+            self._refresh_ui()
+        except RuntimeError as e:
+            messagebox.showerror("啟動失敗", str(e), parent=self.winfo_toplevel())
+
+    def _on_pause(self) -> None:
+        if self._engine:
+            self._engine.pause()
+            self._refresh_ui()
+
+    def _on_stop(self) -> None:
+        if self._engine:
+            self._engine.stop()
+            self._refresh_ui()
+
+    # ── UI 刷新 ──────────────────────────────────────────────────────────
+
+    def _refresh_ui(self) -> None:
+        """根據引擎狀態刷新所有控件的顯示與可用性。"""
+        engine = self._engine
+        has_script = self._script is not None
+        is_sim_on = engine is not None
+
+        # 腳本名稱
+        if has_script:
+            s = self._script
+            loop_mark = " ↻" if s.loop else ""
+            self._name_label.configure(
+                text=f"{s.name}{loop_mark}  ({len(s.actions)} 個動作)",
+                text_color="white",
+            )
+        else:
+            self._name_label.configure(text="尚未載入腳本…", text_color="gray55")
+
+        if not is_sim_on:
+            self._status_label.configure(text="⚠ 模擬未啟動", text_color=("#BB8800", "#FFCC44"))
+            self._play_btn.configure(state="disabled", text="▶  播放",
+                                     fg_color=("gray75", "gray30"), hover_color=("gray65", "gray38"))
+            self._pause_btn.configure(state="disabled")
+            self._stop_btn.configure(state="disabled")
+            self._progress_bar.set(0)
+            self._progress_label.configure(text="")
+            return
+
+        if not has_script:
+            self._status_label.configure(text="● 停止", text_color="gray55")
+            self._play_btn.configure(state="disabled", text="▶  播放",
+                                     fg_color=("gray75", "gray30"), hover_color=("gray65", "gray38"))
+            self._pause_btn.configure(state="disabled")
+            self._stop_btn.configure(state="disabled")
+            self._progress_bar.set(0)
+            self._progress_label.configure(text="")
+            return
+
+        if engine.is_running:
+            if engine.is_paused:
+                self._status_label.configure(text="⏸ 暫停中", text_color=("#CC8800", "#FFBB33"))
+                self._play_btn.configure(
+                    text="▶  繼續", state="normal",
+                    fg_color=("#1a6644", "#134d33"),
+                    hover_color=("#22884e", "#1a6644"),
+                )
+            else:
+                self._status_label.configure(text="▶ 執行中", text_color=("#1E9E40", "#33DD66"))
+                self._play_btn.configure(
+                    text="▶  播放", state="disabled",
+                    fg_color=("gray75", "gray30"), hover_color=("gray65", "gray38"),
+                )
+            self._pause_btn.configure(state="normal")
+            self._stop_btn.configure(state="normal")
+        else:
+            self._status_label.configure(text="● 停止", text_color="gray55")
+            self._play_btn.configure(
+                text="▶  播放", state="normal",
+                fg_color=("#3B8ED0", "#1F6AA5"),
+                hover_color=("#36719F", "#144870"),
+            )
+            self._pause_btn.configure(state="disabled")
+            self._stop_btn.configure(state="disabled")
+            self._progress_bar.set(0)
+            self._progress_label.configure(text="")
+
+    # ── MacroEngine 回呼（背景執行緒 → 主執行緒）────────────────────────────
+
+    def _on_engine_progress(self, current: int, total: int) -> None:
+        self.after(0, lambda c=current, t=total: self._do_progress(c, t))
+
+    def _do_progress(self, current: int, total: int) -> None:
+        frac = (current + 1) / total if total > 0 else 0
+        self._progress_bar.set(frac)
+        self._progress_label.configure(text=f"{current + 1}/{total}")
+
+    def _on_engine_finished(self) -> None:
+        self.after(0, self._do_finished)
+
+    def _do_finished(self) -> None:
+        self._progress_bar.set(1.0)
+        self._progress_label.configure(text="完畢")
+        self._status_label.configure(text="✓ 完畢", text_color=("#1E9E40", "#33DD66"))
+        self._play_btn.configure(
+            text="▶  播放", state="normal",
+            fg_color=("#3B8ED0", "#1F6AA5"),
+            hover_color=("#36719F", "#144870"),
+        )
+        self._pause_btn.configure(state="disabled")
+        self._stop_btn.configure(state="disabled")
+
+    def _on_engine_error(self, message: str) -> None:
+        self.after(0, lambda m=message: self._do_error(m))
+
+    def _do_error(self, message: str) -> None:
+        self._refresh_ui()
+        messagebox.showerror("巨集執行錯誤", message, parent=self.winfo_toplevel())
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # AppWindow
 # ──────────────────────────────────────────────────────────────────────────────
 
 
 class AppWindow(ctk.CTk):
     """
-    應用程式主視窗（Phase 4）。
+    應用程式主視窗。
 
     整合：
-      - GamepadManager     (虛擬 Xbox 360 手把，延遲初始化)
-      - InputMapper        (鍵盤 + 實體手把映射)
+      - GamepadManager          (虛擬 Xbox 360 手把，延遲初始化)
+      - InputMapper             (鍵盤 + 實體手把映射)
       - PhysicalGamepadListener (實體手把事件監聽)
-      - HidHideManager     (裝置屏蔽，HidHide CLI 封裝)
-      - ProfileManager     (設定讀寫 config/profiles.json)
+      - ProfileManager          (設定讀寫 config/profiles.json)
     """
 
     def __init__(self) -> None:
         super().__init__()
-        self.title("Virtual Gamepad Simulator")
+        self.title("Auto_POE2 1.0 — Virtual Gamepad Simulator")
         self.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
-        self.minsize(740, 540)
+        self.minsize(880, 600)
 
         self._manager: GamepadManager | None = None
         self._mapper: InputMapper | None = None
         self._physical_listener: PhysicalGamepadListener | None = None
+        self._macro_slots: list[MacroSlotWidget] = []
         self._is_running: bool = False
+
+        # 自動跟隨面板（_build_follow_tab 建立後填入）
+        self._follow_panels: list[FollowSlotPanel] = []
+        self._follow_inner_tabview: ctk.CTkTabview | None = None
+        self._follow_shared_grabber: SharedMinimapGrabber | None = None
 
         self._profiles = ProfileManager()
         self._profiles.load()
 
-        self._hidhide = HidHideManager()
+        self._hotkey_manager = HotkeyManager()
+
+        # 全局停止熱鍵捕獲狀態
+        self._global_stop_key: str | None = None
+        self._gs_capture_active: bool = False
+        self._gs_capture_hook: Callable | None = None
+        self._gs_hook_fired: list[bool] = [False]
+
+        self._physical_route_hotkey: str | None = None
+        self._pr_capture_active: bool = False
+        self._pr_capture_hook: Callable | None = None
+        self._pr_hook_fired: list[bool] = [False]
 
         # 在 ViGEm 初始化前先掃描實體手把槽位（ViGEm 會佔用低編號槽位）
         self._physical_slots_pre_vgem: list[int] = (
@@ -772,9 +1323,13 @@ class AppWindow(ctk.CTk):
             if XINPUT_AVAILABLE else []
         )
 
+        # ── 字體變數（指向模組常數，供 _build_* 方法以 self.font_* 存取）──
+        self.font_title = FONT_TITLE
+        self.font_body  = FONT_BODY
+        self.font_mono  = FONT_MONO
+
         self._build_layout()
         self._rescan_physical()
-        self._apply_saved_hidhide_state()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ── 佈局建構 ──────────────────────────────────────────────────────
@@ -797,12 +1352,12 @@ class AppWindow(ctk.CTk):
 
         # 標題
         ctk.CTkLabel(
-            frame, text="Virtual Gamepad",
-            font=ctk.CTkFont(size=16, weight="bold"), anchor="w",
+            frame, text="Auto_POE2 1.0",
+            font=FONT_TITLE, anchor="w",
         ).grid(row=0, column=0, padx=16, pady=(22, 2), sticky="w")
         ctk.CTkLabel(
-            frame, text="Simulator  ·  Phase 4",
-            font=ctk.CTkFont(size=10), text_color="gray55", anchor="w",
+            frame, text="Virtual Gamepad Simulator",
+            font=FONT_BODY, text_color="gray55", anchor="w",
         ).grid(row=1, column=0, padx=16, pady=(0, 10), sticky="w")
 
         ctk.CTkFrame(frame, height=1, fg_color="gray30").grid(
@@ -814,13 +1369,13 @@ class AppWindow(ctk.CTk):
         status_row.grid(row=3, column=0, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(status_row, text="狀態 ").pack(side="left")
         self._status_dot = ctk.CTkLabel(
-            status_row, text="●", font=ctk.CTkFont(size=15),
+            status_row, text="●", font=FONT_BODY,
             text_color=("#CC2222", "#FF4444"),
         )
         self._status_dot.pack(side="left")
         self._status_label = ctk.CTkLabel(
             status_row, text=" 已停止",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=FONT_TITLE,
             text_color=("#CC2222", "#FF4444"),
         )
         self._status_label.pack(side="left")
@@ -828,7 +1383,7 @@ class AppWindow(ctk.CTk):
         # 啟動/停止按鈕
         self._start_btn = ctk.CTkButton(
             frame, text="▶  啟動模擬",
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=FONT_TITLE,
             height=52, corner_radius=10,
             command=self._toggle_simulation,
         )
@@ -838,7 +1393,7 @@ class AppWindow(ctk.CTk):
 
         ctk.CTkLabel(
             frame, text="管理 2 個虛擬 Xbox 360 手把",
-            font=ctk.CTkFont(size=10), text_color="gray55",
+            font=FONT_BODY, text_color="gray55",
         ).grid(row=5, column=0, padx=14, pady=(2, 10), sticky="w")
 
         # ── 實體手把偵測區塊 ──────────────────────────────────────────
@@ -851,78 +1406,19 @@ class AppWindow(ctk.CTk):
 
         ctk.CTkLabel(
             phys_row, text="實體手把",
-            font=ctk.CTkFont(size=12, weight="bold"), anchor="w",
+            font=FONT_TITLE, anchor="w",
         ).grid(row=0, column=0, sticky="w")
         ctk.CTkButton(
             phys_row, text="重新偵測", width=72, height=24,
-            font=ctk.CTkFont(size=10),
+            font=FONT_BODY,
             command=self._do_rescan,
         ).grid(row=0, column=1, sticky="e")
 
         self._phys_status_label = ctk.CTkLabel(
             frame, text="正在偵測…",
-            font=ctk.CTkFont(size=10), text_color="gray55", anchor="w",
+            font=FONT_BODY, text_color="gray55", anchor="w",
         )
         self._phys_status_label.grid(row=8, column=0, padx=14, pady=(0, 6), sticky="w")
-
-        # ── HidHide 區塊 ─────────────────────────────────────────────
-        ctk.CTkFrame(frame, height=1, fg_color="gray30").grid(
-            row=9, column=0, sticky="ew", padx=14, pady=4
-        )
-
-        ctk.CTkLabel(
-            frame, text="裝置屏蔽 (HidHide)",
-            font=ctk.CTkFont(size=12, weight="bold"), anchor="w",
-        ).grid(row=10, column=0, padx=14, pady=(8, 4), sticky="w")
-
-        # HidHide 狀態標籤
-        hh_status_text = (
-            "✓ HidHide 已就緒" if self._hidhide.available
-            else "✗ HidHide 未安裝"
-        )
-        hh_status_color = (
-            ("#1E8C38", "#33CC55") if self._hidhide.available
-            else ("#888888", "#AAAAAA")
-        )
-        ctk.CTkLabel(
-            frame, text=hh_status_text,
-            font=ctk.CTkFont(size=10), text_color=hh_status_color,
-        ).grid(row=11, column=0, padx=14, pady=(0, 6), sticky="w")
-
-        # 開關
-        hh_switch_row = ctk.CTkFrame(frame, fg_color="transparent")
-        hh_switch_row.grid(row=12, column=0, padx=14, pady=2, sticky="w")
-        ctk.CTkLabel(
-            hh_switch_row, text="啟用屏蔽", font=ctk.CTkFont(size=12)
-        ).pack(side="left", padx=(0, 8))
-        self._hidhide_var = ctk.StringVar(value="off")
-        self._hidhide_switch = ctk.CTkSwitch(
-            hh_switch_row,
-            text="",
-            variable=self._hidhide_var,
-            onvalue="on", offvalue="off",
-            command=self._toggle_hidhide,
-            state="normal" if self._hidhide.available else "disabled",
-        )
-        self._hidhide_switch.pack(side="left")
-
-        # 管理裝置按鈕
-        ctk.CTkButton(
-            frame, text="管理隱藏裝置…", height=32,
-            fg_color="transparent", border_width=1,
-            state="normal" if self._hidhide.available else "disabled",
-            command=self._open_device_manager,
-        ).grid(row=13, column=0, padx=14, pady=(4, 8), sticky="ew")
-
-        # 注意事項
-        warn = ctk.CTkFrame(frame, fg_color=("gray82", "gray20"), corner_radius=8)
-        warn.grid(row=14, column=0, padx=12, pady=(4, 12), sticky="ew")
-        ctk.CTkLabel(
-            warn,
-            text="⚠  需要 ViGEm Bus Driver\n    以及系統管理員權限",
-            font=ctk.CTkFont(size=10), text_color=("gray40", "gray58"),
-            justify="left",
-        ).pack(padx=10, pady=8, anchor="w")
 
         return frame
 
@@ -948,6 +1444,25 @@ class AppWindow(ctk.CTk):
             )
             tab.pack(fill="both", expand=True)
             self._controller_tabs.append(tab)
+
+        # ── 巨集分頁 ────────────────────────────────────────────────
+        tab_view.add("巨集")
+        self._build_macro_tab(tab_view.tab("巨集"))
+
+        # ── 巨集編輯分頁 ─────────────────────────────────────────────
+        tab_view.add("巨集編輯")
+        editor_parent = tab_view.tab("巨集編輯")
+        editor_parent.grid_columnconfigure(0, weight=1)
+        editor_parent.grid_rowconfigure(0, weight=1)
+        self._macro_editor = MacroEditorPanel(
+            parent=editor_parent,
+            controller_count=CONTROLLER_COUNT,
+        )
+        self._macro_editor.grid(row=0, column=0, sticky="nsew")
+
+        # ── 自動跟隨分頁 ─────────────────────────────────────────────
+        tab_view.add("自動跟隨")
+        self._build_follow_tab(tab_view.tab("自動跟隨"))
 
         return frame
 
@@ -1015,7 +1530,7 @@ class AppWindow(ctk.CTk):
             else 0
         )
         self._physical_listener = PhysicalGamepadListener(
-            on_button_event=self._mapper._on_physical_event,
+            on_button_event=self._on_physical_button_chain,
             on_analog_event=self._mapper._on_physical_analog,
             gamepad_index=phys_slot,
         )
@@ -1026,13 +1541,41 @@ class AppWindow(ctk.CTk):
         self._is_running = True
         self._update_virtual_slot_labels()
         self._update_status_ui()
+        # 啟動所有巨集槽（建立各自的 MacroEngine）
+        for slot in self._macro_slots:
+            slot.activate(self._manager)
+        # 註冊所有巨集熱鍵
+        self._register_all_hotkeys()
+        # 兩槽截圖區域相同時共用單一 mss 執行緒
+        r0 = self._profiles.get_follow_settings(0).get("capture_region")
+        r1 = self._profiles.get_follow_settings(1).get("capture_region")
+        if capture_regions_equal(r0, r1) and r0 is not None:
+            self._follow_shared_grabber = SharedMinimapGrabber(r0, fps=12.0)
+        else:
+            self._follow_shared_grabber = None
+        for panel in self._follow_panels:
+            panel.set_shared_grabber(self._follow_shared_grabber)
+        # 通知各跟隨面板：模擬已啟動（建立 FollowController 並啟用按鈕）
+        for panel in self._follow_panels:
+            panel.on_simulation_start()
 
     def _stop_simulation(self) -> None:
         for tab in self._controller_tabs:
             if tab._capture_in_progress:
                 tab.force_cancel_capture()
 
+        # 先停止所有跟隨面板
+        for panel in self._follow_panels:
+            panel.on_simulation_stop()
+
+        # 先停止所有巨集槽，再停止映射器
+        for slot in self._macro_slots:
+            slot.deactivate()
+        # 取消所有熱鍵
+        self._hotkey_manager.unregister_all()
+
         if self._mapper:
+            self._mapper.set_physical_output_override(None)
             self._mapper.stop()
         if self._manager:
             for i in range(CONTROLLER_COUNT):
@@ -1050,8 +1593,9 @@ class AppWindow(ctk.CTk):
         if self._mapper is None:
             return
 
-        # 鍵盤映射
-        kb_bindings: dict[str, ButtonBinding] = {}
+        # 鍵盤映射（按鈕 + 搖桿方向分開處理）
+        kb_bindings:    dict[str, ButtonBinding] = {}
+        stick_bindings: dict[str, StickBinding]  = {}
         for ci in range(CONTROLLER_COUNT):
             for b in self._profiles.get_bindings(ci):
                 key = b["key"]
@@ -1061,7 +1605,15 @@ class AppWindow(ctk.CTk):
                         controller_index=ci,
                         button=BUTTON_NAME_TO_CONST[btn],
                     )
+                elif btn in STICK_NAME_TO_AXIS:
+                    axis, direction = STICK_NAME_TO_AXIS[btn]
+                    stick_bindings[key] = StickBinding(
+                        controller_index=ci,
+                        axis=axis,
+                        direction=direction,
+                    )
         self._mapper.reload_bindings(kb_bindings)
+        self._mapper.reload_stick_bindings(stick_bindings)
 
         # 實體手把映射
         phys_bindings: dict[str, ButtonBinding] = {}
@@ -1126,39 +1678,6 @@ class AppWindow(ctk.CTk):
                 hover_color=self._btn_default_hover,
             )
 
-    # ── HidHide 控制 ──────────────────────────────────────────────────
-
-    def _apply_saved_hidhide_state(self) -> None:
-        """啟動時根據 profiles.json 中儲存的設定，自動開關 HidHide。"""
-        settings = self._profiles.get_hidhide_settings()
-        if settings.get("cloaking_on_start") and self._hidhide.available:
-            ok = self._hidhide.setup()
-            if ok:
-                self._hidhide_var.set("on")
-                self._hidhide_switch.select()
-
-    def _toggle_hidhide(self) -> None:
-        if self._hidhide_var.get() == "on":
-            ok = self._hidhide.setup()
-            if not ok:
-                messagebox.showerror(
-                    "HidHide 錯誤",
-                    "啟用 Cloaking 失敗。\n請確認以系統管理員身份執行，並確認 HidHide 已正確安裝。",
-                    parent=self,
-                )
-                self._hidhide_var.set("off")
-                self._hidhide_switch.deselect()
-        else:
-            self._hidhide.cleanup()
-
-        # 儲存偏好設定
-        settings = self._profiles.get_hidhide_settings()
-        settings["cloaking_on_start"] = (self._hidhide_var.get() == "on")
-        self._profiles.set_hidhide_settings(settings)
-
-    def _open_device_manager(self) -> None:
-        DeviceManagerWindow(self, self._hidhide)
-
     # ── Callbacks ─────────────────────────────────────────────────────
 
     def _on_bindings_changed(self) -> None:
@@ -1174,6 +1693,740 @@ class AppWindow(ctk.CTk):
             self._mapper.paused = False
 
     def _on_close(self) -> None:
+        for panel in self._follow_panels:
+            panel.flush_pending_save()
         self._stop_simulation()
-        self._hidhide.cleanup()
         self.destroy()
+
+    def _on_physical_button_chain(self, event: PhysicalEvent) -> None:
+        """先分派手把熱鍵，再交給 InputMapper（未映射按鍵仍可觸發熱鍵）。"""
+        if self._mapper is None:
+            return
+        self._hotkey_manager.dispatch_physical_button(
+            event.code,
+            event.value,
+            lambda cb: self.after(0, cb),
+        )
+        self._mapper._on_physical_event(event)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 熱鍵管理
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _register_all_hotkeys(self) -> None:
+        """模擬啟動後，將所有設定好的熱鍵全部註冊至 HotkeyManager。"""
+        # 全局停止
+        if self._global_stop_key:
+            self._hotkey_manager.register(
+                self._global_stop_key,
+                lambda: self.after(0, self._stop_all_macros),
+            )
+        if self._physical_route_hotkey:
+            self._hotkey_manager.register(
+                self._physical_route_hotkey,
+                lambda: self.after(0, self._toggle_physical_virtual_route),
+            )
+        # 各槽位熱鍵
+        for idx, slot in enumerate(self._macro_slots):
+            key = slot.get_hotkey()
+            if key:
+                self._hotkey_manager.register(
+                    key,
+                    lambda i=idx: self.after(0, lambda ii=i: self._trigger_slot_hotkey(ii)),
+                )
+        # 跟隨熱鍵由各 FollowSlotPanel.on_simulation_start() 自行登記
+
+    def _trigger_slot_hotkey(self, slot_idx: int) -> None:
+        """槽位熱鍵觸發（在主執行緒中執行）：切換播放/停止。"""
+        if 0 <= slot_idx < len(self._macro_slots):
+            self._macro_slots[slot_idx].toggle()
+
+    def _stop_all_macros(self) -> None:
+        """全局停止：停止所有執行中的巨集槽。"""
+        for slot in self._macro_slots:
+            slot._on_stop()
+
+    def _toggle_physical_virtual_route(self) -> None:
+        """熱鍵：實體手把輸出在虛擬控制器 1 / 2 之間切換。"""
+        if not self._is_running or self._mapper is None:
+            return
+        self._mapper.flush_physical_held_state()
+        if self._mapper.physical_output_override == 1:
+            self._mapper.set_physical_output_override(None)
+        else:
+            self._mapper.set_physical_output_override(1)
+
+    def _on_slot_hotkey_changed(self, slot: MacroSlotWidget, key_str: str | None) -> None:
+        """槽位熱鍵變更回呼：更新 HotkeyManager 並存檔。"""
+        if slot not in self._macro_slots:
+            return
+        slot_idx = self._macro_slots.index(slot)
+
+        # 找出並取消此槽位的舊熱鍵
+        hotkeys = self._profiles.get_macro_hotkeys()
+        old_key = hotkeys.get(f"slot_{slot_idx}")
+        if old_key:
+            self._hotkey_manager.unregister(old_key)
+
+        # 儲存新熱鍵
+        if key_str:
+            hotkeys[f"slot_{slot_idx}"] = key_str
+        else:
+            hotkeys.pop(f"slot_{slot_idx}", None)
+        self._profiles.set_macro_hotkeys(hotkeys)
+
+        # 若模擬執行中，立即重新註冊
+        if self._is_running and key_str:
+            self._hotkey_manager.register(
+                key_str,
+                lambda i=slot_idx: self.after(0, lambda ii=i: self._trigger_slot_hotkey(ii)),
+            )
+
+    def _on_slot_script_changed(self, slot: MacroSlotWidget, path: str | None) -> None:
+        """槽位腳本路徑變更回呼：將路徑存入設定檔，下次啟動自動還原。"""
+        if slot not in self._macro_slots:
+            return
+        slot_idx = self._macro_slots.index(slot)
+        scripts = self._profiles.get_macro_scripts()
+        if path:
+            scripts[f"slot_{slot_idx}"] = path
+        else:
+            scripts.pop(f"slot_{slot_idx}", None)
+        self._profiles.set_macro_scripts(scripts)
+
+    # ── 自動跟隨：UI 建立 ────────────────────────────────────────────────────
+
+    def _build_follow_tab(self, parent: ctk.CTkFrame) -> None:
+        """建立「自動跟隨」分頁：內嵌 CTkTabview，各槽各放一個 FollowSlotPanel。"""
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
+
+        inner_tab = ctk.CTkTabview(parent, corner_radius=8)
+        inner_tab.grid(row=0, column=0, sticky="nsew")
+        self._follow_inner_tabview = inner_tab
+
+        def _tab_visible_for(si: int):
+            def _fn() -> bool:
+                try:
+                    return inner_tab.get() == f"跟隨 {si + 1}"
+                except Exception:
+                    return True
+            return _fn
+
+        self._follow_panels = []
+        for slot in range(FOLLOW_SLOT_COUNT):
+            label = f"跟隨 {slot + 1}"
+            inner_tab.add(label)
+            panel = FollowSlotPanel(
+                parent          = inner_tab.tab(label),
+                slot_index      = slot,
+                profile_manager = self._profiles,
+                get_manager     = lambda: self._manager,
+                hotkey_manager  = self._hotkey_manager,
+                is_tab_visible  = _tab_visible_for(slot),
+            )
+            panel.pack(fill="both", expand=True)
+            self._follow_panels.append(panel)
+
+    # ── 全局停止熱鍵捕獲 ──────────────────────────────────────────────────
+
+    def _start_gs_capture(self) -> None:
+        if self._gs_capture_active or self._pr_capture_active:
+            return
+        self._gs_capture_active = True
+        self._gs_hook_fired[0] = False
+
+        self._gs_set_btn.configure(
+            text="按任意鍵…（取消點此）",
+            fg_color=("#C87020", "#7A4400"),
+            hover_color=("#A85E10", "#5A3200"),
+            command=self._cancel_gs_capture,
+            width=145,
+        )
+        self._gs_badge.pack_forget()
+        self._gs_clear_btn.pack_forget()
+
+        self._on_capture_start()
+
+        def _one_shot(event: keyboard.KeyboardEvent) -> None:
+            if event.event_type == keyboard.KEY_DOWN and not self._gs_hook_fired[0]:
+                self._gs_hook_fired[0] = True
+                captured = event.name
+                self.after(0, lambda k=captured: self._finalize_gs_capture(k))
+
+        self._gs_capture_hook = keyboard.hook(_one_shot, suppress=False)
+
+    def _finalize_gs_capture(self, key: str) -> None:
+        if self._gs_capture_hook is not None:
+            try:
+                keyboard.unhook(self._gs_capture_hook)
+            except Exception:
+                pass
+            self._gs_capture_hook = None
+
+        self._gs_capture_active = False
+
+        # 取消舊的全局停止熱鍵
+        if self._global_stop_key:
+            self._hotkey_manager.unregister(self._global_stop_key)
+
+        self._global_stop_key = key.lower()
+        self._update_gs_ui()
+        self._on_capture_end()
+
+        # 儲存
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys["global_stop"] = self._global_stop_key
+        self._profiles.set_macro_hotkeys(hotkeys)
+
+        # 若模擬執行中，立即註冊
+        if self._is_running:
+            self._hotkey_manager.register(
+                self._global_stop_key,
+                lambda: self.after(0, self._stop_all_macros),
+            )
+
+    def _cancel_gs_capture(self) -> None:
+        if self._gs_capture_hook is not None:
+            try:
+                keyboard.unhook(self._gs_capture_hook)
+            except Exception:
+                pass
+            self._gs_capture_hook = None
+        self._gs_capture_active = False
+        self._update_gs_ui()
+        self._on_capture_end()
+
+    def _clear_gs_hotkey(self) -> None:
+        if self._global_stop_key:
+            self._hotkey_manager.unregister(self._global_stop_key)
+        self._global_stop_key = None
+        self._update_gs_ui()
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys.pop("global_stop", None)
+        self._profiles.set_macro_hotkeys(hotkeys)
+
+    def _sync_gs_pad_combo(self) -> None:
+        if not hasattr(self, "_gs_pad_combo"):
+            return
+        self._gs_pad_combo_suppress = True
+        try:
+            k = self._global_stop_key
+            if k and is_pad_hotkey(k):
+                code = parse_pad_code(k)
+                disp = PHYSICAL_BUTTON_DISPLAY.get(code or "", PAD_COMBO_NONE_LABEL)
+                self._gs_pad_combo.set(disp)
+            else:
+                self._gs_pad_combo.set(PAD_COMBO_NONE_LABEL)
+        finally:
+            self._gs_pad_combo_suppress = False
+
+    def _on_gs_pad_combo_change(self, choice: str) -> None:
+        if getattr(self, "_gs_pad_combo_suppress", False):
+            return
+        if choice == PAD_COMBO_NONE_LABEL:
+            if self._global_stop_key and is_pad_hotkey(self._global_stop_key):
+                if self._global_stop_key:
+                    self._hotkey_manager.unregister(self._global_stop_key)
+                self._global_stop_key = None
+                self._update_gs_ui()
+                hotkeys = self._profiles.get_macro_hotkeys()
+                hotkeys.pop("global_stop", None)
+                self._profiles.set_macro_hotkeys(hotkeys)
+            return
+        code = PHYSICAL_DISPLAY_TO_CODE.get(choice)
+        if not code:
+            return
+        if self._global_stop_key:
+            self._hotkey_manager.unregister(self._global_stop_key)
+        spec = normalize_hotkey_spec(f"pad:{code}")
+        self._global_stop_key = spec
+        self._update_gs_ui()
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys["global_stop"] = spec
+        self._profiles.set_macro_hotkeys(hotkeys)
+        if self._is_running:
+            self._hotkey_manager.register(
+                spec, lambda: self.after(0, self._stop_all_macros),
+            )
+
+    def _update_gs_ui(self) -> None:
+        """根據 _global_stop_key 刷新全局停止熱鍵按鈕顯示。"""
+        if not hasattr(self, "_gs_set_btn"):
+            return
+        if self._global_stop_key:
+            self._gs_set_btn.configure(
+                text="重新設定",
+                fg_color="transparent", border_width=1,
+                hover_color=("gray70", "gray32"),
+                command=self._start_gs_capture,
+                width=72,
+            )
+            disp = format_hotkey_display(self._global_stop_key)
+            self._gs_badge.configure(text=f"  {disp}  ")
+            self._gs_badge.pack(side="left", padx=(0, 4))
+            self._gs_clear_btn.pack(side="left", padx=(0, 4))
+        else:
+            self._gs_set_btn.configure(
+                text="點擊設定",
+                fg_color="transparent", border_width=1,
+                hover_color=("gray70", "gray32"),
+                command=self._start_gs_capture,
+                width=80,
+            )
+            self._gs_badge.pack_forget()
+            self._gs_clear_btn.pack_forget()
+        self._sync_gs_pad_combo()
+
+    # ── 實體手把暫切虛擬槽熱鍵（與全局停止分開欄位）──────────────────────────
+
+    def _start_pr_capture(self) -> None:
+        if self._pr_capture_active or self._gs_capture_active:
+            return
+        self._pr_capture_active = True
+        self._pr_hook_fired[0] = False
+
+        self._pr_set_btn.configure(
+            text="按任意鍵…（取消點此）",
+            fg_color=("#C87020", "#7A4400"),
+            hover_color=("#A85E10", "#5A3200"),
+            command=self._cancel_pr_capture,
+            width=145,
+        )
+        self._pr_badge.pack_forget()
+        self._pr_clear_btn.pack_forget()
+
+        self._on_capture_start()
+
+        def _one_shot(event: keyboard.KeyboardEvent) -> None:
+            if event.event_type == keyboard.KEY_DOWN and not self._pr_hook_fired[0]:
+                self._pr_hook_fired[0] = True
+                captured = event.name
+                self.after(0, lambda k=captured: self._finalize_pr_capture(k))
+
+        self._pr_capture_hook = keyboard.hook(_one_shot, suppress=False)
+
+    def _finalize_pr_capture(self, key: str) -> None:
+        if self._pr_capture_hook is not None:
+            try:
+                keyboard.unhook(self._pr_capture_hook)
+            except Exception:
+                pass
+            self._pr_capture_hook = None
+
+        self._pr_capture_active = False
+
+        if self._physical_route_hotkey:
+            self._hotkey_manager.unregister(self._physical_route_hotkey)
+
+        spec = normalize_hotkey_spec(key.lower()) or key.lower()
+        self._physical_route_hotkey = spec
+        self._update_pr_ui()
+        self._on_capture_end()
+
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys["physical_route_toggle"] = spec
+        self._profiles.set_macro_hotkeys(hotkeys)
+
+        if self._is_running:
+            self._hotkey_manager.register(
+                spec,
+                lambda: self.after(0, self._toggle_physical_virtual_route),
+            )
+
+    def _cancel_pr_capture(self) -> None:
+        if self._pr_capture_hook is not None:
+            try:
+                keyboard.unhook(self._pr_capture_hook)
+            except Exception:
+                pass
+            self._pr_capture_hook = None
+        self._pr_capture_active = False
+        self._update_pr_ui()
+        self._on_capture_end()
+
+    def _clear_pr_hotkey(self) -> None:
+        if self._physical_route_hotkey:
+            self._hotkey_manager.unregister(self._physical_route_hotkey)
+        self._physical_route_hotkey = None
+        self._update_pr_ui()
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys.pop("physical_route_toggle", None)
+        self._profiles.set_macro_hotkeys(hotkeys)
+
+    def _sync_pr_pad_combo(self) -> None:
+        if not hasattr(self, "_pr_pad_combo"):
+            return
+        self._pr_pad_combo_suppress = True
+        try:
+            k = self._physical_route_hotkey
+            if k and is_pad_hotkey(k):
+                code = parse_pad_code(k)
+                disp = PHYSICAL_BUTTON_DISPLAY.get(code or "", PAD_COMBO_NONE_LABEL)
+                self._pr_pad_combo.set(disp)
+            else:
+                self._pr_pad_combo.set(PAD_COMBO_NONE_LABEL)
+        finally:
+            self._pr_pad_combo_suppress = False
+
+    def _on_pr_pad_combo_change(self, choice: str) -> None:
+        if getattr(self, "_pr_pad_combo_suppress", False):
+            return
+        if choice == PAD_COMBO_NONE_LABEL:
+            if self._physical_route_hotkey and is_pad_hotkey(self._physical_route_hotkey):
+                self._hotkey_manager.unregister(self._physical_route_hotkey)
+                self._physical_route_hotkey = None
+                self._update_pr_ui()
+                hotkeys = self._profiles.get_macro_hotkeys()
+                hotkeys.pop("physical_route_toggle", None)
+                self._profiles.set_macro_hotkeys(hotkeys)
+            return
+        code = PHYSICAL_DISPLAY_TO_CODE.get(choice)
+        if not code:
+            return
+        if self._physical_route_hotkey:
+            self._hotkey_manager.unregister(self._physical_route_hotkey)
+        spec = normalize_hotkey_spec(f"pad:{code}")
+        self._physical_route_hotkey = spec
+        self._update_pr_ui()
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys["physical_route_toggle"] = spec
+        self._profiles.set_macro_hotkeys(hotkeys)
+        if self._is_running:
+            self._hotkey_manager.register(
+                spec,
+                lambda: self.after(0, self._toggle_physical_virtual_route),
+            )
+
+    def _update_pr_ui(self) -> None:
+        if not hasattr(self, "_pr_set_btn"):
+            return
+        if self._physical_route_hotkey:
+            self._pr_set_btn.configure(
+                text="重新設定",
+                fg_color="transparent", border_width=1,
+                hover_color=("gray70", "gray32"),
+                command=self._start_pr_capture,
+                width=72,
+            )
+            disp = format_hotkey_display(self._physical_route_hotkey)
+            self._pr_badge.configure(text=f"  {disp}  ")
+            self._pr_badge.pack(side="left", padx=(0, 4))
+            self._pr_clear_btn.pack(side="left", padx=(0, 4))
+        else:
+            self._pr_set_btn.configure(
+                text="點擊設定",
+                fg_color="transparent", border_width=1,
+                hover_color=("gray70", "gray32"),
+                command=self._start_pr_capture,
+                width=80,
+            )
+            self._pr_badge.pack_forget()
+            self._pr_clear_btn.pack_forget()
+        self._sync_pr_pad_combo()
+
+    def _build_macro_tab(self, parent: ctk.CTkFrame) -> None:
+        """建立「巨集」分頁：熱鍵設定 + 多槽位可捲動清單 + 新增按鈕。"""
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+
+        # ── 全局熱鍵設定卡片 ─────────────────────────────────────────
+        hk_card = ctk.CTkFrame(parent, corner_radius=10)
+        hk_card.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        hk_card.grid_columnconfigure(0, weight=1)
+
+        _hk_pad_vals = [PAD_COMBO_NONE_LABEL] + list(PHYSICAL_BUTTON_DISPLAY.values())
+
+        # 卡片標題
+        title_row = ctk.CTkFrame(hk_card, fg_color="transparent")
+        title_row.pack(fill="x", padx=14, pady=(10, 6))
+        title_row.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            title_row,
+            text="熱鍵設定",
+            font=FONT_TITLE,
+            anchor="w",
+        ).pack(side="left")
+
+        ctk.CTkLabel(
+            title_row,
+            text="啟動模擬後生效  ·  鍵盤或實體手把（XInput）",
+            font=FONT_BODY,
+            text_color="gray50",
+        ).pack(side="right")
+
+        # 全局停止熱鍵：鍵盤捕獲 + 手把下拉（互斥，存同一欄位）
+        gs_block = ctk.CTkFrame(hk_card, fg_color="transparent")
+        gs_block.pack(fill="x", padx=14, pady=(0, 10))
+
+        gs_row = ctk.CTkFrame(gs_block, fg_color="transparent")
+        gs_row.pack(fill="x")
+
+        ctk.CTkLabel(
+            gs_row,
+            text="全局停止（停止所有巨集）：",
+            font=FONT_BODY,
+        ).pack(side="left", padx=(0, 8))
+
+        self._gs_set_btn = ctk.CTkButton(
+            gs_row, text="點擊設定", width=80, height=26,
+            font=FONT_BODY,
+            fg_color="transparent", border_width=1,
+            command=self._start_gs_capture,
+        )
+        self._gs_set_btn.pack(side="left", padx=(0, 4))
+
+        self._gs_badge = ctk.CTkLabel(
+            gs_row, text="",
+            font=FONT_MONO,
+            fg_color=("#992222", "#771818"), corner_radius=4,
+            text_color="white",
+        )
+        self._gs_badge.pack_forget()
+
+        self._gs_clear_btn = ctk.CTkButton(
+            gs_row, text="✕", width=22, height=22,
+            fg_color="transparent",
+            hover_color=("gray70", "gray32"),
+            text_color=("gray45", "gray60"),
+            font=FONT_TITLE,
+            command=self._clear_gs_hotkey,
+        )
+        self._gs_clear_btn.pack_forget()
+
+        ctk.CTkLabel(
+            gs_row,
+            text="（鍵盤）",
+            font=FONT_BODY, text_color="gray45",
+        ).pack(side="left", padx=(8, 0))
+
+        gs_pad_row = ctk.CTkFrame(gs_block, fg_color="transparent")
+        gs_pad_row.pack(fill="x", pady=(6, 0))
+
+        ctk.CTkLabel(
+            gs_pad_row,
+            text="或 手把（XInput，與上方擇一）：",
+            font=FONT_BODY, text_color="gray55",
+        ).pack(side="left", padx=(0, 8))
+
+        self._gs_pad_combo_suppress = False
+        self._gs_pad_combo = ctk.CTkComboBox(
+            gs_pad_row,
+            values=_hk_pad_vals,
+            width=280,
+            height=26,
+            font=FONT_BODY,
+            state="readonly" if XINPUT_AVAILABLE else "disabled",
+            command=self._on_gs_pad_combo_change,
+        )
+        self._gs_pad_combo.set(PAD_COMBO_NONE_LABEL)
+        self._gs_pad_combo.pack(side="left", padx=(0, 8))
+        if not XINPUT_AVAILABLE:
+            ctk.CTkLabel(
+                gs_pad_row,
+                text="（目前無法使用 XInput）",
+                font=FONT_BODY,
+                text_color="gray45",
+            ).pack(side="left")
+
+        ctk.CTkLabel(
+            gs_block,
+            text="手把熱鍵與「實體→虛擬映射」分開；同一顆實體鍵可能同時觸發兩者。",
+            font=FONT_BODY,
+            text_color="gray45",
+            wraplength=720,
+            anchor="w",
+        ).pack(fill="x", pady=(6, 0))
+
+        pr_block = ctk.CTkFrame(hk_card, fg_color="transparent")
+        pr_block.pack(fill="x", padx=14, pady=(4, 10))
+
+        ctk.CTkLabel(
+            pr_block,
+            text="實體手把暫切虛擬控制器 2：按一下將實體輸出改導向虛擬手把 2，再按還原為設定檔中的目標。",
+            font=FONT_BODY,
+            text_color="gray50",
+            wraplength=720,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        pr_row = ctk.CTkFrame(pr_block, fg_color="transparent")
+        pr_row.pack(fill="x")
+
+        ctk.CTkLabel(
+            pr_row,
+            text="切換熱鍵：",
+            font=FONT_BODY,
+        ).pack(side="left", padx=(0, 8))
+
+        self._pr_set_btn = ctk.CTkButton(
+            pr_row, text="點擊設定", width=80, height=26,
+            font=FONT_BODY,
+            fg_color="transparent", border_width=1,
+            command=self._start_pr_capture,
+        )
+        self._pr_set_btn.pack(side="left", padx=(0, 4))
+
+        self._pr_badge = ctk.CTkLabel(
+            pr_row, text="",
+            font=FONT_MONO,
+            fg_color=("#1E6B8F", "#154A63"), corner_radius=4,
+            text_color="white",
+        )
+        self._pr_badge.pack_forget()
+
+        self._pr_clear_btn = ctk.CTkButton(
+            pr_row, text="✕", width=22, height=22,
+            fg_color="transparent",
+            hover_color=("gray70", "gray32"),
+            text_color=("gray45", "gray60"),
+            font=FONT_TITLE,
+            command=self._clear_pr_hotkey,
+        )
+        self._pr_clear_btn.pack_forget()
+
+        ctk.CTkLabel(
+            pr_row,
+            text="（鍵盤）",
+            font=FONT_BODY, text_color="gray45",
+        ).pack(side="left", padx=(8, 0))
+
+        pr_pad_row = ctk.CTkFrame(pr_block, fg_color="transparent")
+        pr_pad_row.pack(fill="x", pady=(6, 0))
+
+        ctk.CTkLabel(
+            pr_pad_row,
+            text="或 手把（XInput，與上方擇一）：",
+            font=FONT_BODY, text_color="gray55",
+        ).pack(side="left", padx=(0, 8))
+
+        self._pr_pad_combo_suppress = False
+        self._pr_pad_combo = ctk.CTkComboBox(
+            pr_pad_row,
+            values=_hk_pad_vals,
+            width=280,
+            height=26,
+            font=FONT_BODY,
+            state="readonly" if XINPUT_AVAILABLE else "disabled",
+            command=self._on_pr_pad_combo_change,
+        )
+        self._pr_pad_combo.set(PAD_COMBO_NONE_LABEL)
+        self._pr_pad_combo.pack(side="left", padx=(0, 8))
+
+        # ── 可捲動的槽位容器 ─────────────────────────────────────────
+        self._macro_scroll = ctk.CTkScrollableFrame(parent, label_text="")
+        self._macro_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(2, 4))
+        self._macro_scroll.grid_columnconfigure(0, weight=1)
+
+        # ── 底部工具列 ───────────────────────────────────────────────
+        footer = ctk.CTkFrame(parent, fg_color="transparent")
+        footer.grid(row=2, column=0, sticky="ew", padx=8, pady=(2, 8))
+
+        self._add_slot_btn = ctk.CTkButton(
+            footer, text="＋  新增巨集槽", width=130,
+            fg_color="transparent", border_width=1,
+            command=self._add_macro_slot,
+        )
+        self._add_slot_btn.pack(side="left", padx=(0, 10))
+
+        self._slot_count_label = ctk.CTkLabel(
+            footer, text="",
+            font=FONT_BODY, text_color="gray55",
+        )
+        self._slot_count_label.pack(side="left")
+
+        # 從設定檔載入全局停止熱鍵、實體切槽熱鍵
+        saved_hk = self._profiles.get_macro_hotkeys()
+        gs_key = saved_hk.get("global_stop")
+        if gs_key:
+            self._global_stop_key = normalize_hotkey_spec(str(gs_key)) or str(gs_key)
+            self._update_gs_ui()
+        pr_key = saved_hk.get("physical_route_toggle")
+        if pr_key:
+            self._physical_route_hotkey = (
+                normalize_hotkey_spec(str(pr_key)) or str(pr_key)
+            )
+            self._update_pr_ui()
+
+        # 預設建立 2 個槽位（會從設定檔載入各自的熱鍵）
+        for _ in range(2):
+            self._add_macro_slot()
+
+    _MAX_MACRO_SLOTS = 5
+
+    def _add_macro_slot(self) -> None:
+        """新增一個巨集槽位（最多 _MAX_MACRO_SLOTS 個）。"""
+        if len(self._macro_slots) >= self._MAX_MACRO_SLOTS:
+            messagebox.showinfo(
+                "已達上限",
+                f"最多同時管理 {self._MAX_MACRO_SLOTS} 個巨集槽位。",
+                parent=self,
+            )
+            return
+
+        idx = len(self._macro_slots)
+        slot = MacroSlotWidget(
+            parent=self._macro_scroll,
+            slot_index=idx,
+            controller_count=CONTROLLER_COUNT,
+            on_remove=self._remove_macro_slot,
+            on_hotkey_capture_start=self._on_capture_start,
+            on_hotkey_capture_end=self._on_capture_end,
+        )
+        slot.on_hotkey_changed = lambda key, s=slot: self._on_slot_hotkey_changed(s, key)
+        slot.on_script_path_changed = lambda p, s=slot: self._on_slot_script_changed(s, p)
+        slot.pack(fill="x", padx=4, pady=4)
+        self._macro_slots.append(slot)
+
+        # 從設定檔載入此槽位的已儲存熱鍵
+        saved_hk = self._profiles.get_macro_hotkeys()
+        saved_key = saved_hk.get(f"slot_{idx}")
+        if saved_key:
+            slot.set_hotkey_display(saved_key)
+
+        # 從設定檔還原腳本路徑（在 activate 之前設定，讓引擎啟動時自動載入）
+        saved_scripts = self._profiles.get_macro_scripts()
+        saved_path = saved_scripts.get(f"slot_{idx}")
+        if saved_path:
+            slot.load_path(saved_path)
+
+        # 若模擬已在執行，立即啟用此槽位並註冊熱鍵
+        if self._is_running and self._manager:
+            slot.activate(self._manager)
+            if saved_key:
+                self._hotkey_manager.register(
+                    saved_key,
+                    lambda i=idx: self.after(0, lambda ii=i: self._trigger_slot_hotkey(ii)),
+                )
+
+        self._update_slot_count_label()
+
+    def _remove_macro_slot(self, slot: MacroSlotWidget) -> None:
+        """移除指定槽位，清除熱鍵，並重新編號剩餘槽位。"""
+        if slot not in self._macro_slots:
+            return
+        # 取消此槽位的熱鍵
+        old_key = slot.get_hotkey()
+        if old_key:
+            self._hotkey_manager.unregister(old_key)
+        slot.deactivate()
+        slot.pack_forget()
+        slot.destroy()
+        self._macro_slots.remove(slot)
+        self._update_slot_count_label()
+
+    def _update_slot_count_label(self) -> None:
+        n = len(self._macro_slots)
+        limit = self._MAX_MACRO_SLOTS
+        if hasattr(self, "_slot_count_label"):
+            self._slot_count_label.configure(
+                text=f"{n} / {limit} 個槽位"
+                     + ("（已滿）" if n >= limit else ""),
+                text_color="gray45" if n >= limit else "gray55",
+            )
+        if hasattr(self, "_add_slot_btn"):
+            self._add_slot_btn.configure(
+                state="disabled" if n >= limit else "normal"
+            )
+

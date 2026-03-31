@@ -1,0 +1,30 @@
+{
+  "name": "1",
+  "controller": 0,
+  "loop": true,
+  "actions": [
+    {
+      "type": "button_press",
+      "button": "Y",
+      "duration_ms": 10
+    },
+    {
+      "type": "button_press",
+      "button": "X",
+      "duration_ms": 10
+    },
+    {
+      "type": "wait",
+      "duration_ms": 100
+    },
+    {
+      "type": "button_press",
+      "button": "X",
+      "duration_ms": 10
+    },
+    {
+      "type": "wait",
+      "duration_ms": 180
+    }
+  ]
+}

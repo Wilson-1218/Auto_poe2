@@ -1,0 +1,20 @@
+{
+  "name": "PS4 / PS5 Controller (DS4Windows)",
+  "description": "PlayStation 4/5 控制器透過 DS4Windows 以 XInput 模式模擬。PS 按鍵對應：Cross→A、Circle→B、Square→X、Triangle→Y、L1→LB、R1→RB、Share→BACK、Options→START、L3/R3 直通。",
+  "physical_bindings": [
+    {"physical_button": "BTN_SOUTH",  "button": "A"},
+    {"physical_button": "BTN_EAST",   "button": "B"},
+    {"physical_button": "BTN_WEST",   "button": "X"},
+    {"physical_button": "BTN_NORTH",  "button": "Y"},
+    {"physical_button": "BTN_TL",     "button": "LB"},
+    {"physical_button": "BTN_TR",     "button": "RB"},
+    {"physical_button": "BTN_SELECT", "button": "BACK"},
+    {"physical_button": "BTN_START",  "button": "START"},
+    {"physical_button": "BTN_THUMBL", "button": "L3"},
+    {"physical_button": "BTN_THUMBR", "button": "R3"},
+    {"physical_button": "DPAD_UP",    "button": "D-PAD UP"},
+    {"physical_button": "DPAD_DOWN",  "button": "D-PAD DOWN"},
+    {"physical_button": "DPAD_LEFT",  "button": "D-PAD LEFT"},
+    {"physical_button": "DPAD_RIGHT", "button": "D-PAD RIGHT"}
+  ]
+}

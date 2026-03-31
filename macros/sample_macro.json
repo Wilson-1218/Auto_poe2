@@ -1,0 +1,27 @@
+{
+  "name": "示範腳本：A鍵按壓 + 左搖桿向上",
+  "controller": 0,
+  "loop": true,
+  "actions": [
+    {
+      "type": "button_press",
+      "button": "A",
+      "duration_ms": 100
+    },
+    {
+      "type": "wait",
+      "duration_ms": 1000
+    },
+    {
+      "type": "joystick",
+      "stick": "left",
+      "x": 0.0,
+      "y": 1.0,
+      "duration_ms": 2000
+    },
+    {
+      "type": "wait",
+      "duration_ms": 100
+    }
+  ]
+}

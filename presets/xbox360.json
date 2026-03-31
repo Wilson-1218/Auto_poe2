@@ -1,0 +1,20 @@
+{
+  "name": "Xbox 360 / Xbox One Controller",
+  "description": "標準 Xbox 360 或 Xbox One 控制器（原生 XInput），按鍵位置與虛擬 Xbox 360 完全對應，直通映射無需調整。",
+  "physical_bindings": [
+    {"physical_button": "BTN_SOUTH",  "button": "A"},
+    {"physical_button": "BTN_EAST",   "button": "B"},
+    {"physical_button": "BTN_WEST",   "button": "X"},
+    {"physical_button": "BTN_NORTH",  "button": "Y"},
+    {"physical_button": "BTN_TL",     "button": "LB"},
+    {"physical_button": "BTN_TR",     "button": "RB"},
+    {"physical_button": "BTN_SELECT", "button": "BACK"},
+    {"physical_button": "BTN_START",  "button": "START"},
+    {"physical_button": "BTN_THUMBL", "button": "L3"},
+    {"physical_button": "BTN_THUMBR", "button": "R3"},
+    {"physical_button": "DPAD_UP",    "button": "D-PAD UP"},
+    {"physical_button": "DPAD_DOWN",  "button": "D-PAD DOWN"},
+    {"physical_button": "DPAD_LEFT",  "button": "D-PAD LEFT"},
+    {"physical_button": "DPAD_RIGHT", "button": "D-PAD RIGHT"}
+  ]
+}

@@ -3,28 +3,23 @@
     {
       "id": 0,
       "name": "Controller 1",
-      "bindings": [
-        {
-          "key": "3",
-          "button": "A"
-        }
-      ],
+      "bindings": [],
       "physical_bindings": [
         {
           "physical_button": "BTN_SOUTH",
-          "button": "A"
-        },
-        {
-          "physical_button": "BTN_EAST",
           "button": "B"
         },
         {
+          "physical_button": "BTN_EAST",
+          "button": "A"
+        },
+        {
           "physical_button": "BTN_WEST",
-          "button": "X"
+          "button": "Y"
         },
         {
           "physical_button": "BTN_NORTH",
-          "button": "Y"
+          "button": "X"
         },
         {
           "physical_button": "BTN_TL",
@@ -73,6 +68,22 @@
       "name": "Controller 2",
       "bindings": [
         {
+          "key": "up",
+          "button": "LS UP"
+        },
+        {
+          "key": "down",
+          "button": "LS DOWN"
+        },
+        {
+          "key": "left",
+          "button": "LS LEFT"
+        },
+        {
+          "key": "right",
+          "button": "LS RIGHT"
+        },
+        {
           "key": "1",
           "button": "A"
         },
@@ -81,19 +92,114 @@
           "button": "B"
         },
         {
-          "key": "up",
-          "button": "D-PAD UP"
+          "key": "4",
+          "button": "X"
         },
         {
-          "key": "4",
-          "button": "RB"
+          "key": "5",
+          "button": "Y"
         }
       ],
       "physical_bindings": []
     }
   ],
-  "hidhide": {
-    "cloaking_on_start": false,
-    "hidden_devices": []
+  "macro_hotkeys": {
+    "slot_0": "pad:BTN_THUMBL",
+    "global_stop": "f12",
+    "physical_route_toggle": "decimal"
+  },
+  "macro_scripts": {
+    "slot_0": "F:/Cursor_project/Auto_poe2/macros/1.json",
+    "slot_1": "F:/Cursor_project/Auto_poe2/macros/sample_macro.json"
+  },
+  "follow_settings": {
+    "controller": 0,
+    "stop_distance": 40.8,
+    "stick_magnitude": 1.0,
+    "invert_y": false,
+    "wall_margin_px": 3,
+    "debug_mode": false,
+    "follow_hotkey": "f9",
+    "capture_region": {
+      "top": 10,
+      "left": 1562,
+      "width": 344,
+      "height": 251
+    },
+    "self_hsv_lower": [
+      50,
+      180,
+      180
+    ],
+    "self_hsv_upper": [
+      75,
+      255,
+      255
+    ],
+    "target_hsv_lower": [
+      138,
+      210,
+      180
+    ],
+    "target_hsv_upper": [
+      165,
+      255,
+      255
+    ],
+    "wall_hsv_lower": [
+      18,
+      150,
+      150
+    ],
+    "wall_hsv_upper": [
+      40,
+      255,
+      255
+    ]
+  },
+  "follow_settings_1": {
+    "controller": 1,
+    "stop_distance": 25.0,
+    "stick_magnitude": 1.0,
+    "invert_y": false,
+    "wall_margin_px": 5,
+    "debug_mode": false,
+    "follow_hotkey": "pad:BTN_THUMBR",
+    "capture_region": {
+      "top": 10,
+      "left": 1562,
+      "width": 344,
+      "height": 251
+    },
+    "self_hsv_lower": [
+      50,
+      180,
+      180
+    ],
+    "self_hsv_upper": [
+      75,
+      255,
+      255
+    ],
+    "target_hsv_lower": [
+      138,
+      210,
+      180
+    ],
+    "target_hsv_upper": [
+      165,
+      255,
+      255
+    ],
+    "wall_hsv_lower": [
+      18,
+      150,
+      150
+    ],
+    "wall_hsv_upper": [
+      40,
+      255,
+      255
+    ]
   }
 }

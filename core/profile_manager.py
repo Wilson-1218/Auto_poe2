@@ -14,6 +14,7 @@ CONFIG_DIR = Path(__file__).parent.parent / "config"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
 
 CONTROLLER_COUNT = 2
+FOLLOW_SLOT_COUNT = 2
 
 # 程式內建的預設映射（僅在 profiles.json 不存在時使用）
 _DEFAULT_PROFILE: dict = {
@@ -48,14 +49,19 @@ _DEFAULT_PROFILE: dict = {
         {
             "id": 1,
             "name": "Controller 2",
-            "bindings": [],
+            "bindings": [
+                # 方向鍵 → 左搖桿（供自動跟隨 / 手動移動使用）
+                {"key": "up",    "button": "LS UP"},
+                {"key": "down",  "button": "LS DOWN"},
+                {"key": "left",  "button": "LS LEFT"},
+                {"key": "right", "button": "LS RIGHT"},
+                # 數字鍵盤 1/2 → A/B
+                {"key": "num 1", "button": "A"},
+                {"key": "num 2", "button": "B"},
+            ],
             "physical_bindings": [],
         },
     ],
-    "hidhide": {
-        "cloaking_on_start": False,
-        "hidden_devices": [],
-    },
 }
 
 
@@ -164,17 +170,108 @@ class ProfileManager:
             f"實體映射已儲存（共 {len(bindings)} 條）。"
         )
 
-    def get_hidhide_settings(self) -> dict:
-        """取得 HidHide 相關設定（若不存在則回傳預設值）。"""
-        return self.data.setdefault(
-            "hidhide",
-            {"cloaking_on_start": False, "hidden_devices": []},
-        )
+    def get_macro_hotkeys(self) -> dict:
+        """
+        取得巨集熱鍵設定。
 
-    def set_hidhide_settings(self, settings: dict) -> None:
-        """更新 HidHide 設定並立即存檔。"""
-        self.data["hidhide"] = settings
+        回傳格式：
+            {
+              "global_stop": "f9",      # 全局停止鍵（可為 None）
+              "physical_route_toggle": "f12",  # 實體手把暫切虛擬控制器 2（可省略）
+              "slot_0": "f1",           # 槽位 0 的切換鍵
+              "slot_1": "f2",           # 槽位 1 的切換鍵
+              ...
+            }
+        """
+        return self.data.setdefault("macro_hotkeys", {})
+
+    def set_macro_hotkeys(self, hotkeys: dict) -> None:
+        """更新巨集熱鍵設定並立即存檔。"""
+        self.data["macro_hotkeys"] = hotkeys
         self.save()
+
+    def get_macro_scripts(self) -> dict:
+        """
+        取得各巨集槽位上次載入的腳本路徑。
+
+        回傳格式：
+            {
+              "slot_0": "/path/to/script.json",
+              "slot_1": "/path/to/other.json",
+              ...
+            }
+        """
+        return self.data.setdefault("macro_scripts", {})
+
+    def set_macro_scripts(self, scripts: dict) -> None:
+        """更新巨集腳本路徑並立即存檔。"""
+        self.data["macro_scripts"] = scripts
+        self.save()
+
+    # ── 自動跟隨設定 ─────────────────────────────────────────────────────
+
+    _FOLLOW_DEFAULTS: dict = {
+        "controller":      1,      # 0-based 索引，預設 Controller 2
+        "stop_distance":   25.0,   # px
+        "stick_magnitude": 1.0,    # 0.1 ~ 1.0
+        "invert_y":        False,
+        "wall_margin_px":  5,      # A* 牆壁緩衝距離
+        "debug_mode":      False,  # 是否開啟偵錯視窗
+        # ── 通用化設定（Phase 6）──────────────────────────────────
+        "follow_hotkey":    "f9",
+        "capture_region":   {"top": 10, "left": 1562, "width": 344, "height": 251},
+        "self_hsv_lower":   [50,  180, 180],
+        "self_hsv_upper":   [75,  255, 255],
+        "target_hsv_lower": [138, 210, 180],
+        "target_hsv_upper": [165, 255, 255],
+        "wall_hsv_lower":   [18,  150, 150],
+        "wall_hsv_upper":   [40,  255, 255],
+    }
+
+    # slot 1 預設：controller=0（虛擬手把 1）、follow_hotkey="f10"
+    _FOLLOW_DEFAULTS_SLOT_1: dict = {
+        **_FOLLOW_DEFAULTS,
+        "controller":    0,
+        "follow_hotkey": "f10",
+    }
+
+    def get_follow_settings(self, slot: int = 0) -> dict:
+        """
+        取得指定槽位的自動跟隨設定。首次存取時以預設值填充缺少的欄位。
+
+        Args:
+            slot: 槽位索引（0-based）。slot=0 使用 "follow_settings" 鍵（向後相容），
+                  slot>0 使用 "follow_settings_{slot}" 鍵。
+
+        回傳格式：
+            {
+              "controller":      int,
+              "stop_distance":   float,
+              "stick_magnitude": float,
+              "invert_y":        bool,
+              "wall_margin_px":  int,
+              "debug_mode":      bool,
+              "follow_hotkey":   str,
+              "capture_region":  dict,
+              ...HSV fields...
+            }
+        """
+        key = "follow_settings" if slot == 0 else f"follow_settings_{slot}"
+        defaults = self._FOLLOW_DEFAULTS if slot == 0 else self._FOLLOW_DEFAULTS_SLOT_1
+        saved = self.data.setdefault(key, {})
+        # 向後相容：補上缺少的欄位
+        for k, v in defaults.items():
+            saved.setdefault(k, v)
+        return saved
+
+    def set_follow_settings(
+        self, settings: dict, slot: int = 0, *, persist: bool = True
+    ) -> None:
+        """更新指定槽位的自動跟隨設定；persist=False 時只改記憶體（供 UI debounce 批次寫檔）。"""
+        key = "follow_settings" if slot == 0 else f"follow_settings_{slot}"
+        self.data[key] = settings
+        if persist:
+            self.save()
 
     def _validate_and_repair(self) -> None:
         """
@@ -197,8 +294,3 @@ class ProfileManager:
         # 為舊格式的 controller 補上 physical_bindings 欄位
         for ctrl in controllers:
             ctrl.setdefault("physical_bindings", [])
-        # 補上 hidhide 欄位（向後相容）
-        self._data.setdefault(
-            "hidhide",
-            {"cloaking_on_start": False, "hidden_devices": []},
-        )

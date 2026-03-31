@@ -33,8 +33,19 @@ BUTTON_CONST_TO_NAME: dict[vg.XUSB_BUTTON, str] = {
     v: k for k, v in BUTTON_DISPLAY_NAMES.items()
 }
 
+# ── 搖桿方向映射（供鍵盤→左搖桿功能使用）────────────────────────────────────
+# 名稱 → (軸, 方向)   軸：LS_X 左右 / LS_Y 上下（+Y 為上）
+STICK_NAME_TO_AXIS: dict[str, tuple[str, float]] = {
+    "LS UP":    ("LS_Y", +1.0),
+    "LS DOWN":  ("LS_Y", -1.0),
+    "LS LEFT":  ("LS_X", -1.0),
+    "LS RIGHT": ("LS_X", +1.0),
+}
+STICK_NAMES: list[str] = list(STICK_NAME_TO_AXIS.keys())
+
 # 按鍵名稱清單（供 CTkComboBox values 使用）
-BUTTON_NAMES: list[str] = list(BUTTON_DISPLAY_NAMES.keys())
+# 後半段附上搖桿選項，讓使用者可把鍵盤鍵映射到左搖桿
+BUTTON_NAMES: list[str] = list(BUTTON_DISPLAY_NAMES.keys()) + STICK_NAMES
 
 
 # ── 實體手把按鈕常數（Switch Pro Controller 標籤）────────────────────────────
