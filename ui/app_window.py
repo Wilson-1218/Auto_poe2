@@ -67,13 +67,14 @@ WINDOW_WIDTH = 1180
 WINDOW_HEIGHT = 820
 SIDEBAR_WIDTH = 230
 
-# ── 全局字體定義（三層：標題 / 內文 / 等寬資料）──────────────────────────────
-# 在整個 app_window.py 內所有 class 均使用此三組常數，保持視覺一致性。
-# AppWindow.__init__ 另外將其綁定到 self.font_title / font_body / font_mono
-# 供方法內以 self.font_* 存取，語意更清楚。
-FONT_TITLE = ("Microsoft JhengHei", 18, "bold")   # 大標題、啟動按鈕、重要狀態
-FONT_BODY  = ("Microsoft JhengHei", 14)            # 一般 Label、Button、Tab 名稱
-FONT_MONO  = ("Consolas", 14)                      # 座標、快捷鍵、巨集清單、Badge
+# ── 全局字體與次要文字色（與 AppWindow.__init__ self.font_* 對齊）──────────────
+FONT_H1 = ("Microsoft JhengHei", 24, "bold")    # 左側軟體大標題
+FONT_H2 = ("Microsoft JhengHei", 18, "bold")   # 區塊標題、啟動按鈕、重要狀態
+FONT_BODY = ("Microsoft JhengHei", 14)         # 一般按鈕、Tab、選項
+FONT_SM = ("Microsoft JhengHei", 12)            # 提示、副標
+FONT_MONO = ("Consolas", 13)                     # 狀態數據、快捷鍵、等寬
+FONT_TITLE = FONT_H2                             # 向後相容舊名（區塊標題）
+HINT_GRAY = "#A0A0A0"                            # 次要提示文字
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -130,7 +131,7 @@ class ControllerTab(ctk.CTkFrame):
             self,
             text=f"控制器 {self.controller_index + 1}",
             font=FONT_TITLE,
-            text_color="gray55",
+            text_color=HINT_GRAY,
             anchor="w",
         )
         self._slot_label.grid(row=0, column=0, sticky="w", padx=10, pady=(4, 0))
@@ -172,29 +173,29 @@ class ControllerTab(ctk.CTkFrame):
         ).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
 
         ctk.CTkLabel(add_card, text="鍵盤按鍵：").grid(
-            row=1, column=0, padx=(14, 6), pady=6, sticky="w"
+            row=1, column=0, padx=(14, 6), pady=12, sticky="w"
         )
         self._capture_btn = ctk.CTkButton(
             add_card, text="點擊後按任意鍵", width=185, height=34,
             command=self._start_capture,
         )
-        self._capture_btn.grid(row=1, column=1, padx=6, pady=6, sticky="w")
+        self._capture_btn.grid(row=1, column=1, padx=6, pady=12, sticky="w")
         self._cap_default_fg = self._capture_btn.cget("fg_color")
         self._cap_default_hover = self._capture_btn.cget("hover_color")
 
         ctk.CTkLabel(add_card, text="手把按鍵：").grid(
-            row=2, column=0, padx=(14, 6), pady=6, sticky="w"
+            row=2, column=0, padx=(14, 6), pady=12, sticky="w"
         )
         self._kb_btn_combo = ctk.CTkComboBox(
             add_card, values=BUTTON_NAMES, width=185, height=34
         )
         self._kb_btn_combo.set("A")
-        self._kb_btn_combo.grid(row=2, column=1, padx=6, pady=6, sticky="w")
+        self._kb_btn_combo.grid(row=2, column=1, padx=6, pady=12, sticky="w")
 
         ctk.CTkButton(
             add_card, text="新增", width=80, height=76,
             command=self._add_kb_binding,
-        ).grid(row=1, column=2, rowspan=2, padx=(6, 14), pady=6)
+        ).grid(row=1, column=2, rowspan=2, padx=(6, 14), pady=12)
 
         self._refresh_kb_bindings()
 
@@ -243,8 +244,8 @@ class ControllerTab(ctk.CTkFrame):
         self._preset_desc_label = ctk.CTkLabel(
             preset_card,
             text="",
-            font=("Microsoft JhengHei", 12),
-            text_color="gray55",
+            font=FONT_SM,
+            text_color=HINT_GRAY,
             wraplength=330,
             justify="left",
             anchor="w",
@@ -258,7 +259,7 @@ class ControllerTab(ctk.CTkFrame):
             border_color=("gray60", "gray45"),
             text_color=("gray30", "gray75"),
             hover_color=("gray85", "gray25"),
-            font=("Microsoft JhengHei", 12),
+            font=FONT_SM,
             command=self._save_as_preset,
         ).grid(row=2, column=2, padx=(4, 14), pady=(0, 6))
 
@@ -281,27 +282,27 @@ class ControllerTab(ctk.CTkFrame):
         ).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
 
         ctk.CTkLabel(add_card, text="實體按鍵：").grid(
-            row=1, column=0, padx=(14, 6), pady=6, sticky="w"
+            row=1, column=0, padx=(14, 6), pady=12, sticky="w"
         )
         self._phys_src_combo = ctk.CTkComboBox(
             add_card, values=PHYSICAL_BUTTON_CODES, width=185, height=34
         )
         self._phys_src_combo.set(PHYSICAL_BUTTON_CODES[0])
-        self._phys_src_combo.grid(row=1, column=1, padx=6, pady=6, sticky="w")
+        self._phys_src_combo.grid(row=1, column=1, padx=6, pady=12, sticky="w")
 
         ctk.CTkLabel(add_card, text="虛擬按鍵：").grid(
-            row=2, column=0, padx=(14, 6), pady=6, sticky="w"
+            row=2, column=0, padx=(14, 6), pady=12, sticky="w"
         )
         self._phys_btn_combo = ctk.CTkComboBox(
             add_card, values=BUTTON_NAMES, width=185, height=34
         )
         self._phys_btn_combo.set("A")
-        self._phys_btn_combo.grid(row=2, column=1, padx=6, pady=6, sticky="w")
+        self._phys_btn_combo.grid(row=2, column=1, padx=6, pady=12, sticky="w")
 
         ctk.CTkButton(
             add_card, text="新增", width=80, height=76,
             command=self._add_phys_binding,
-        ).grid(row=1, column=2, rowspan=2, padx=(6, 14), pady=6)
+        ).grid(row=1, column=2, rowspan=2, padx=(6, 14), pady=12)
 
         self._refresh_phys_bindings()
 
@@ -720,8 +721,8 @@ class MacroSlotWidget(ctk.CTkFrame):
         self._name_label = ctk.CTkLabel(
             header,
             text="尚未載入腳本…",
-            font=FONT_BODY,
-            text_color="gray55",
+            font=FONT_SM,
+            text_color=HINT_GRAY,
             anchor="w",
         )
         self._name_label.grid(row=0, column=1, sticky="ew")
@@ -740,7 +741,7 @@ class MacroSlotWidget(ctk.CTkFrame):
 
         # ── 控制列 ──────────────────────────────────────────────────
         ctrl_row = ctk.CTkFrame(self, fg_color="transparent")
-        ctrl_row.grid(row=1, column=0, sticky="ew", padx=10, pady=2)
+        ctrl_row.grid(row=1, column=0, sticky="ew", padx=10, pady=(6, 8))
 
         ctk.CTkButton(
             ctrl_row, text="載入 JSON", width=88, height=28,
@@ -750,7 +751,7 @@ class MacroSlotWidget(ctk.CTkFrame):
 
         ctk.CTkLabel(
             ctrl_row, text="執行在：",
-            font=FONT_BODY, text_color="gray60",
+            font=FONT_SM, text_color=HINT_GRAY,
         ).pack(side="left")
 
         ctrl_options = [f"控制器 {i + 1}" for i in range(self._controller_count)]
@@ -768,7 +769,7 @@ class MacroSlotWidget(ctk.CTkFrame):
             ctrl_row,
             text="● 停止",
             font=FONT_BODY,
-            text_color="gray55",
+            text_color=HINT_GRAY,
         )
         self._status_label.pack(side="left", padx=(0, 8))
 
@@ -776,7 +777,7 @@ class MacroSlotWidget(ctk.CTkFrame):
             ctrl_row,
             text="",
             font=FONT_MONO,
-            text_color="gray55",
+            text_color=HINT_GRAY,
             width=46,
             anchor="w",
         )
@@ -793,7 +794,7 @@ class MacroSlotWidget(ctk.CTkFrame):
 
         ctk.CTkLabel(
             hk_row, text="熱鍵：",
-            font=FONT_BODY, text_color="gray55",
+            font=FONT_SM, text_color=HINT_GRAY,
         ).pack(side="left", padx=(0, 4))
 
         self._hk_set_btn = ctk.CTkButton(
@@ -1185,7 +1186,7 @@ class MacroSlotWidget(ctk.CTkFrame):
                 text_color="white",
             )
         else:
-            self._name_label.configure(text="尚未載入腳本…", text_color="gray55")
+            self._name_label.configure(text="尚未載入腳本…", text_color=HINT_GRAY)
 
         if not is_sim_on:
             self._status_label.configure(text="⚠ 模擬未啟動", text_color=("#BB8800", "#FFCC44"))
@@ -1198,7 +1199,7 @@ class MacroSlotWidget(ctk.CTkFrame):
             return
 
         if not has_script:
-            self._status_label.configure(text="● 停止", text_color="gray55")
+            self._status_label.configure(text="● 停止", text_color=HINT_GRAY)
             self._play_btn.configure(state="disabled", text="▶  播放",
                                      fg_color=("gray75", "gray30"), hover_color=("gray65", "gray38"))
             self._pause_btn.configure(state="disabled")
@@ -1224,7 +1225,7 @@ class MacroSlotWidget(ctk.CTkFrame):
             self._pause_btn.configure(state="normal")
             self._stop_btn.configure(state="normal")
         else:
-            self._status_label.configure(text="● 停止", text_color="gray55")
+            self._status_label.configure(text="● 停止", text_color=HINT_GRAY)
             self._play_btn.configure(
                 text="▶  播放", state="normal",
                 fg_color=("#3B8ED0", "#1F6AA5"),
@@ -1323,10 +1324,13 @@ class AppWindow(ctk.CTk):
             if XINPUT_AVAILABLE else []
         )
 
-        # ── 字體變數（指向模組常數，供 _build_* 方法以 self.font_* 存取）──
-        self.font_title = FONT_TITLE
-        self.font_body  = FONT_BODY
-        self.font_mono  = FONT_MONO
+        # ── 全局字體規範（供 _build_* 與子元件一致使用）──
+        self.font_h1 = FONT_H1
+        self.font_h2 = FONT_H2
+        self.font_body = FONT_BODY
+        self.font_sm = FONT_SM
+        self.font_mono = FONT_MONO
+        self.font_title = self.font_h2  # 向後相容
 
         self._build_layout()
         self._rescan_physical()
@@ -1353,11 +1357,11 @@ class AppWindow(ctk.CTk):
         # 標題
         ctk.CTkLabel(
             frame, text="Auto_POE2 1.0",
-            font=FONT_TITLE, anchor="w",
+            font=FONT_H1, anchor="w",
         ).grid(row=0, column=0, padx=16, pady=(22, 2), sticky="w")
         ctk.CTkLabel(
             frame, text="Virtual Gamepad Simulator",
-            font=FONT_BODY, text_color="gray55", anchor="w",
+            font=FONT_SM, text_color=HINT_GRAY, anchor="w",
         ).grid(row=1, column=0, padx=16, pady=(0, 10), sticky="w")
 
         ctk.CTkFrame(frame, height=1, fg_color="gray30").grid(
@@ -1367,23 +1371,23 @@ class AppWindow(ctk.CTk):
         # 模擬狀態
         status_row = ctk.CTkFrame(frame, fg_color="transparent")
         status_row.grid(row=3, column=0, padx=14, pady=(12, 4), sticky="w")
-        ctk.CTkLabel(status_row, text="狀態 ").pack(side="left")
+        ctk.CTkLabel(status_row, text="狀態 ", font=FONT_BODY).pack(side="left")
         self._status_dot = ctk.CTkLabel(
             status_row, text="●", font=FONT_BODY,
-            text_color=("#CC2222", "#FF4444"),
+            text_color="#FF5555",
         )
         self._status_dot.pack(side="left")
         self._status_label = ctk.CTkLabel(
             status_row, text=" 已停止",
-            font=FONT_TITLE,
-            text_color=("#CC2222", "#FF4444"),
+            font=FONT_H2,
+            text_color="#FF5555",
         )
         self._status_label.pack(side="left")
 
         # 啟動/停止按鈕
         self._start_btn = ctk.CTkButton(
             frame, text="▶  啟動模擬",
-            font=FONT_TITLE,
+            font=FONT_H2,
             height=52, corner_radius=10,
             command=self._toggle_simulation,
         )
@@ -1393,7 +1397,7 @@ class AppWindow(ctk.CTk):
 
         ctk.CTkLabel(
             frame, text="管理 2 個虛擬 Xbox 360 手把",
-            font=FONT_BODY, text_color="gray55",
+            font=FONT_SM, text_color=HINT_GRAY,
         ).grid(row=5, column=0, padx=14, pady=(2, 10), sticky="w")
 
         # ── 實體手把偵測區塊 ──────────────────────────────────────────
@@ -1416,7 +1420,7 @@ class AppWindow(ctk.CTk):
 
         self._phys_status_label = ctk.CTkLabel(
             frame, text="正在偵測…",
-            font=FONT_BODY, text_color="gray55", anchor="w",
+            font=FONT_SM, text_color=HINT_GRAY, anchor="w",
         )
         self._phys_status_label.grid(row=8, column=0, padx=14, pady=(0, 6), sticky="w")
 
@@ -1660,7 +1664,7 @@ class AppWindow(ctk.CTk):
 
     def _update_status_ui(self) -> None:
         if self._is_running:
-            green = ("#1E9E40", "#33DD66")
+            green = "#55FF55"
             self._status_dot.configure(text_color=green)
             self._status_label.configure(text=" 執行中", text_color=green)
             self._start_btn.configure(
@@ -1669,7 +1673,7 @@ class AppWindow(ctk.CTk):
                 hover_color=("#BB2A2A", "#992020"),
             )
         else:
-            red = ("#CC2222", "#FF4444")
+            red = "#FF5555"
             self._status_dot.configure(text_color=red)
             self._status_label.configure(text=" 已停止", text_color=red)
             self._start_btn.configure(
@@ -2152,8 +2156,8 @@ class AppWindow(ctk.CTk):
         ctk.CTkLabel(
             title_row,
             text="啟動模擬後生效  ·  鍵盤或實體手把（XInput）",
-            font=FONT_BODY,
-            text_color="gray50",
+            font=FONT_SM,
+            text_color=HINT_GRAY,
         ).pack(side="right")
 
         # 全局停止熱鍵：鍵盤捕獲 + 手把下拉（互斥，存同一欄位）
@@ -2207,7 +2211,7 @@ class AppWindow(ctk.CTk):
         ctk.CTkLabel(
             gs_pad_row,
             text="或 手把（XInput，與上方擇一）：",
-            font=FONT_BODY, text_color="gray55",
+            font=FONT_SM, text_color=HINT_GRAY,
         ).pack(side="left", padx=(0, 8))
 
         self._gs_pad_combo_suppress = False
@@ -2233,8 +2237,8 @@ class AppWindow(ctk.CTk):
         ctk.CTkLabel(
             gs_block,
             text="手把熱鍵與「實體→虛擬映射」分開；同一顆實體鍵可能同時觸發兩者。",
-            font=FONT_BODY,
-            text_color="gray45",
+            font=FONT_SM,
+            text_color=HINT_GRAY,
             wraplength=720,
             anchor="w",
         ).pack(fill="x", pady=(6, 0))
@@ -2245,8 +2249,8 @@ class AppWindow(ctk.CTk):
         ctk.CTkLabel(
             pr_block,
             text="實體手把暫切虛擬控制器 2：按一下將實體輸出改導向虛擬手把 2，再按還原為設定檔中的目標。",
-            font=FONT_BODY,
-            text_color="gray50",
+            font=FONT_SM,
+            text_color=HINT_GRAY,
             wraplength=720,
             anchor="w",
         ).pack(fill="x", pady=(0, 6))
@@ -2298,7 +2302,7 @@ class AppWindow(ctk.CTk):
         ctk.CTkLabel(
             pr_pad_row,
             text="或 手把（XInput，與上方擇一）：",
-            font=FONT_BODY, text_color="gray55",
+            font=FONT_SM, text_color=HINT_GRAY,
         ).pack(side="left", padx=(0, 8))
 
         self._pr_pad_combo_suppress = False
@@ -2332,7 +2336,7 @@ class AppWindow(ctk.CTk):
 
         self._slot_count_label = ctk.CTkLabel(
             footer, text="",
-            font=FONT_BODY, text_color="gray55",
+            font=FONT_SM, text_color=HINT_GRAY,
         )
         self._slot_count_label.pack(side="left")
 
@@ -2423,7 +2427,7 @@ class AppWindow(ctk.CTk):
             self._slot_count_label.configure(
                 text=f"{n} / {limit} 個槽位"
                      + ("（已滿）" if n >= limit else ""),
-                text_color="gray45" if n >= limit else "gray55",
+                text_color="#707070" if n >= limit else HINT_GRAY,
             )
         if hasattr(self, "_add_slot_btn"):
             self._add_slot_btn.configure(

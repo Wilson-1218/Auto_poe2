@@ -42,11 +42,11 @@ STATUS_TEXT: dict[str, str] = {
 }
 
 STATUS_COLOR: dict[str, tuple[str, str]] = {
-    "following":  ("#1A7A30", "#2DBE50"),
+    "following":  ("#1A5A20", "#55FF55"),
     "at_target":  ("#1A5A9A", "#3A9AE0"),
     "no_target":  ("#8A5A00", "#D4920A"),
     "no_self":    ("#8A5A00", "#D4920A"),
-    "stopped":    ("#505050", "#909090"),
+    "stopped":    ("#4A2020", "#502828"),
     "error":      ("#8A1010", "#D44040"),
 }
 

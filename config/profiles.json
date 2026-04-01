@@ -109,8 +109,8 @@
     "physical_route_toggle": "decimal"
   },
   "macro_scripts": {
-    "slot_0": "F:/Cursor_project/Auto_poe2/macros/1.json",
-    "slot_1": "F:/Cursor_project/Auto_poe2/macros/sample_macro.json"
+    "slot_0": "F:/Cursor_project/Auto_poe2_1.0/macros/1.json",
+    "slot_1": "F:/Cursor_project/Auto_poe2_1.0/macros/sample_macro.json"
   },
   "follow_settings": {
     "controller": 0,
