@@ -36,8 +36,8 @@
 ### 1. 取得原始碼
 
 ```bash
-git clone https://github.com/你的帳號/儲存庫名稱.git
-cd 儲存庫名稱
+git clone https://github.com/Wilson-1218/Auto_poe2_1.0.git
+cd Auto_poe2_1.0
 ```
 
 ### 2. Python 依賴
