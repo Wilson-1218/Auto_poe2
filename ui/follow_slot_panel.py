@@ -110,6 +110,7 @@ class FollowSlotPanel(ctk.CTkFrame):
         )
         self._save_debounce_after: Optional[str] = None
         self._preview_frame_counter = 0
+        self._last_follow_status: str = "stopped"
 
         # 跟隨控制器（模擬開始後才建立）
         self._ctrl: FollowController | None = None
@@ -446,12 +447,51 @@ class FollowSlotPanel(ctk.CTkFrame):
             wraplength=280,
         ).grid(row=3, column=2, columnspan=2, sticky="w", padx=(0, 14), pady=(8, 8))
 
+        # 偵測逾時（連續找不到自身或目標則自動停止跟隨）
+        _lt_default = int(round(float(_fs.get("lost_timeout_sec", 30))))
+        _lt_default = max(0, min(120, _lt_default))
+        ctk.CTkLabel(cfg_card, text="偵測逾時", font=FONT_BODY).grid(
+            row=4, column=0, sticky="w", padx=(14, 6), pady=8,
+        )
+        self._lost_timeout_var = ctk.IntVar(value=_lt_default)
+        lost_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
+        lost_row.grid(row=4, column=1, sticky="w", padx=(0, 20), pady=8)
+        ctk.CTkSlider(
+            lost_row, from_=0, to=120, number_of_steps=120, width=130,
+            variable=self._lost_timeout_var,
+        ).pack(side="left")
+        self._lost_timeout_lbl = ctk.CTkLabel(
+            lost_row,
+            text=("關閉" if _lt_default == 0 else f"{_lt_default} 秒"),
+            font=FONT_BODY,
+            width=52,
+        )
+        self._lost_timeout_lbl.pack(side="left", padx=(4, 0))
+
+        def _sync_lost_lbl(*_a: object) -> None:
+            v = int(self._lost_timeout_var.get())
+            self._lost_timeout_lbl.configure(
+                text="關閉" if v == 0 else f"{v} 秒",
+            )
+
+        self._lost_timeout_var.trace_add(
+            "write",
+            lambda *_: (_sync_lost_lbl(), self._schedule_save_settings()),
+        )
+
+        ctk.CTkLabel(
+            cfg_card,
+            text="連續無法偵測自身或目標達此時間後自動停止；0＝關閉",
+            font=FONT_SM, text_color=HINT_GRAY,
+            wraplength=280,
+        ).grid(row=4, column=2, columnspan=2, sticky="w", padx=(0, 14), pady=8)
+
         # 偵錯模式
         ctk.CTkFrame(cfg_card, height=1, fg_color=("gray75", "gray30")).grid(
-            row=4, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 2),
+            row=5, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 2),
         )
         ctk.CTkLabel(cfg_card, text="偵錯模式", font=FONT_BODY).grid(
-            row=5, column=0, sticky="w", padx=(14, 6), pady=(8, 10),
+            row=6, column=0, sticky="w", padx=(14, 6), pady=(8, 10),
         )
         self._debug_var = ctk.BooleanVar(value=_fs["debug_mode"])
         ctk.CTkCheckBox(
@@ -462,14 +502,14 @@ class FollowSlotPanel(ctk.CTkFrame):
                 self._on_debug_toggled(),
                 self._schedule_save_settings(),
             ),
-        ).grid(row=5, column=1, columnspan=3, sticky="w", padx=(0, 14), pady=(8, 10))
+        ).grid(row=6, column=1, columnspan=3, sticky="w", padx=(0, 14), pady=(8, 10))
 
         # 跟隨熱鍵
         ctk.CTkFrame(cfg_card, height=1, fg_color=("gray75", "gray30")).grid(
-            row=6, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 2),
+            row=7, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 2),
         )
         ctk.CTkLabel(cfg_card, text="跟隨熱鍵（可自訂）", font=FONT_BODY).grid(
-            row=7, column=0, sticky="nw", padx=(14, 6), pady=(8, 8),
+            row=8, column=0, sticky="nw", padx=(14, 6), pady=(8, 8),
         )
         _def_hk = "f9" if self._slot_index == 0 else "f10"
         _hk_raw = _fs.get("follow_hotkey", _def_hk)
@@ -477,7 +517,7 @@ class FollowSlotPanel(ctk.CTkFrame):
         self._hotkey_var = ctk.StringVar(value=_hk_saved)
 
         hk_btn_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        hk_btn_row.grid(row=7, column=1, columnspan=3, sticky="w", pady=(8, 8))
+        hk_btn_row.grid(row=8, column=1, columnspan=3, sticky="w", pady=(8, 8))
         self._hk_btn = ctk.CTkButton(
             hk_btn_row,
             text=f"[{format_hotkey_display(_hk_saved)}]",
@@ -504,7 +544,7 @@ class FollowSlotPanel(ctk.CTkFrame):
         ).pack(side="left", padx=(0, 0))
 
         pad_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        pad_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(2, 8))
+        pad_row.grid(row=9, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(2, 8))
         ctk.CTkLabel(
             pad_row,
             text="手把（XInput，與鍵盤擇一）：",
@@ -535,7 +575,7 @@ class FollowSlotPanel(ctk.CTkFrame):
             wraplength=720,
             justify="left",
             anchor="w",
-        ).grid(row=9, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(0, 8))
+        ).grid(row=10, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(0, 8))
 
         _vi_row = 0
 
@@ -743,6 +783,9 @@ class FollowSlotPanel(ctk.CTkFrame):
             "invert_y":        bool(self._invert_var.get()),
             "wall_margin_px":  int(self._margin_var.get()),
             "debug_mode":      bool(self._debug_var.get()),
+            "lost_timeout_sec": max(
+                0, min(120, int(self._lost_timeout_var.get()))
+            ),
             "follow_hotkey":   normalize_hotkey_spec(
                 self._hotkey_var.get() or (
                     "f9" if self._slot_index == 0 else "f10"
@@ -1308,6 +1351,12 @@ class FollowSlotPanel(ctk.CTkFrame):
             self._ctrl.wall_hsv_lower   = _arr("wall_hsv_lower")
             self._ctrl.wall_hsv_upper   = _arr("wall_hsv_upper")
 
+            try:
+                lt = float(self._lost_timeout_var.get())
+                self._ctrl.lost_timeout_sec = lt if lt > 0 else 0.0
+            except (ValueError, TypeError, tk.TclError):
+                self._ctrl.lost_timeout_sec = 30.0
+
             self._ctrl.start()
             self._refresh_start_btn()
             if self._debug_var.get():
@@ -1323,6 +1372,7 @@ class FollowSlotPanel(ctk.CTkFrame):
     # ── 狀態更新回呼 ──────────────────────────────────────────────────────
 
     def _on_follow_update(self, state: FollowState) -> None:
+        self._last_follow_status = state.status
         status_txt = STATUS_TEXT.get(state.status, state.status)
         color_pair = STATUS_COLOR.get(state.status, ("#505050", "#909090"))
         color = color_pair[1] if ctk.get_appearance_mode() == "Dark" else color_pair[0]
@@ -1331,6 +1381,8 @@ class FollowSlotPanel(ctk.CTkFrame):
             st_tc = "#55FF55"
         elif state.status == "stopped":
             st_tc = "#FF5555"
+        elif state.status == "lost_timeout":
+            st_tc = "#FFCC66"
         else:
             st_tc = "#E8E8E8"
         self._status_lbl.configure(
@@ -1412,11 +1464,20 @@ class FollowSlotPanel(ctk.CTkFrame):
 
     def _on_follow_finished(self) -> None:
         self._refresh_start_btn()
-        self._status_lbl.configure(
-            text="  已停止  ",
-            fg_color=STATUS_COLOR["stopped"][1],
-            text_color="#FF5555",
-        )
+        if self._last_follow_status == "lost_timeout":
+            self._status_lbl.configure(
+                text="  偵測逾時已停止  ",
+                fg_color=STATUS_COLOR["lost_timeout"][1]
+                if ctk.get_appearance_mode() == "Dark"
+                else STATUS_COLOR["lost_timeout"][0],
+                text_color="#FFCC66",
+            )
+        else:
+            self._status_lbl.configure(
+                text="  已停止  ",
+                fg_color=STATUS_COLOR["stopped"][1],
+                text_color="#FF5555",
+            )
         self._close_debug_win()
 
     def _on_follow_error(self, message: str) -> None:

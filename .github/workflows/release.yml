@@ -1,0 +1,60 @@
+# 推送 git tag v*（例如 v1.0.0）時：建置 Windows 可攜目錄 zip + 原始碼 zip，並上傳至 GitHub Release。
+# 也可手動執行 Actions → Release → Run workflow：僅上傳 Artifact（不建立 Release）。
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm release.spec
+
+      - name: Zip portable app folder
+        shell: pwsh
+        run: |
+          $name = "${{ github.ref_name }}"
+          Compress-Archive -LiteralPath "dist/Auto_POE2" -DestinationPath "Auto_POE2-${name}-Windows-portable.zip" -Force
+
+      - name: Source archive (git tracked files only)
+        run: git archive --format=zip -o "Auto_POE2-${{ github.ref_name }}-source.zip" HEAD
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-${{ github.ref_name }}
+          path: |
+            Auto_POE2-${{ github.ref_name }}-Windows-portable.zip
+            Auto_POE2-${{ github.ref_name }}-source.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Auto_POE2-${{ github.ref_name }}-Windows-portable.zip
+            Auto_POE2-${{ github.ref_name }}-source.zip
+          generate_release_notes: true

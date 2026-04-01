@@ -15,13 +15,15 @@ import cv2
 import numpy as np
 import sys
 
+from core.paths import app_base_dir
+
 # ── 路徑設定 ──────────────────────────────────────────────────────
 REF_IMAGE_PATH = (
     r"C:\Users\user\.cursor\projects\f-Cursor-project-Auto-poe2\assets"
     r"\c__Users_user_AppData_Roaming_Cursor_User_workspaceStorage_acdb53792b98f0312b3651a182bfe35c"
     r"_images_Snipaste_2026-03-29_13-34-33-d0d55605-6cf9-49ec-98d2-b0be56b28757.png"
 )
-TEMPLATE_DIR = Path(__file__).parent / "templates"
+TEMPLATE_DIR = app_base_dir() / "vision" / "templates"
 TEMPLATE_HALF = 12      # 模板半徑（與 MinimapAnalyzer.TEMPLATE_HALF 一致）
 
 # ── 自動偵測使用的 HSV 參數 ───────────────────────────────────────

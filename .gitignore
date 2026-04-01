@@ -1,15 +1,18 @@
-# Python 暫存檔
+# PyInstaller
+build/
+dist/
+
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
-
-# 虛擬環境 (如果你有用的話)
+*.egg-info/
+.eggs/
 venv/
-env/
-.venv/
+.env/
 
-# Cursor/VSCode 設定檔
+# IDE / OS
+.idea/
 .vscode/
-
-# 設定檔 (可選：如果你不想把個人的按鍵設定存進版本庫，可以解除這行的註解)
-# config/profiles.json
+Thumbs.db
+Desktop.ini

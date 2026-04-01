@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-CONFIG_DIR = Path(__file__).parent.parent / "config"
+from core.paths import app_base_dir
+
+CONFIG_DIR = app_base_dir() / "config"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
 
 CONTROLLER_COUNT = 2
@@ -217,6 +219,7 @@ class ProfileManager:
         "invert_y":        False,
         "wall_margin_px":  5,      # A* 牆壁緩衝距離
         "debug_mode":      False,  # 是否開啟偵錯視窗
+        "lost_timeout_sec": 30,   # 連續無法偵測自身或目標達此秒數自動停止；0=關閉
         # ── 通用化設定（Phase 6）──────────────────────────────────
         "follow_hotkey":    "f9",
         "capture_region":   {"top": 10, "left": 1562, "width": 344, "height": 251},
@@ -251,6 +254,7 @@ class ProfileManager:
               "invert_y":        bool,
               "wall_margin_px":  int,
               "debug_mode":      bool,
+              "lost_timeout_sec": int | float,  # 秒；0 表示關閉自動停止
               "follow_hotkey":   str,
               "capture_region":  dict,
               ...HSV fields...

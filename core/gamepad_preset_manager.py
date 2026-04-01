@@ -23,9 +23,11 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from core.paths import app_base_dir
+
 # ── 路徑常數 ────────────────────────────────────────────────────────────
-BUILTIN_DIR: Path = Path(__file__).parent.parent / "presets"
-USER_DIR: Path    = Path(__file__).parent.parent / "config" / "gamepad_presets"
+BUILTIN_DIR: Path = app_base_dir() / "presets"
+USER_DIR: Path = app_base_dir() / "config" / "gamepad_presets"
 
 
 def _name_to_slug(name: str) -> str:

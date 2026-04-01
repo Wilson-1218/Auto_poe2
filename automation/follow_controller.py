@@ -33,21 +33,23 @@ from vision.shared_minimap_grab import SharedMinimapGrabber
 # ── 資料結構 ──────────────────────────────────────────────────────────
 
 STATUS_TEXT: dict[str, str] = {
-    "following":  "跟隨中",
-    "at_target":  "已到達目標",
-    "no_target":  "找不到目標",
-    "no_self":    "找不到自身",
-    "stopped":    "已停止",
-    "error":      "錯誤",
+    "following":    "跟隨中",
+    "at_target":    "已到達目標",
+    "no_target":    "找不到目標",
+    "no_self":      "找不到自身",
+    "lost_timeout": "偵測逾時已停止",
+    "stopped":      "已停止",
+    "error":        "錯誤",
 }
 
 STATUS_COLOR: dict[str, tuple[str, str]] = {
-    "following":  ("#1A5A20", "#55FF55"),
-    "at_target":  ("#1A5A9A", "#3A9AE0"),
-    "no_target":  ("#8A5A00", "#D4920A"),
-    "no_self":    ("#8A5A00", "#D4920A"),
-    "stopped":    ("#4A2020", "#502828"),
-    "error":      ("#8A1010", "#D44040"),
+    "following":    ("#1A5A20", "#55FF55"),
+    "at_target":    ("#1A5A9A", "#3A9AE0"),
+    "no_target":    ("#8A5A00", "#D4920A"),
+    "no_self":      ("#8A5A00", "#D4920A"),
+    "lost_timeout": ("#6A4A10", "#E8A020"),
+    "stopped":      ("#4A2020", "#502828"),
+    "error":        ("#8A1010", "#D44040"),
 }
 
 
@@ -57,12 +59,13 @@ class FollowState:
     on_update 回呼的資料承載物件，封裝每一次掃描結果。
 
     status 可能值：
-        "following"  → 正在移動
-        "at_target"  → 已到達目標（距離 <= stop_distance）
-        "no_target"  → 找不到目標標記
-        "no_self"    → 找不到自身標記
-        "stopped"    → 尚未啟動 / 已停止
-        "error"      → 執行期錯誤
+        "following"    → 正在移動
+        "at_target"    → 已到達目標（距離 <= stop_distance）
+        "no_target"    → 找不到目標標記
+        "no_self"      → 找不到自身標記
+        "lost_timeout" → 連續無法偵測自身或目標超過 lost_timeout_sec，已自動停止
+        "stopped"      → 尚未啟動 / 已停止
+        "error"        → 執行期錯誤
     """
     self_pos:     Optional[Tuple[int, int]]  = None
     target_pos:   Optional[Tuple[int, int]]  = None
@@ -102,13 +105,15 @@ class FollowController:
 
         # ── 可調參數（可在 start() 前修改）────────────────────────────
         self.stop_distance:   float = 25.0
-        self.update_fps:      float = 10.0
+        self.update_fps:      float = 5.0
         self.stick_magnitude: float = 1.0
         self.grid_scale:      int   = 3
         self.lookahead_px:    int   = 20
         self.wall_margin_px:  int   = 5      # A* 前對牆壁 mask 膨脹的像素數（遠離牆身）
         self.invert_y:        bool  = False
         self.controller:      int   = 1      # 預設控制器 2（0-indexed）
+        # <= 0 表示關閉：連續 no_self / no_target 達此秒數則自動結束跟隨
+        self.lost_timeout_sec: float = 30.0
 
         # ── 通用化設定：截圖區域與 HSV 閾值（None = 使用 MinimapAnalyzer 預設）──
         self.capture_region:    dict | None        = None
@@ -190,6 +195,7 @@ class FollowController:
             wall_hsv_lower   = self.wall_hsv_lower,
             wall_hsv_upper   = self.wall_hsv_upper,
         )
+        lost_since: float | None = None
         try:
             while not self._stop_evt.is_set():
                 t0 = time.perf_counter()
@@ -200,6 +206,36 @@ class FollowController:
                         frame = analyzer.capture()
                     mstate = analyzer.analyze(frame)
                     fstate = self._process(mstate)
+
+                    now = time.perf_counter()
+                    lim = float(self.lost_timeout_sec)
+                    if lim > 0 and fstate.status in ("no_self", "no_target"):
+                        if lost_since is None:
+                            lost_since = now
+                        elif now - lost_since >= lim:
+                            elapsed = now - t0
+                            smoothed = (
+                                fps_alpha / max(elapsed, 1e-3)
+                                + (1.0 - fps_alpha) * smoothed
+                            )
+                            lost_state = FollowState(
+                                self_pos=fstate.self_pos,
+                                target_pos=fstate.target_pos,
+                                path=[],
+                                distance=fstate.distance,
+                                status="lost_timeout",
+                                fps=round(smoothed, 1),
+                                path_margin=0,
+                            )
+                            lost_state.frame_bgr = self._draw_overlay(
+                                frame.copy(), lost_state
+                            )
+                            if self.on_update:
+                                self.on_update(lost_state)
+                            self._stop_evt.set()
+                            continue
+                    else:
+                        lost_since = None
 
                     elapsed  = time.perf_counter() - t0
                     smoothed = fps_alpha / max(elapsed, 1e-3) + (1.0 - fps_alpha) * smoothed

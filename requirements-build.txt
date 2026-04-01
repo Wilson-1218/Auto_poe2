@@ -1,0 +1,3 @@
+# 僅用於本機或 CI 打包（PyInstaller）
+-r requirements.txt
+pyinstaller>=6.0.0

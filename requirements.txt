@@ -1,0 +1,9 @@
+# Auto_POE2 1.0 — 執行時依賴（Python 3.10+）
+vgamepad>=0.0.8
+customtkinter>=5.2.0
+keyboard>=0.13.5
+opencv-python>=4.8.0
+mss>=9.0.0
+Pillow>=10.0.0
+pathfinding>=1.0.0
+numpy>=1.24.0

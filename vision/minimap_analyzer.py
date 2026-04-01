@@ -57,6 +57,16 @@ import cv2
 import mss
 import numpy as np
 
+from core.paths import app_base_dir
+
+
+def _minimap_template_dir() -> Path:
+    """開發時用 vision/templates/；打包後用 exe 同層 vision/templates/。"""
+    bundled = app_base_dir() / "vision" / "templates"
+    if bundled.is_dir():
+        return bundled
+    return Path(__file__).resolve().parent / "templates"
+
 
 # ──────────────────────────────────────────────
 #  資料結構
@@ -239,8 +249,7 @@ class MinimapAnalyzer:
     }
 
     # ── 模板設定 ────────────────────────────────────────────────────
-    # 模板圖片存放位置
-    TEMPLATE_DIR: Path = Path(__file__).parent / "templates"
+    # 模板目錄見 _minimap_template_dir()（支援 PyInstaller onedir）
     # 儲存模板時，以中心點往外延伸的半徑（像素）；實際尺寸 = (2×HALF+1)²
     TEMPLATE_HALF: int = 12
     # 模板比對信心閾值（0~1），低於此值不採用，改用 HSV 備援
@@ -308,7 +317,7 @@ class MinimapAnalyzer:
             ("_self_template",   "self_marker.png"),
             ("_target_template", "target_marker.png"),
         ]:
-            path = self.TEMPLATE_DIR / filename
+            path = _minimap_template_dir() / filename
             if path.exists():
                 tmpl = cv2.imread(str(path))
                 if tmpl is not None:
@@ -350,8 +359,9 @@ class MinimapAnalyzer:
         y2 = min(frame_bgr.shape[0], cy + h + 1)
 
         crop = frame_bgr[y1:y2, x1:x2]
-        self.TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
-        save_path = self.TEMPLATE_DIR / filename
+        td = _minimap_template_dir()
+        td.mkdir(parents=True, exist_ok=True)
+        save_path = td / filename
         cv2.imwrite(str(save_path), crop)
         self.load_templates()   # 立刻重新載入使其生效
         return save_path
@@ -716,7 +726,7 @@ if __name__ == "__main__":
     print(f"擷取區域 : 左上 ({r['left']}, {r['top']}) → "
           f"右下 ({r['left']+r['width']}, {r['top']+r['height']})  "
           f"[{r['width']} × {r['height']} px]")
-    print(f"模板目錄 : {MinimapAnalyzer.TEMPLATE_DIR}")
+    print(f"模板目錄 : {_minimap_template_dir()}")
     print(f"目標 FPS : {TARGET_FPS}")
     print()
     print("標籤說明：")
