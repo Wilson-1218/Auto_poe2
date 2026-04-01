@@ -56,6 +56,7 @@ from core.physical_gamepad import (
 from core.gamepad_preset_manager import GamepadPresetManager
 from core.profile_manager import ProfileManager, FOLLOW_SLOT_COUNT
 from ui.follow_slot_panel import FollowSlotPanel
+from ui.home_tab import build_home_tab
 from vision.shared_minimap_grab import SharedMinimapGrabber, capture_regions_equal
 from ui.macro_editor import MacroEditorPanel
 
@@ -1433,6 +1434,11 @@ class AppWindow(ctk.CTk):
 
         tab_view = ctk.CTkTabview(frame, corner_radius=8)
         tab_view.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+
+        # ── 主頁（預設第一個分頁）────────────────────────────────────
+        tab_view.add("主頁")
+        home_parent = tab_view.tab("主頁")
+        build_home_tab(home_parent)
 
         self._controller_tabs: list[ControllerTab] = []
         for i in range(CONTROLLER_COUNT):

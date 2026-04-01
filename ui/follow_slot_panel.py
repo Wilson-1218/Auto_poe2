@@ -80,10 +80,10 @@ class FollowSlotPanel(ctk.CTkFrame):
         panel.on_simulation_stop()
     """
 
-    _FOLLOW_CANVAS_W = 344
-    _FOLLOW_CANVAS_H = 251
-    _DBG_W = 344
-    _DBG_H = 251
+    _FOLLOW_CANVAS_W = 258
+    _FOLLOW_CANVAS_H = 188
+    _DBG_W = 258
+    _DBG_H = 188
     _PREVIEW_FRAME_STRIDE = 2
     _SAVE_DEBOUNCE_MS = 400
 
@@ -204,22 +204,20 @@ class FollowSlotPanel(ctk.CTkFrame):
         main_tabs.add("截圖與顏色")
         tab_follow = main_tabs.tab("跟隨")
         tab_vision = main_tabs.tab("截圖與顏色")
-        tab_follow.grid_columnconfigure(0, weight=1)
+        tab_follow.grid_columnconfigure(0, weight=0)
+        tab_follow.grid_columnconfigure(1, weight=1)
         tab_vision.grid_columnconfigure(0, weight=1)
 
         # ── 讀取設定 ──────────────────────────────────────────────────
         _fs = self._profiles.get_follow_settings(self._slot_index)
 
-        _fr_row = 0
-
-        # ── 小地圖預覽卡片 ─────────────────────────────────────────────
+        # ── 小地圖預覽卡片（左欄）──────────────────────────────────────
         map_card = ctk.CTkFrame(tab_follow, corner_radius=10)
-        map_card.grid(row=_fr_row, column=0, sticky="ew", padx=8, pady=(8, 4))
-        _fr_row += 1
+        map_card.grid(row=0, column=0, sticky="nw", padx=(8, 4), pady=(8, 4))
         map_card.grid_columnconfigure(0, weight=1)
 
         hdr = ctk.CTkFrame(map_card, fg_color="transparent")
-        hdr.pack(fill="x", padx=12, pady=(12, 8))
+        hdr.pack(fill="x", padx=10, pady=(8, 4))
         ctk.CTkLabel(
             hdr, text="小地圖預覽",
             font=FONT_H2, anchor="w",
@@ -234,7 +232,7 @@ class FollowSlotPanel(ctk.CTkFrame):
             width=self._FOLLOW_CANVAS_W, height=self._FOLLOW_CANVAS_H,
             corner_radius=6,
         )
-        canvas_wrap.pack(padx=12, pady=(20, 20))
+        canvas_wrap.pack(padx=10, pady=(6, 8))
         canvas_wrap.pack_propagate(False)
 
         self._canvas = tk.Canvas(
@@ -248,17 +246,19 @@ class FollowSlotPanel(ctk.CTkFrame):
         self._canvas_hint = self._canvas.create_text(
             self._FOLLOW_CANVAS_W // 2, self._FOLLOW_CANVAS_H // 2,
             text="啟動模擬後可在此看到即時小地圖\n（開始跟隨後自動更新）",
-            fill="#A0A0A0", font=("Microsoft JhengHei", 12), justify="center",
+            fill="#A0A0A0", font=("Microsoft JhengHei", 11), justify="center",
         )
 
+        # ── 右欄：狀態 + 按鈕 ─────────────────────────────────────────
+        right_col = ctk.CTkFrame(tab_follow, fg_color="transparent")
+        right_col.grid(row=0, column=1, sticky="new", padx=(4, 8), pady=(8, 4))
+
         # ── 狀態卡片 ───────────────────────────────────────────────────
-        st_card = ctk.CTkFrame(tab_follow, corner_radius=10)
-        st_card.grid(row=_fr_row, column=0, sticky="ew", padx=8, pady=4)
-        _fr_row += 1
-        st_card.grid_columnconfigure(0, weight=1)
+        st_card = ctk.CTkFrame(right_col, corner_radius=10)
+        st_card.pack(fill="x", pady=(0, 6))
 
         st_top = ctk.CTkFrame(st_card, fg_color="transparent")
-        st_top.pack(fill="x", padx=14, pady=(8, 4))
+        st_top.pack(fill="x", padx=12, pady=(6, 4))
         ctk.CTkLabel(st_top, text="狀態", font=FONT_H2, anchor="w").pack(
             side="left", padx=(0, 8),
         )
@@ -281,7 +281,7 @@ class FollowSlotPanel(ctk.CTkFrame):
         self._dist_lbl.pack(side="left", padx=(0, 0))
 
         pos_row = ctk.CTkFrame(st_card, fg_color="transparent")
-        pos_row.pack(fill="x", padx=14, pady=(0, 10))
+        pos_row.pack(fill="x", padx=12, pady=(0, 8))
 
         self._self_lbl = ctk.CTkLabel(
             pos_row, text="自身：—", font=FONT_MONO, text_color=HINT_GRAY,
@@ -293,10 +293,9 @@ class FollowSlotPanel(ctk.CTkFrame):
         )
         self._target_lbl.pack(side="left")
 
-        # ── 啟停按鈕（跟隨分頁內，狀態下方）──────────────────────────────
-        btn_card = ctk.CTkFrame(tab_follow, fg_color="transparent")
-        btn_card.grid(row=_fr_row, column=0, sticky="ew", padx=8, pady=(4, 8))
-        _fr_row += 1
+        # ── 啟停按鈕（右欄狀態下方）────────────────────────────────────
+        btn_card = ctk.CTkFrame(right_col, fg_color="transparent")
+        btn_card.pack(fill="x")
 
         self._start_btn = ctk.CTkButton(
             btn_card,
@@ -334,20 +333,19 @@ class FollowSlotPanel(ctk.CTkFrame):
             text_color=HINT_GRAY,
         ).pack(side="right", padx=(0, 4))
 
-        # ── 設定卡片 ───────────────────────────────────────────────────
+        # ── 設定卡片（全寬）──────────────────────────────────────────
         cfg_card = ctk.CTkFrame(tab_follow, corner_radius=10)
-        cfg_card.grid(row=_fr_row, column=0, sticky="ew", padx=8, pady=4)
-        _fr_row += 1
+        cfg_card.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=4)
         cfg_card.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
             cfg_card, text="設定",
             font=FONT_H2, anchor="w",
-        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(12, 10))
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
 
         # 控制器選擇
         ctk.CTkLabel(cfg_card, text="控制器", font=FONT_BODY).grid(
-            row=1, column=0, sticky="w", padx=(14, 6), pady=12,
+            row=1, column=0, sticky="w", padx=(14, 6), pady=8,
         )
         self._ctrl_var = ctk.IntVar(value=_fs["controller"])
         _ctrl_str = ctk.StringVar(value=str(_fs["controller"] + 1))
@@ -360,15 +358,15 @@ class FollowSlotPanel(ctk.CTkFrame):
                 self._ctrl_var.set(int(v) - 1),
                 self._schedule_save_settings(),
             ),
-        ).grid(row=1, column=1, sticky="w", padx=(0, 20), pady=12)
+        ).grid(row=1, column=1, sticky="w", padx=(0, 20), pady=8)
 
         # 停止距離
         ctk.CTkLabel(cfg_card, text="停止距離", font=FONT_BODY).grid(
-            row=1, column=2, sticky="w", padx=(0, 6), pady=12,
+            row=1, column=2, sticky="w", padx=(0, 6), pady=8,
         )
         self._stopdist_var = ctk.DoubleVar(value=_fs["stop_distance"])
         stopdist_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        stopdist_row.grid(row=1, column=3, sticky="w", padx=(0, 14), pady=12)
+        stopdist_row.grid(row=1, column=3, sticky="w", padx=(0, 14), pady=8)
         ctk.CTkSlider(
             stopdist_row, from_=5, to=100, width=130,
             variable=self._stopdist_var,
@@ -387,11 +385,11 @@ class FollowSlotPanel(ctk.CTkFrame):
 
         # 搖桿強度
         ctk.CTkLabel(cfg_card, text="搖桿強度", font=FONT_BODY).grid(
-            row=2, column=0, sticky="w", padx=(14, 6), pady=12,
+            row=2, column=0, sticky="w", padx=(14, 6), pady=8,
         )
         self._mag_var = ctk.DoubleVar(value=_fs["stick_magnitude"])
         mag_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        mag_row.grid(row=2, column=1, sticky="w", padx=(0, 20), pady=12)
+        mag_row.grid(row=2, column=1, sticky="w", padx=(0, 20), pady=8)
         ctk.CTkSlider(
             mag_row, from_=0.1, to=1.0, width=130,
             variable=self._mag_var,
@@ -410,22 +408,22 @@ class FollowSlotPanel(ctk.CTkFrame):
 
         # 反轉 Y 軸
         ctk.CTkLabel(cfg_card, text="反轉 Y 軸", font=FONT_BODY).grid(
-            row=2, column=2, sticky="w", padx=(0, 6), pady=12,
+            row=2, column=2, sticky="w", padx=(0, 6), pady=8,
         )
         self._invert_var = ctk.BooleanVar(value=_fs["invert_y"])
         ctk.CTkCheckBox(
             cfg_card, text="", variable=self._invert_var,
             width=30, height=26,
             command=self._schedule_save_settings,
-        ).grid(row=2, column=3, sticky="w", padx=(0, 14), pady=12)
+        ).grid(row=2, column=3, sticky="w", padx=(0, 14), pady=8)
 
         # 牆壁距離
         ctk.CTkLabel(cfg_card, text="牆壁距離", font=FONT_BODY).grid(
-            row=3, column=0, sticky="w", padx=(14, 6), pady=12,
+            row=3, column=0, sticky="w", padx=(14, 6), pady=8,
         )
         self._margin_var = ctk.IntVar(value=_fs["wall_margin_px"])
         margin_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        margin_row.grid(row=3, column=1, sticky="w", padx=(0, 20), pady=12)
+        margin_row.grid(row=3, column=1, sticky="w", padx=(0, 20), pady=8)
         ctk.CTkSlider(
             margin_row, from_=0, to=20, number_of_steps=20, width=130,
             variable=self._margin_var,
@@ -446,14 +444,14 @@ class FollowSlotPanel(ctk.CTkFrame):
             text="與牆最小距離（px），0＝貼牆",
             font=FONT_SM, text_color=HINT_GRAY,
             wraplength=280,
-        ).grid(row=3, column=2, columnspan=2, sticky="w", padx=(0, 14), pady=(12, 12))
+        ).grid(row=3, column=2, columnspan=2, sticky="w", padx=(0, 14), pady=(8, 8))
 
         # 偵錯模式
         ctk.CTkFrame(cfg_card, height=1, fg_color=("gray75", "gray30")).grid(
-            row=4, column=0, columnspan=4, sticky="ew", padx=14, pady=(4, 4),
+            row=4, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 2),
         )
         ctk.CTkLabel(cfg_card, text="偵錯模式", font=FONT_BODY).grid(
-            row=5, column=0, sticky="w", padx=(14, 6), pady=(12, 14),
+            row=5, column=0, sticky="w", padx=(14, 6), pady=(8, 10),
         )
         self._debug_var = ctk.BooleanVar(value=_fs["debug_mode"])
         ctk.CTkCheckBox(
@@ -464,14 +462,14 @@ class FollowSlotPanel(ctk.CTkFrame):
                 self._on_debug_toggled(),
                 self._schedule_save_settings(),
             ),
-        ).grid(row=5, column=1, columnspan=3, sticky="w", padx=(0, 14), pady=(12, 14))
+        ).grid(row=5, column=1, columnspan=3, sticky="w", padx=(0, 14), pady=(8, 10))
 
         # 跟隨熱鍵
         ctk.CTkFrame(cfg_card, height=1, fg_color=("gray75", "gray30")).grid(
-            row=6, column=0, columnspan=4, sticky="ew", padx=14, pady=(4, 4),
+            row=6, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 2),
         )
         ctk.CTkLabel(cfg_card, text="跟隨熱鍵（可自訂）", font=FONT_BODY).grid(
-            row=7, column=0, sticky="nw", padx=(14, 6), pady=(12, 12),
+            row=7, column=0, sticky="nw", padx=(14, 6), pady=(8, 8),
         )
         _def_hk = "f9" if self._slot_index == 0 else "f10"
         _hk_raw = _fs.get("follow_hotkey", _def_hk)
@@ -479,7 +477,7 @@ class FollowSlotPanel(ctk.CTkFrame):
         self._hotkey_var = ctk.StringVar(value=_hk_saved)
 
         hk_btn_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        hk_btn_row.grid(row=7, column=1, columnspan=3, sticky="w", pady=(12, 12))
+        hk_btn_row.grid(row=7, column=1, columnspan=3, sticky="w", pady=(8, 8))
         self._hk_btn = ctk.CTkButton(
             hk_btn_row,
             text=f"[{format_hotkey_display(_hk_saved)}]",
@@ -506,7 +504,7 @@ class FollowSlotPanel(ctk.CTkFrame):
         ).pack(side="left", padx=(0, 0))
 
         pad_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        pad_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(4, 10))
+        pad_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(2, 8))
         ctk.CTkLabel(
             pad_row,
             text="手把（XInput，與鍵盤擇一）：",
@@ -537,7 +535,7 @@ class FollowSlotPanel(ctk.CTkFrame):
             wraplength=720,
             justify="left",
             anchor="w",
-        ).grid(row=9, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(0, 10))
+        ).grid(row=9, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(0, 8))
 
         _vi_row = 0
 
