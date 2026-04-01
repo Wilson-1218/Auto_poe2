@@ -68,6 +68,16 @@ def _body(
     wrapped_labels.append(lbl)
 
 
+def _hr(scroll: ctk.CTkScrollableFrame) -> None:
+    """主頁主要區塊之間的水平分割線。"""
+    ctk.CTkFrame(
+        scroll,
+        height=1,
+        corner_radius=0,
+        fg_color=("gray72", "gray34"),
+    ).pack(fill="x", padx=22, pady=(12, 12))
+
+
 def build_home_tab(parent: ctk.CTkFrame) -> None:
     """在已加入 Tabview 的「主頁」分頁容器內建立可捲動內容。"""
     parent.grid_columnconfigure(0, weight=1)
@@ -116,6 +126,8 @@ def build_home_tab(parent: ctk.CTkFrame) -> None:
         wrapped_labels,
     )
 
+    _hr(scroll)
+
     _section_title(scroll, "功能導覽（與上方分頁對應）", wrapped_labels)
     _body(
         scroll,
@@ -125,6 +137,8 @@ def build_home_tab(parent: ctk.CTkFrame) -> None:
         "• 自動跟隨：依小地圖顏色偵測自身與目標，以 A* 路徑控制左搖桿跟隨（需正確截圖區域與 HSV）。",
         wrapped_labels,
     )
+
+    _hr(scroll)
 
     _section_title(scroll, "安裝 ViGEm Bus", wrapped_labels)
     _body(
@@ -176,6 +190,8 @@ def build_home_tab(parent: ctk.CTkFrame) -> None:
         small=True,
     )
 
+    _hr(scroll)
+
     _section_title(scroll, "建議設定流程", wrapped_labels)
     _body(
         scroll,
@@ -190,6 +206,8 @@ def build_home_tab(parent: ctk.CTkFrame) -> None:
         wrapped_labels,
     )
 
+    _hr(scroll)
+
     _section_title(scroll, "自動跟隨：效能提示", wrapped_labels)
     _body(
         scroll,
@@ -202,6 +220,8 @@ def build_home_tab(parent: ctk.CTkFrame) -> None:
         wrapped_labels,
     )
 
+    _hr(scroll)
+
     _section_title(scroll, "自動跟隨與小地圖圖示（進階）", wrapped_labels)
     _body(
         scroll,
@@ -212,12 +232,21 @@ def build_home_tab(parent: ctk.CTkFrame) -> None:
     )
     _body(
         scroll,
-        "建議流程（概略）：\n"
+        "【可選】若不想自行製作圖示：專案內 **User_remarks/player.dds** 為創作者提供的預設替換檔，可用 LibGGPK3 等工具覆寫寫入遊戲 GGPK 之路徑 **art/2dart/minimap/player.dds**。"
+        "同資料夾 **player_backup.dds** 為原版備份，僅供對照或還原參考。寫入前請務必備份完整 **Content.ggpk**；遊戲更新後可能需重新套用。",
+        wrapped_labels,
+    )
+
+    _hr(scroll)
+
+    _body(
+        scroll,
+        "【自行編輯時】建議流程（概略）：\n"
         "1. 使用 LibGGPK3 生態中的圖形化工具（例如 VisualGGPK3.exe）開啟遊戲的 Content.ggpk。"
         "若倉庫未附預先編譯檔，請依該專案 README／Releases 取得可執行檔或自行建置。\n"
         "2. 在封包內尋找路徑：art/2dart/minimap/player.dds。\n"
-        "3. 將該 .dds 提取到本機，編輯其中與「自身」「隊友／目標」對應的圖示（改為與背景差異明顯、"
-        "且彼此顏色區隔清楚的圖樣），再以工具寫回／覆蓋至 GGPK（實際按鍵與選單依您使用的工具為準）。\n"
+        "3. 將該 .dds 提取到本機後：可手動編輯圖示，或改為覆寫為 **User_remarks/player.dds**；"
+        "若手動編輯，請將「自身」「隊友／目標」改為與背景差異明顯、且彼此顏色區隔清楚，再以工具寫回 GGPK（實際按鍵與選單依您使用的工具為準）。\n"
         "4. 回到本程式的「自動跟隨 → 截圖與顏色」微調 HSV，並以預覽截圖確認偵測是否穩定。",
         wrapped_labels,
     )
@@ -288,6 +317,8 @@ def build_home_tab(parent: ctk.CTkFrame) -> None:
         wrapped_labels,
         small=True,
     )
+
+    _hr(scroll)
 
     _section_title(scroll, "小提示", wrapped_labels)
     _body(

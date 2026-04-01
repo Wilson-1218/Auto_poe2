@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/26394975/README.md)
 # Auto_POE2 1.0 — Virtual Gamepad Simulator
 
 > **Path of Exile 2 情境**下的 Windows 虛擬 Xbox 360 手把工具：鍵盤／實體手把映射、JSON 巨集、小地圖視覺自動跟隨。  
@@ -117,11 +116,19 @@ python main.py
 
 > **提醒**：修改遊戲檔案可能違反服務條款、更新後失效或導致帳號風險，請自行評估。
 
-**概略流程：**
+### 使用專案附檔（可選，免自行畫圖示）
+
+若**不想自行製作或編輯**小地圖圖示，可改用本儲存庫 **`User_remarks/player.dds`**：此為創作者提供的**預設替換用** `player.dds`，請以 LibGGPK3 等工具將該檔**覆寫寫入**遊戲 GGPK 內之路徑 **`art/2dart/minimap/player.dds`**（實際選單與按鍵依您使用的工具為準）。  
+
+同資料夾內 **`User_remarks/player_backup.dds`** 為**原版 `player.dds` 備份**，僅供對照或手動還原參考。**寫入遊戲前仍請務必自行備份完整的 `Content.ggpk`**；遊戲更新後可能被覆寫，需自行重新套用。
+
+---
+
+**自行編輯圖示時的概略流程：**
 
 1. 使用 [LibGGPK3](https://github.com/aianlinb/LibGGPK3) 相關工具（例如 **VisualGGPK3.exe**）開啟遊戲 **Content.ggpk**（若無預編譯檔，請依該專案 README／Releases 建置或下載）。  
 2. 尋找路徑：`art/2dart/minimap/player.dds`。  
-3. 提取 **.dds**，編輯自身與隊友／目標圖示（高對比、易區隔），再依工具說明寫回 GGPK。  
+3. 提取 **.dds**，編輯自身與隊友／目標圖示（高對比、易區隔），再依工具說明寫回 GGPK（或改為覆寫為上節所述之 **`User_remarks/player.dds`**）。  
 4. 回本程式的 **自動跟隨 → 截圖與顏色** 微調 HSV，並用預覽確認。
 
 **編輯 DDS**：可使用 Photoshop（含 DDS 外掛／匯出流程）或免費的 [GIMP](https://www.gimp.org/)（依版本搭配 DDS 外掛）。請備份原始 **Content.ggpk**，並維持遊戲相容的解析度與格式。
@@ -133,6 +140,7 @@ python main.py
 | 項目 | 路徑 / 說明 |
 |------|-------------|
 | 使用者設定 | `config/profiles.json`（映射、跟隨、巨集熱鍵等） |
+| 小地圖 DDS 附檔（可選） | **`User_remarks/player.dds`**（創作者預設替換檔）、**`User_remarks/player_backup.dds`**（原版備份，供對照） |
 | 架構與除錯 | 根目錄 **[AGENT_CONTEXT.md](AGENT_CONTEXT.md)**（給開發者／Agent 的技術總覽） |
 
 變更後若未自動寫入，請在介面中按各區塊的 **「儲存」**。
