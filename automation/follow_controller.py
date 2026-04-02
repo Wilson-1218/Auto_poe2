@@ -35,6 +35,7 @@ from vision.shared_minimap_grab import SharedMinimapGrabber
 STATUS_TEXT: dict[str, str] = {
     "following":    "跟隨中",
     "at_target":    "已到達目標",
+    "coasting":     "維持方向（短暫失明）",
     "no_target":    "找不到目標",
     "no_self":      "找不到自身",
     "lost_timeout": "偵測逾時已停止",
@@ -45,6 +46,7 @@ STATUS_TEXT: dict[str, str] = {
 STATUS_COLOR: dict[str, tuple[str, str]] = {
     "following":    ("#1A5A20", "#55FF55"),
     "at_target":    ("#1A5A9A", "#3A9AE0"),
+    "coasting":     ("#1A4A35", "#44DD88"),
     "no_target":    ("#8A5A00", "#D4920A"),
     "no_self":      ("#8A5A00", "#D4920A"),
     "lost_timeout": ("#6A4A10", "#E8A020"),
@@ -64,6 +66,7 @@ class FollowState:
         "no_target"    → 找不到目標標記
         "no_self"      → 找不到自身標記
         "lost_timeout" → 連續無法偵測自身或目標超過 lost_timeout_sec，已自動停止
+        "coasting"     → 短暫缺標記時維持上一幀左搖桿方向（見 coast_stick_sec）
         "stopped"      → 尚未啟動 / 已停止
         "error"        → 執行期錯誤
     """
@@ -114,6 +117,12 @@ class FollowController:
         self.controller:      int   = 1      # 預設控制器 2（0-indexed）
         # <= 0 表示關閉：連續 no_self / no_target 達此秒數則自動結束跟隨
         self.lost_timeout_sec: float = 30.0
+        # <= 0 關閉：單幀缺自身/目標時，在秒數內維持上一有效跟隨的左搖桿向量
+        self.coast_stick_sec: float = 0.35
+
+        # 跟隨迴圈內使用（每輪 _loop 開頭重置）
+        self._last_stick_xy: Tuple[float, float] | None = None
+        self._coast_started_at: float | None = None
 
         # ── 通用化設定：截圖區域與 HSV 閾值（None = 使用 MinimapAnalyzer 預設）──
         self.capture_region:    dict | None        = None
@@ -167,6 +176,8 @@ class FollowController:
     def stop(self) -> None:
         """發出停止訊號並立即歸桿。"""
         self._stop_evt.set()
+        self._last_stick_xy = None
+        self._coast_started_at = None
         self._reset_stick()
 
     def close(self) -> None:
@@ -196,6 +207,8 @@ class FollowController:
             wall_hsv_upper   = self.wall_hsv_upper,
         )
         lost_since: float | None = None
+        self._last_stick_xy = None
+        self._coast_started_at = None
         try:
             while not self._stop_evt.is_set():
                 t0 = time.perf_counter()
@@ -209,6 +222,7 @@ class FollowController:
 
                     now = time.perf_counter()
                     lim = float(self.lost_timeout_sec)
+                    # 維持期（coasting）暫停 lost_timeout 累計；following/at_target 歸零
                     if lim > 0 and fstate.status in ("no_self", "no_target"):
                         if lost_since is None:
                             lost_since = now
@@ -234,7 +248,7 @@ class FollowController:
                                 self.on_update(lost_state)
                             self._stop_evt.set()
                             continue
-                    else:
+                    elif fstate.status in ("following", "at_target"):
                         lost_since = None
 
                     elapsed  = time.perf_counter() - t0
@@ -258,6 +272,8 @@ class FollowController:
             if shared is not None:
                 shared.detach()
 
+        self._last_stick_xy = None
+        self._coast_started_at = None
         self._reset_stick()
         if self.on_finished:
             self.on_finished()
@@ -265,20 +281,17 @@ class FollowController:
     # ── 核心處理 ─────────────────────────────────────────────────────
 
     def _process(self, mstate: MinimapState) -> FollowState:
+        now = time.perf_counter()
         fs = FollowState(
             self_pos=mstate.self_pos,
             target_pos=mstate.target_pos,
         )
 
         if mstate.self_pos is None:
-            fs.status = "no_self"
-            self._reset_stick()
-            return fs
+            return self._handle_blind(fs, "no_self", now)
 
         if mstate.target_pos is None:
-            fs.status = "no_target"
-            self._reset_stick()
-            return fs
+            return self._handle_blind(fs, "no_target", now)
 
         sx, sy = mstate.self_pos
         tx, ty = mstate.target_pos
@@ -287,6 +300,8 @@ class FollowController:
 
         if dist <= self.stop_distance:
             fs.status = "at_target"
+            self._last_stick_xy = None
+            self._coast_started_at = None
             self._reset_stick()
             return fs
 
@@ -300,8 +315,42 @@ class FollowController:
         if next_wp is None:
             next_wp = mstate.target_pos
 
-        self._move_towards(mstate.self_pos, next_wp)
+        sticks = self._move_towards(mstate.self_pos, next_wp)
+        if sticks is not None:
+            self._last_stick_xy = sticks
+        else:
+            self._last_stick_xy = None
+        self._coast_started_at = None
         fs.status = "following"
+        return fs
+
+    def _handle_blind(self, fs: FollowState, kind: str, now: float) -> FollowState:
+        """缺自身或目標時：可選在 coast_stick_sec 內維持上一搖桿向量。"""
+        fs.status = kind
+        coast = float(self.coast_stick_sec)
+        if coast <= 0.0 or self._last_stick_xy is None:
+            self._coast_started_at = None
+            self._reset_stick()
+            return fs
+
+        if self._coast_started_at is None:
+            self._coast_started_at = now
+
+        if now - self._coast_started_at <= coast:
+            sx, sy = self._last_stick_xy
+            try:
+                self._manager.joystick_move(
+                    self.controller, sx, sy, stick="left"
+                )
+            except Exception:
+                pass
+            fs.status = "coasting"
+            return fs
+
+        self._reset_stick()
+        self._last_stick_xy = None
+        self._coast_started_at = None
+        fs.status = kind
         return fs
 
     # ── A* 尋路 ──────────────────────────────────────────────────────
@@ -409,13 +458,13 @@ class FollowController:
         self,
         self_pos: Tuple[int, int],
         target:   Tuple[int, int],
-    ) -> None:
+    ) -> Optional[Tuple[float, float]]:
         dx = target[0] - self_pos[0]
         dy = target[1] - self_pos[1]
         dist = float(np.hypot(dx, dy))
         if dist < 1e-3:
             self._reset_stick()
-            return
+            return None
 
         stick_x = (dx / dist) * self.stick_magnitude
         # 小地圖 Y 向下 → 搖桿 Y 向下為負 → 預設取負號
@@ -428,6 +477,7 @@ class FollowController:
         stick_y = max(-1.0, min(1.0, stick_y))
 
         self._manager.joystick_move(self.controller, stick_x, stick_y, stick="left")
+        return (stick_x, stick_y)
 
     def _reset_stick(self) -> None:
         try:

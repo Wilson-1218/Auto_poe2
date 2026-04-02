@@ -220,6 +220,8 @@ class ProfileManager:
         "wall_margin_px":  5,      # A* 牆壁緩衝距離
         "debug_mode":      False,  # 是否開啟偵錯視窗
         "lost_timeout_sec": 30,   # 連續無法偵測自身或目標達此秒數自動停止；0=關閉
+        "coast_stick_sec": 0.35,  # 短暫缺標記時維持上一搖桿向量（秒）；0=關閉
+        "follow_update_fps": 5.0,  # 跟隨主迴圈每秒更新次數；越高越順、越吃 CPU
         # ── 通用化設定（Phase 6）──────────────────────────────────
         "follow_hotkey":    "f9",
         "capture_region":   {"top": 10, "left": 1562, "width": 344, "height": 251},
@@ -255,6 +257,8 @@ class ProfileManager:
               "wall_margin_px":  int,
               "debug_mode":      bool,
               "lost_timeout_sec": int | float,  # 秒；0 表示關閉自動停止
+              "coast_stick_sec": float,  # 秒；維持期內暫停 lost_timeout 累計；0=關閉
+              "follow_update_fps": float,  # 主迴圈 Hz；對應 FollowController.update_fps
               "follow_hotkey":   str,
               "capture_region":  dict,
               ...HSV fields...

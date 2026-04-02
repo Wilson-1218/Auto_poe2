@@ -49,6 +49,11 @@ datas += d_ctk
 binaries += b_ctk
 hiddenimports += h_ctk
 
+d_mss, b_mss, h_mss = collect_all("mss")
+datas += d_mss
+binaries += b_mss
+hiddenimports += h_mss
+
 a = Analysis(
     [str(ROOT / "main.py")],
     pathex=[str(ROOT)],

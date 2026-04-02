@@ -207,6 +207,8 @@ UI Thread                     Background Thread (FollowController._loop)
     "wall_margin_px": 5,
     "debug_mode": false,
     "lost_timeout_sec": 30,
+    "coast_stick_sec": 0.35,
+    "follow_update_fps": 5.0,
     "follow_hotkey": "f9",
     "capture_region": { "top": 10, "left": 1562, "width": 344, "height": 251 },
     "self_hsv_lower": [50, 180, 180],
@@ -228,6 +230,10 @@ UI Thread                     Background Thread (FollowController._loop)
 UI 中「從螢幕框選…」會寫入對應槽的 `capture_region`；變更後需儲存並**重新啟動該槽跟隨**才保證執行中參數一致。
 
 **`lost_timeout_sec`**（秒）：連續處於 `no_self` / `no_target`（無法同時取得自身與目標座標）達此時間後，`FollowController` 自動結束迴圈並歸桿；`0` 表示關閉。計時在任一幀回到 `following` / `at_target` 時歸零。UI「偵測逾時」滑桿 0–120。
+
+**`coast_stick_sec`**（秒）：偵測短暫閃斷時，在 `0`～`1.0` 內可維持上一有效跟隨幀的左搖桿向量（`status="coasting"`）；`0` 表示關閉（與舊版相同、立即歸桿）。**維持期內** `lost_timeout` 計時**暫停**，避免短暫失明吃光逾時；維持結束後若仍缺標記則從該幀起繼續累計 `lost_timeout`。UI「失明維持」滑桿；變更後須**重新啟動跟隨**才套用執行中參數。
+
+**`follow_update_fps`**（Hz）：跟隨主迴圈每秒分析／尋路／搖桿更新次數，對應 `FollowController.update_fps`；範圍建議 **1～20**（UI「跟隨刷新率」滑桿）。越高反應越快、CPU 越高；變更後須**重新啟動跟隨**才套用執行中參數。
 
 ---
 
@@ -273,10 +279,10 @@ A* 流程：wall_mask →（先縮放再在格子空間做 margin 膨脹）→ `
 ### 5.5 `automation/follow_controller.py`
 
 `FollowState` 重點欄位：
-- `status`：字串鍵，如 `following`、`at_target`、`no_target`、`no_self`、`lost_timeout`、`stopped`、`error`（UI 見 `STATUS_TEXT`）
+- `status`：字串鍵，如 `following`、`at_target`、`coasting`（短暫失明維持搖桿）、`no_target`、`no_self`、`lost_timeout`、`stopped`、`error`（UI 見 `STATUS_TEXT`）
 - `self_pos` / `target_pos`、`path`、`distance`、`path_margin`、`fps`、`frame_bgr`（偵錯疊加後畫面）
 
-可調參數含 **`lost_timeout_sec`**（`<= 0` 關閉逾時自動停止）、`update_fps`、`grid_scale` 等。可設定 `shared_minimap_grabber`；迴圈結束時 `analyzer.close()` 並 `shared.detach()`。
+可調參數含 **`lost_timeout_sec`**（`<= 0` 關閉逾時自動停止）、**`coast_stick_sec`**（`<= 0` 關閉失明維持）、**`update_fps`**（設定檔 **`follow_update_fps`**，UI「跟隨刷新率」）、`grid_scale` 等。可設定 `shared_minimap_grabber`；迴圈結束時 `analyzer.close()` 並 `shared.detach()`。
 
 ### 5.6 `ui/app_window.py`
 
@@ -293,12 +299,13 @@ A* 流程：wall_mask →（先縮放再在格子空間做 margin 膨脹）→ `
 
 | 方向 | 說明 |
 |------|------|
-| 跟隨更新頻率 | `FollowController.update_fps` 預設 **5**（約每秒 5 次分析／尋路）；可提高以換反應速度、降低以省 CPU（目前未在 UI 暴露）。 |
+| 跟隨更新頻率 | `FollowController.update_fps` 預設 **5**；可在 UI「跟隨刷新率」調整 **1～20** Hz（對應設定鍵 `follow_update_fps`），越高越順、越吃 CPU。 |
 | 截圖區域 | 僅包住小地圖前提下縮小 `capture_region`，可減少每幀像素與 A* 網格尺寸。 |
 | 雙槽共用擷取 | 兩槽 `capture_region` 相同時自動使用 `SharedMinimapGrabber`，避免重複 `mss.grab`。 |
 | 偵錯與預覽 | 關閉 `debug_mode`；主面板預覽有幀間隔抽樣，減少 PIL 縮圖與 Canvas 刷新。 |
 | A* 成本 | `grid_scale` 越大網格越粗、運算越快（預設 3）；`wall_margin_px` 略降可減輕形態學與可走格複雜度（需權衡貼牆）。 |
 | 視覺穩定 | 合適 HSV／模板可降低長時間 `no_self`/`no_target`，減少空轉與搖桿來回。 |
+| 失明維持 | `coast_stick_sec`（UI「失明維持」）可緩解單幀偵測抖動造成的搖桿斷續；與 `lost_timeout` 語意見 §4 `coast_stick_sec` 說明。 |
 | 系統層 | 減輕遊戲與其他即時繪圖負載；建議以管理員執行本程式以利鍵盤 hook 穩定。 |
 
 ---
