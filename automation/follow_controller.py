@@ -121,6 +121,8 @@ class FollowController:
         self.coast_stick_sec: float = 0.35
         # 小地圖目標色 HSV 若偵測到兩塊以上明顯分離區域，改跟隨離自身較遠者
         self.target_pick_farthest_when_pair: bool = True
+        # 自身色 HSV 多塊時，選重心最接近擷取區域中心者
+        self.self_pick_closest_to_center_when_pair: bool = True
 
         # 跟隨迴圈內使用（每輪 _loop 開頭重置）
         self._last_stick_xy: Tuple[float, float] | None = None
@@ -208,6 +210,9 @@ class FollowController:
             wall_hsv_lower   = self.wall_hsv_lower,
             wall_hsv_upper   = self.wall_hsv_upper,
             target_pick_farthest_when_pair=self.target_pick_farthest_when_pair,
+            self_pick_closest_to_center_when_pair=(
+                self.self_pick_closest_to_center_when_pair
+            ),
         )
         lost_since: float | None = None
         self._last_stick_xy = None

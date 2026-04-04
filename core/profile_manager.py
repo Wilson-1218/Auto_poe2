@@ -243,6 +243,7 @@ class ProfileManager:
         "coast_stick_sec": 0.35,  # 短暫缺標記時維持上一搖桿向量（秒）；0=關閉
         "follow_update_fps": 5.0,  # 跟隨主迴圈每秒更新次數；越高越順、越吃 CPU
         "follow_pick_farthest_target": True,  # 雙明顯目標色塊時跟隨離自身較遠者
+        "follow_pick_closest_self_center": True,  # 雙明顯自身色塊時選接近畫面中心者
         # ── 通用化設定（Phase 6）──────────────────────────────────
         "follow_hotkey":    "f9",
         "capture_region":   {"top": 10, "left": 1562, "width": 344, "height": 251},
@@ -281,6 +282,7 @@ class ProfileManager:
               "coast_stick_sec": float,  # 秒；維持期內暫停 lost_timeout 累計；0=關閉
               "follow_update_fps": float,  # 主迴圈 Hz；對應 FollowController.update_fps
               "follow_pick_farthest_target": bool,  # 雙目標 HSV 時選較遠
+              "follow_pick_closest_self_center": bool,  # 雙自身 HSV 時選近中心
               "follow_hotkey":   str,
               "capture_region":  dict,
               ...HSV fields...

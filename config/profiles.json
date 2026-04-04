@@ -123,6 +123,7 @@
     "coast_stick_sec": 0.35,
     "follow_update_fps": 20,
     "follow_pick_farthest_target": true,
+    "follow_pick_closest_self_center": true,
     "follow_hotkey": "f9",
     "capture_region": {
       "top": 10,
@@ -163,15 +164,16 @@
   },
   "follow_settings_1": {
     "controller": 1,
-    "stop_distance": 40.1,
+    "stop_distance": 30.6,
     "stick_magnitude": 1.0,
     "invert_y": false,
-    "wall_margin_px": 5,
+    "wall_margin_px": 15,
     "debug_mode": false,
     "lost_timeout_sec": 30,
     "coast_stick_sec": 0.35,
-    "follow_update_fps": 5,
+    "follow_update_fps": 20,
     "follow_pick_farthest_target": true,
+    "follow_pick_closest_self_center": true,
     "follow_hotkey": "pad:BTN_THUMBR",
     "capture_region": {
       "top": 10,
