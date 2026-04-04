@@ -117,11 +117,12 @@
     "stop_distance": 40.8,
     "stick_magnitude": 1.0,
     "invert_y": false,
-    "wall_margin_px": 3,
+    "wall_margin_px": 15,
     "debug_mode": false,
     "lost_timeout_sec": 30,
     "coast_stick_sec": 0.35,
-    "follow_update_fps": 5,
+    "follow_update_fps": 20,
+    "follow_pick_farthest_target": true,
     "follow_hotkey": "f9",
     "capture_region": {
       "top": 10,
@@ -170,6 +171,7 @@
     "lost_timeout_sec": 30,
     "coast_stick_sec": 0.35,
     "follow_update_fps": 5,
+    "follow_pick_farthest_target": true,
     "follow_hotkey": "pad:BTN_THUMBR",
     "capture_region": {
       "top": 10,

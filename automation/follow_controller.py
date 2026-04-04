@@ -119,6 +119,8 @@ class FollowController:
         self.lost_timeout_sec: float = 30.0
         # <= 0 關閉：單幀缺自身/目標時，在秒數內維持上一有效跟隨的左搖桿向量
         self.coast_stick_sec: float = 0.35
+        # 小地圖目標色 HSV 若偵測到兩塊以上明顯分離區域，改跟隨離自身較遠者
+        self.target_pick_farthest_when_pair: bool = True
 
         # 跟隨迴圈內使用（每輪 _loop 開頭重置）
         self._last_stick_xy: Tuple[float, float] | None = None
@@ -205,6 +207,7 @@ class FollowController:
             target_hsv_upper = self.target_hsv_upper,
             wall_hsv_lower   = self.wall_hsv_lower,
             wall_hsv_upper   = self.wall_hsv_upper,
+            target_pick_farthest_when_pair=self.target_pick_farthest_when_pair,
         )
         lost_since: float | None = None
         self._last_stick_xy = None

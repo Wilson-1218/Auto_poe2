@@ -274,6 +274,8 @@ class MinimapAnalyzer:
     # 實心正方形面積遠大於舊的 X 標記，放寬上限
     MIN_MARKER_AREA: int =   4   # 2×2 最小值
     MAX_MARKER_AREA: int = 500   # 約 22×22 上限
+    # 兩個目標色塊重心至少相隔此像素，才視為「兩個明顯目標」並啟用最遠優先
+    MIN_TARGET_PAIR_SEP_PX: float = 12.0
 
     # ────────────────────────────────────────────────────────────────
 
@@ -286,6 +288,8 @@ class MinimapAnalyzer:
         target_hsv_upper:  Optional[np.ndarray] = None,
         wall_hsv_lower:    Optional[np.ndarray] = None,
         wall_hsv_upper:    Optional[np.ndarray] = None,
+        *,
+        target_pick_farthest_when_pair: bool = True,
     ) -> None:
         # 若外部未傳入，則退回類別預設常數
         self._capture_region   = capture_region   if capture_region   is not None else self.CAPTURE_REGION
@@ -295,6 +299,7 @@ class MinimapAnalyzer:
         self._target_hsv_upper = target_hsv_upper if target_hsv_upper is not None else self.TARGET_HSV_UPPER
         self._wall_hsv_lower   = wall_hsv_lower   if wall_hsv_lower   is not None else self.WALL_HSV_LOWER
         self._wall_hsv_upper   = wall_hsv_upper   if wall_hsv_upper   is not None else self.WALL_HSV_UPPER
+        self._target_pick_farthest_when_pair = bool(target_pick_farthest_when_pair)
 
         self._sct = mss.mss()
         self._self_template:   Optional[np.ndarray] = None
@@ -402,8 +407,8 @@ class MinimapAnalyzer:
         self_raw,   self_method,   self_conf   = self._detect_marker(
             frame_bgr, self._self_template,   self_mask
         )
-        target_raw, target_method, target_conf = self._detect_marker(
-            frame_bgr, self._target_template, target_mask
+        target_raw, target_method, target_conf = self._resolve_target_position(
+            frame_bgr, target_mask, self_raw
         )
 
         # ── PositionTracker：平滑 + 遮擋記憶 ──
@@ -472,6 +477,55 @@ class MinimapAnalyzer:
             return pos, "hsv", 0.0
 
         return None, "none", 0.0
+
+    def _list_target_centroids_by_area(self, mask: np.ndarray) -> List[Tuple[int, int]]:
+        """目標色 mask 內所有符合面積門檻的輪廓重心，由大到小排序。"""
+        contours, _ = cv2.findContours(
+            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        items: list[tuple[float, Tuple[int, int]]] = []
+        for c in contours:
+            a = cv2.contourArea(c)
+            if not (self.MIN_MARKER_AREA <= a <= self.MAX_MARKER_AREA):
+                continue
+            M = cv2.moments(c)
+            if M["m00"] == 0:
+                continue
+            cx = int(M["m10"] / M["m00"])
+            cy = int(M["m01"] / M["m00"])
+            items.append((float(a), (cx, cy)))
+        items.sort(key=lambda t: t[0], reverse=True)
+        return [p for _, p in items]
+
+    def _resolve_target_position(
+        self,
+        frame_bgr: np.ndarray,
+        target_mask: np.ndarray,
+        self_ref: Optional[Tuple[int, int]],
+    ) -> Tuple[Optional[Tuple[int, int]], str, float]:
+        """
+        目標點解析：若 HSV 出現至少兩個明顯分離的色塊且本幀已偵測到自身，
+        則選與自身歐氏距離最遠的那一塊；否則走模板 + 單一 HSV 重心（原邏輯）。
+        """
+        ranked = self._list_target_centroids_by_area(target_mask)
+        if (
+            self._target_pick_farthest_when_pair
+            and self_ref is not None
+            and len(ranked) >= 2
+        ):
+            ax, ay = ranked[0]
+            bx, by = ranked[1]
+            if math.hypot(ax - bx, ay - by) >= self.MIN_TARGET_PAIR_SEP_PX:
+                sx, sy = self_ref
+                farthest = max(
+                    ranked,
+                    key=lambda p: math.hypot(p[0] - sx, p[1] - sy),
+                )
+                return farthest, "hsv", 0.0
+
+        return self._detect_marker(
+            frame_bgr, self._target_template, target_mask
+        )
 
     def _find_by_template(
         self,

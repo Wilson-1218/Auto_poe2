@@ -116,6 +116,26 @@ class ProfileManager:
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(self._data, f, indent=2, ensure_ascii=False)
 
+    def reload_from_disk(self) -> dict:
+        """丟棄記憶體快取並從檔案重新讀取（若檔案不存在則建立預設）。"""
+        self._data = None
+        return self.load()
+
+    def export_to_path(self, path: Path) -> None:
+        """將目前記憶體中的完整設定寫入指定路徑（備份／分享用）。"""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=2, ensure_ascii=False)
+
+    def import_from_path(self, path: Path) -> None:
+        """從指定 JSON 讀入並覆寫為主設定檔（寫回預設路徑）。"""
+        path = Path(path)
+        with open(path, encoding="utf-8") as f:
+            self._data = json.load(f)
+        self._validate_and_repair()
+        self.save()
+
     @property
     def data(self) -> dict:
         """懶載入：首次存取時自動呼叫 load()。"""
@@ -222,6 +242,7 @@ class ProfileManager:
         "lost_timeout_sec": 30,   # 連續無法偵測自身或目標達此秒數自動停止；0=關閉
         "coast_stick_sec": 0.35,  # 短暫缺標記時維持上一搖桿向量（秒）；0=關閉
         "follow_update_fps": 5.0,  # 跟隨主迴圈每秒更新次數；越高越順、越吃 CPU
+        "follow_pick_farthest_target": True,  # 雙明顯目標色塊時跟隨離自身較遠者
         # ── 通用化設定（Phase 6）──────────────────────────────────
         "follow_hotkey":    "f9",
         "capture_region":   {"top": 10, "left": 1562, "width": 344, "height": 251},
@@ -259,6 +280,7 @@ class ProfileManager:
               "lost_timeout_sec": int | float,  # 秒；0 表示關閉自動停止
               "coast_stick_sec": float,  # 秒；維持期內暫停 lost_timeout 累計；0=關閉
               "follow_update_fps": float,  # 主迴圈 Hz；對應 FollowController.update_fps
+              "follow_pick_farthest_target": bool,  # 雙目標 HSV 時選較遠
               "follow_hotkey":   str,
               "capture_region":  dict,
               ...HSV fields...

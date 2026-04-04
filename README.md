@@ -85,7 +85,7 @@ python main.py
 3. GitHub Actions 工作流程 **Release**（`.github/workflows/release.yml`）會自動建置 Windows 可攜 zip 與原始碼 zip，並建立/更新該標籤的 **GitHub Release**。  
 4. 僅想試建置而不發 Release：在 Actions 頁面手動執行 **Release → Run workflow**，完成後在該次執行結果下載 **Artifacts**。
 
-本機自行打包：安裝 `requirements-build.txt` 後於專案根目錄執行 `pyinstaller --noconfirm release.spec`，產物在 `dist/Auto_POE2/`。`release.spec` 已將 **vgamepad** 的 `win` 目錄（含 **ViGEmClient.dll**）一併打入 `_internal`，避免凍結版啟動時找不到 DLL。
+本機自行打包：安裝 `requirements-build.txt`（內含執行時依賴與 PyInstaller）後於專案根目錄執行 `pyinstaller --noconfirm release.spec`，產物在 `dist/Auto_POE2/`。`release.spec` 會打入與 exe 同層的 **macros**、**presets**、**vision/templates**，並將 **vgamepad** 的 **win** 目錄（含 **ViGEmClient.dll**）放入 `_internal`。首次執行會在 exe 旁自動建立 **config/**（`profiles.json` 等），無須預先包進 zip。
 
 ---
 
@@ -96,7 +96,7 @@ python main.py
 3. 於左側按 **「啟動模擬」** 後，映射與跟隨才會作用；結束前請 **「停止模擬」**。  
 4. 在 **「控制器」** 分頁設定按鍵；實體手把請在 **「實體手把映射」** 子分頁設定。  
 5. **巨集**：在 **「巨集」** 載入 `.json` 並綁定熱鍵；需要時至 **「巨集編輯」** 修改。  
-6. **自動跟隨**：至 **「自動跟隨」→「截圖與顏色」** 設定小地圖區域（手動或 **「從螢幕框選…」**）、調整 **HSV**，儲存後**重新啟動跟隨**生效。在 **「跟隨」** 分頁可調 **偵測逾時**（預設 30 秒內若持續無法偵測自身或目標會自動停止跟隨；設為 0 可關閉）與 **失明維持**（偵測短暫閃斷時維持上一搖桿方向；維持期內不計偵測逾時；設為 0 可關閉）。
+6. **自動跟隨**：至 **「自動跟隨」→「截圖與顏色」** 設定小地圖區域（手動或 **「從螢幕框選…」**）、調整 **HSV**，儲存後**重新啟動跟隨**生效。在 **「跟隨」** 分頁可調 **跟隨刷新率**（主迴圈 Hz）、**偵測逾時**（預設 30 秒內若持續無法偵測自身或目標會自動停止跟隨；設為 0 可關閉）與 **失明維持**（偵測短暫閃斷時維持上一搖桿方向；維持期內不計偵測逾時；設為 0 可關閉）。
 
 ### 自動跟隨：效能提示
 
@@ -106,7 +106,7 @@ python main.py
 - **雙跟隨槽**：兩槽的截圖區域若**完全相同**，程式會**自動共用**螢幕擷取，無須額外設定。  
 - **偵錯模式**：不需要即時路徑預覽時請**關閉偵錯視窗**，可減輕繪圖與縮圖負擔。  
 - **偵測穩定**：**HSV** 與（若有）**模板**越穩定，越不容易長時間處於「找不到自身／目標」，間接減少空轉運算。  
-- **進階**：若會修改原始碼，跟隨循環 FPS、`grid_scale`、牆壁距離等調校說明見 **[AGENT_CONTEXT.md](AGENT_CONTEXT.md)** 的 **§5.7 自動跟隨效能建議**。
+- **進階**：**跟隨刷新率**（設定檔 `follow_update_fps`）、`grid_scale`、牆壁距離等調校說明見 **[AGENT_CONTEXT.md](AGENT_CONTEXT.md)** 的 **§5.7 自動跟隨效能建議**。
 
 ---
 

@@ -1,9 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
 Windows onedir 打包設定。於專案根目錄執行：
+  pip install -r requirements-build.txt
   pyinstaller --noconfirm release.spec
 
-產出：dist/Auto_POE2/Auto_POE2.exe（與 _internal、同層的 macros / presets / vision 等）
+產出：dist/Auto_POE2/
+  - Auto_POE2.exe
+  - _internal/（依賴與 vgamepad/win 內 ViGEmClient.dll 等）
+  - macros/、presets/、vision/templates/（與 exe 同層，供執行時讀取）
+
+首次執行會在 exe 同層建立可寫入的 config/（含 profiles.json），不須預先打入套件。
+
+一併 collect_all：customtkinter、mss；hidden：pathfinding、keyboard、PIL._tkinter_finder。
 """
 import vgamepad
 from pathlib import Path
@@ -39,6 +47,7 @@ datas = [
 binaries = []
 hiddenimports = [
     "PIL._tkinter_finder",
+    "keyboard",
     "pathfinding",
     "pathfinding.core",
     "pathfinding.core.diagonal_movement",

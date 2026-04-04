@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Callable
 
@@ -1353,7 +1354,7 @@ class AppWindow(ctk.CTk):
         frame = ctk.CTkFrame(self, width=SIDEBAR_WIDTH, corner_radius=12)
         frame.grid_propagate(False)
         frame.grid_columnconfigure(0, weight=1)
-        frame.grid_rowconfigure(10, weight=1)
+        frame.grid_rowconfigure(15, weight=1)
 
         # 標題
         ctk.CTkLabel(
@@ -1424,6 +1425,71 @@ class AppWindow(ctk.CTk):
             font=FONT_SM, text_color=HINT_GRAY, anchor="w",
         )
         self._phys_status_label.grid(row=8, column=0, padx=14, pady=(0, 6), sticky="w")
+
+        ctk.CTkFrame(frame, height=1, fg_color="gray30").grid(
+            row=9, column=0, sticky="ew", padx=14, pady=(8, 4)
+        )
+        ctk.CTkLabel(
+            frame,
+            text="設定檔 profiles.json",
+            font=FONT_TITLE,
+            anchor="w",
+        ).grid(row=10, column=0, padx=14, pady=(4, 2), sticky="w")
+        ctk.CTkLabel(
+            frame,
+            text="實體手把「自訂預設」另存於 config/gamepad_presets/",
+            font=FONT_SM,
+            text_color=HINT_GRAY,
+            anchor="w",
+            wraplength=SIDEBAR_WIDTH - 28,
+            justify="left",
+        ).grid(row=11, column=0, padx=14, pady=(0, 6), sticky="w")
+
+        ctk.CTkButton(
+            frame,
+            text="儲存所有設定",
+            font=FONT_BODY,
+            height=30,
+            command=self._save_all_profile_settings,
+        ).grid(row=12, column=0, padx=14, pady=(0, 4), sticky="ew")
+        ctk.CTkButton(
+            frame,
+            text="重新載入設定檔",
+            font=FONT_BODY,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            border_color=("gray60", "gray45"),
+            text_color=("gray30", "gray75"),
+            hover_color=("gray85", "gray25"),
+            command=self._reload_profile_from_disk,
+        ).grid(row=13, column=0, padx=14, pady=(0, 4), sticky="ew")
+
+        ex_row = ctk.CTkFrame(frame, fg_color="transparent")
+        ex_row.grid(row=14, column=0, padx=14, pady=(0, 8), sticky="ew")
+        ex_row.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkButton(
+            ex_row,
+            text="匯出…",
+            font=FONT_SM,
+            height=26,
+            width=88,
+            fg_color="transparent",
+            border_width=1,
+            border_color=("gray60", "gray45"),
+            command=self._export_profile_json,
+        ).grid(row=0, column=0, padx=(0, 4), sticky="ew")
+        ctk.CTkButton(
+            ex_row,
+            text="匯入…",
+            font=FONT_SM,
+            height=26,
+            width=88,
+            fg_color="transparent",
+            border_width=1,
+            border_color=("gray60", "gray45"),
+            command=self._import_profile_json,
+        ).grid(row=0, column=1, padx=(4, 0), sticky="ew")
 
         return frame
 
@@ -1597,6 +1663,125 @@ class AppWindow(ctk.CTk):
         self._is_running = False
         self._update_virtual_slot_labels()
         self._update_status_ui()
+
+    def _save_all_profile_settings(self) -> None:
+        """將記憶體中設定（含跟隨 debounce）寫入 config/profiles.json。"""
+        for panel in self._follow_panels:
+            panel.flush_pending_save()
+        self._profiles.save()
+        messagebox.showinfo(
+            "已儲存",
+            f"已將所有設定寫入：\n{self._profiles.path}",
+            parent=self,
+        )
+
+    def _reload_profile_from_disk(self) -> None:
+        """從磁碟重新讀取 profiles.json 並套用至介面。"""
+        try:
+            self._profiles.reload_from_disk()
+        except Exception as e:
+            messagebox.showerror("載入失敗", str(e), parent=self)
+            return
+        self._apply_profile_to_open_windows()
+        messagebox.showinfo(
+            "已重新載入",
+            "已從 profiles.json 更新介面。\n"
+            "跟隨截圖區／參數若與執行中不符，請停止後再啟動模擬與跟隨。",
+            parent=self,
+        )
+
+    def _export_profile_json(self) -> None:
+        for panel in self._follow_panels:
+            panel.flush_pending_save()
+        path = filedialog.asksaveasfilename(
+            title="匯出設定檔",
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json"), ("所有檔案", "*.*")],
+            initialfile="Auto_POE2_profiles_backup.json",
+            parent=self,
+        )
+        if not path:
+            return
+        try:
+            self._profiles.export_to_path(Path(path))
+        except Exception as e:
+            messagebox.showerror("匯出失敗", str(e), parent=self)
+            return
+        messagebox.showinfo("已匯出", path, parent=self)
+
+    def _import_profile_json(self) -> None:
+        if not messagebox.askyesno(
+            "確認匯入",
+            "將以選取的 JSON 覆寫主設定檔（profiles.json）。\n"
+            "建議先使用「匯出」備份。是否繼續？",
+            parent=self,
+        ):
+            return
+        path = filedialog.askopenfilename(
+            title="匯入設定檔",
+            filetypes=[("JSON", "*.json"), ("所有檔案", "*.*")],
+            parent=self,
+        )
+        if not path:
+            return
+        try:
+            self._profiles.import_from_path(Path(path))
+        except Exception as e:
+            messagebox.showerror("匯入失敗", str(e), parent=self)
+            return
+        self._apply_profile_to_open_windows()
+        messagebox.showinfo(
+            "已匯入",
+            "已覆寫 profiles.json 並更新介面。",
+            parent=self,
+        )
+
+    @staticmethod
+    def _restore_macro_slot_script(slot: MacroSlotWidget, path: str | None) -> None:
+        if path and Path(path).exists():
+            slot.load_path(path)
+            return
+        if slot._engine:
+            try:
+                slot._engine.stop()
+            except Exception:
+                pass
+        slot._script_path = None
+        slot._script = None
+        slot._refresh_ui()
+
+    def _apply_profile_to_open_windows(self) -> None:
+        """設定檔已載入記憶體後，同步控制器／巨集／跟隨 UI 與執行中映射。"""
+        for tab in self._controller_tabs:
+            tab.refresh_all()
+
+        saved_hk = self._profiles.get_macro_hotkeys()
+        gs_key = saved_hk.get("global_stop")
+        self._global_stop_key = (
+            normalize_hotkey_spec(str(gs_key)) if gs_key else None
+        )
+        pr_key = saved_hk.get("physical_route_toggle")
+        self._physical_route_hotkey = (
+            normalize_hotkey_spec(str(pr_key)) if pr_key else None
+        )
+        self._update_gs_ui()
+        self._update_pr_ui()
+
+        scripts = self._profiles.get_macro_scripts()
+        for idx, slot in enumerate(self._macro_slots):
+            sk = saved_hk.get(f"slot_{idx}")
+            slot.set_hotkey_display(sk if sk else None)
+            self._restore_macro_slot_script(slot, scripts.get(f"slot_{idx}"))
+
+        for panel in self._follow_panels:
+            panel.reload_ui_from_profile()
+
+        if self._is_running and self._mapper:
+            self._reload_all_bindings()
+            self._hotkey_manager.unregister_all()
+            self._register_all_hotkeys()
+            for panel in self._follow_panels:
+                panel.reregister_follow_hotkey_if_active()
 
     def _reload_all_bindings(self) -> None:
         """從 ProfileManager 整合所有鍵盤和實體手把映射，同步至 InputMapper。"""
