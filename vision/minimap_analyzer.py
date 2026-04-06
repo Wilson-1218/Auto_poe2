@@ -95,6 +95,8 @@ class MinimapState:
     target_pos_raw:  Optional[Tuple[int, int]] = field(default=None)
     self_lost:       int = field(default=0)   # 連續遺失幀數（0 = 本幀有偵測到）
     target_lost:     int = field(default=0)
+    # wall_mask 若經 path 用下採樣，每格對應之螢幕像素邊長（1=與截圖 1:1）
+    wall_path_pixel_step: int = field(default=1)
 
 
 # ──────────────────────────────────────────────
@@ -304,6 +306,8 @@ class MinimapAnalyzer:
         self._self_pick_closest_to_center_when_pair = bool(
             self_pick_closest_to_center_when_pair
         )
+        # >1 時 analyze 輸出之 wall_mask 為尋路用下採樣（max pool），減少牆運算量
+        self.path_wall_downsample: int = 1
 
         self._sct = mss.mss()
         self._self_template:   Optional[np.ndarray] = None
@@ -407,6 +411,21 @@ class MinimapAnalyzer:
         target_mask = cv2.morphologyEx(target_mask, cv2.MORPH_OPEN,  kernel)
         wall_mask   = cv2.morphologyEx(wall_mask,   cv2.MORPH_CLOSE, kernel)
 
+        wp_step = max(1, int(self.path_wall_downsample))
+        fh, fw = frame_bgr.shape[:2]
+        if wp_step > 1:
+            hn, wn = fh // wp_step, fw // wp_step
+            if hn > 0 and wn > 0:
+                cropped = wall_mask[: hn * wp_step, : wn * wp_step]
+                wall_for_path = cropped.reshape(hn, wp_step, wn, wp_step).max(
+                    axis=(1, 3)
+                ).astype(np.uint8)
+            else:
+                wall_for_path = wall_mask
+                wp_step = 1
+        else:
+            wall_for_path = wall_mask
+
         # ── 雙模偵測（原始值）──
         self_raw,   self_method,   self_conf   = self._resolve_self_position(
             frame_bgr, self_mask
@@ -428,7 +447,7 @@ class MinimapAnalyzer:
         return MinimapState(
             self_pos=self_pos,
             target_pos=target_pos,
-            wall_mask=wall_mask,
+            wall_mask=wall_for_path,
             self_method=self_method,
             target_method=target_method,
             self_conf=self_conf,
@@ -437,6 +456,7 @@ class MinimapAnalyzer:
             target_pos_raw=target_raw,
             self_lost=self._self_tracker.lost_count,
             target_lost=self._target_tracker.lost_count,
+            wall_path_pixel_step=wp_step,
         )
 
     def get_state(self) -> MinimapState:

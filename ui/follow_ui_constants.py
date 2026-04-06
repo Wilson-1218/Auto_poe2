@@ -1,0 +1,7 @@
+"""跟隨分頁 UI 幾何常數（與 follow_slot_panel 預覽畫布一致）。"""
+
+FOLLOW_CANVAS_W = 258
+FOLLOW_CANVAS_H = 188
+FOLLOW_DEBUG_W = 258
+FOLLOW_DEBUG_H = 188
+PREVIEW_FRAME_STRIDE = 2

@@ -1,3 +1,7 @@
+"""
+【僅供開發／批次修改腳本】
+main.py / AppWindow 不引用此檔；請勿當正式模組 import。執行前自行備份。
+"""
 from pathlib import Path
 
 p = Path("ui/follow_slot_panel.py")

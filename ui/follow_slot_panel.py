@@ -38,6 +38,14 @@ from core.hotkey_manager import HotkeyManager
 from core.physical_gamepad import XINPUT_AVAILABLE
 from core.profile_manager import ProfileManager, CONTROLLER_COUNT, FOLLOW_SLOT_COUNT
 from ui.capture_region_picker import grab_virtual_desktop_bgr, open_capture_region_picker
+from ui.follow_preview import follow_preview_needs_decoded_bgr
+from ui.follow_ui_constants import (
+    FOLLOW_CANVAS_W,
+    FOLLOW_CANVAS_H,
+    FOLLOW_DEBUG_W,
+    FOLLOW_DEBUG_H,
+    PREVIEW_FRAME_STRIDE,
+)
 from vision.hsv_from_roi import grab_region_bgr, hsv_bounds_from_bgr_roi
 from vision.shared_minimap_grab import SharedMinimapGrabber
 
@@ -80,11 +88,11 @@ class FollowSlotPanel(ctk.CTkFrame):
         panel.on_simulation_stop()
     """
 
-    _FOLLOW_CANVAS_W = 258
-    _FOLLOW_CANVAS_H = 188
-    _DBG_W = 258
-    _DBG_H = 188
-    _PREVIEW_FRAME_STRIDE = 2
+    _FOLLOW_CANVAS_W = FOLLOW_CANVAS_W
+    _FOLLOW_CANVAS_H = FOLLOW_CANVAS_H
+    _DBG_W = FOLLOW_DEBUG_W
+    _DBG_H = FOLLOW_DEBUG_H
+    _PREVIEW_FRAME_STRIDE = PREVIEW_FRAME_STRIDE
     _SAVE_DEBOUNCE_MS = 400
 
     def __init__(
@@ -1678,6 +1686,9 @@ class FollowSlotPanel(ctk.CTkFrame):
                     min(20.0, float(fs.get("follow_update_fps", 5.0))),
                 )
 
+            self._ctrl.include_preview_frame = bool(
+                self._debug_var.get() or self._is_tab_visible()
+            )
             self._ctrl.start()
             self._refresh_start_btn()
             if self._debug_var.get():
@@ -1693,6 +1704,11 @@ class FollowSlotPanel(ctk.CTkFrame):
     # ── 狀態更新回呼 ──────────────────────────────────────────────────────
 
     def _on_follow_update(self, state: FollowState) -> None:
+        if self._ctrl is not None:
+            self._ctrl.include_preview_frame = bool(
+                self._debug_var.get() or self._is_tab_visible()
+            )
+
         self._last_follow_status = state.status
         status_txt = STATUS_TEXT.get(state.status, state.status)
         color_pair = STATUS_COLOR.get(state.status, ("#505050", "#909090"))
@@ -1729,25 +1745,51 @@ class FollowSlotPanel(ctk.CTkFrame):
             text=f"目標：({tp[0]}, {tp[1]})" if tp else "目標：—"
         )
 
+        dbg_open = self._follow_debug_win is not None
+        if dbg_open and self._follow_debug_canvas is not None:
+            try:
+                self._dbg_status_lbl.configure(
+                    text=f"  {status_txt}  ", fg_color=color, text_color=st_tc,
+                )
+                self._dbg_fps_lbl.configure(text=f"FPS: {state.fps}")
+                self._dbg_dist_lbl.configure(text=f"距離: {state.distance:.0f} px")
+                self._dbg_path_lbl.configure(text=f"路徑: {path_n} 步{_margin_warn}")
+                self._dbg_self_lbl.configure(
+                    text=f"自身：({sp[0]}, {sp[1]})" if sp else "自身：—"
+                )
+                self._dbg_target_lbl.configure(
+                    text=f"目標：({tp[0]}, {tp[1]})" if tp else "目標：—"
+                )
+            except tk.TclError:
+                self._follow_debug_win = None
+                self._follow_debug_canvas = None
+
         if state.frame_bgr is None:
+            return
+
+        self._preview_frame_counter += 1
+        tab_ok = self._is_tab_visible()
+        if not follow_preview_needs_decoded_bgr(
+            dbg_open and self._follow_debug_canvas is not None,
+            tab_ok,
+            self._preview_frame_counter,
+            self._PREVIEW_FRAME_STRIDE,
+        ):
             return
 
         try:
             from PIL import Image, ImageTk
             import cv2 as _cv2
-            rgb      = _cv2.cvtColor(state.frame_bgr, _cv2.COLOR_BGR2RGB)
+
+            rgb = _cv2.cvtColor(state.frame_bgr, _cv2.COLOR_BGR2RGB)
             orig_img = Image.fromarray(rgb)
 
-            self._preview_frame_counter += 1
-            tab_ok = self._is_tab_visible()
-            do_thumb = tab_ok and (
-                self._preview_frame_counter % self._PREVIEW_FRAME_STRIDE == 0
-            )
-
-            if do_thumb:
-                scale = min(self._FOLLOW_CANVAS_W / orig_img.width,
-                            self._FOLLOW_CANVAS_H / orig_img.height)
-                new_w = int(orig_img.width  * scale)
+            if tab_ok:
+                scale = min(
+                    self._FOLLOW_CANVAS_W / orig_img.width,
+                    self._FOLLOW_CANVAS_H / orig_img.height,
+                )
+                new_w = int(orig_img.width * scale)
                 new_h = int(orig_img.height * scale)
                 thumb = orig_img.resize((new_w, new_h), Image.BILINEAR)
                 photo = ImageTk.PhotoImage(image=thumb)
@@ -1755,30 +1797,21 @@ class FollowSlotPanel(ctk.CTkFrame):
                 x_off = (self._FOLLOW_CANVAS_W - new_w) // 2
                 y_off = (self._FOLLOW_CANVAS_H - new_h) // 2
                 self._canvas.delete("frame")
-                self._canvas.create_image(x_off, y_off, anchor="nw", image=photo, tags="frame")
+                self._canvas.create_image(
+                    x_off, y_off, anchor="nw", image=photo, tags="frame",
+                )
                 self._follow_photo = photo
 
-            # 更新偵錯視窗
             if self._follow_debug_win is not None and self._follow_debug_canvas is not None:
                 try:
                     dbg_photo = ImageTk.PhotoImage(image=orig_img)
                     self._follow_debug_canvas.delete("all")
-                    self._follow_debug_canvas.create_image(0, 0, anchor="nw", image=dbg_photo)
+                    self._follow_debug_canvas.create_image(
+                        0, 0, anchor="nw", image=dbg_photo,
+                    )
                     self._follow_debug_photo = dbg_photo
-                    self._dbg_status_lbl.configure(
-                        text=f"  {status_txt}  ", fg_color=color, text_color=st_tc,
-                    )
-                    self._dbg_fps_lbl.configure(text=f"FPS: {state.fps}")
-                    self._dbg_dist_lbl.configure(text=f"距離: {state.distance:.0f} px")
-                    self._dbg_path_lbl.configure(text=f"路徑: {path_n} 步{_margin_warn}")
-                    self._dbg_self_lbl.configure(
-                        text=f"自身：({sp[0]}, {sp[1]})" if sp else "自身：—"
-                    )
-                    self._dbg_target_lbl.configure(
-                        text=f"目標：({tp[0]}, {tp[1]})" if tp else "目標：—"
-                    )
                 except tk.TclError:
-                    self._follow_debug_win    = None
+                    self._follow_debug_win = None
                     self._follow_debug_canvas = None
         except Exception:
             pass

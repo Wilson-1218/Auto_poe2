@@ -2,6 +2,10 @@
 ai/pathfinder.py
 A* 尋路模組 (Phase 5 Step 2)
 
+產品內「自動跟隨」實際使用之尋路（含 grid_scale、牆距 margin、與小地圖預下採樣
+wall_mask 對齊）在 automation/follow_controller.py 的 FollowController._find_path。
+本模組之 AStarPathfinder 供獨立測試、實驗或工具腳本使用，GUI 主流程未直接引用。
+
 從小地圖視覺感知取得的 wall_mask 中計算兩點之間的最短路徑。
 
 座標慣例

@@ -17,6 +17,7 @@ automation/follow_controller.py
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -123,6 +124,8 @@ class FollowController:
         self.target_pick_farthest_when_pair: bool = True
         # 自身色 HSV 多塊時，選重心最接近擷取區域中心者
         self.self_pick_closest_to_center_when_pair: bool = True
+        # 主執行緒依「跟隨分頁可見或偵錯開啟」設為 True，才每幀產生 frame_bgr
+        self.include_preview_frame: bool = False
 
         # 跟隨迴圈內使用（每輪 _loop 開頭重置）
         self._last_stick_xy: Tuple[float, float] | None = None
@@ -217,6 +220,10 @@ class FollowController:
         lost_since: float | None = None
         self._last_stick_xy = None
         self._coast_started_at = None
+        prof_env = os.environ.get("AUTO_POE2_PROFILE_FOLLOW", "").strip().lower()
+        profile_follow = prof_env in ("1", "true", "yes")
+        prof_acc = {"analyze": 0.0, "find_path": 0.0, "frames": 0, "fp_calls": 0}
+        prof_last_print = time.perf_counter()
         try:
             while not self._stop_evt.is_set():
                 t0 = time.perf_counter()
@@ -225,8 +232,14 @@ class FollowController:
                         frame = shared.get_frame_bgr()
                     else:
                         frame = analyzer.capture()
+                    analyzer.path_wall_downsample = max(1, int(self.grid_scale))
+                    if profile_follow:
+                        ta0 = time.perf_counter()
                     mstate = analyzer.analyze(frame)
-                    fstate = self._process(mstate)
+                    if profile_follow:
+                        prof_acc["analyze"] += time.perf_counter() - ta0
+                        prof_acc["frames"] += 1
+                    fstate = self._process(mstate, profile_follow, prof_acc)
 
                     now = time.perf_counter()
                     lim = float(self.lost_timeout_sec)
@@ -249,9 +262,10 @@ class FollowController:
                                 fps=round(smoothed, 1),
                                 path_margin=0,
                             )
-                            lost_state.frame_bgr = self._draw_overlay(
-                                frame.copy(), lost_state
-                            )
+                            if self.include_preview_frame:
+                                lost_state.frame_bgr = self._draw_overlay(
+                                    frame.copy(), lost_state
+                                )
                             if self.on_update:
                                 self.on_update(lost_state)
                             self._stop_evt.set()
@@ -263,10 +277,39 @@ class FollowController:
                     smoothed = fps_alpha / max(elapsed, 1e-3) + (1.0 - fps_alpha) * smoothed
                     fstate.fps = round(smoothed, 1)
 
-                    fstate.frame_bgr = self._draw_overlay(frame.copy(), fstate)
+                    if self.include_preview_frame:
+                        fstate.frame_bgr = self._draw_overlay(
+                            frame.copy(), fstate
+                        )
+                    else:
+                        fstate.frame_bgr = None
 
                     if self.on_update:
                         self.on_update(fstate)
+
+                    if profile_follow and prof_acc["frames"] > 0:
+                        nowp = time.perf_counter()
+                        if nowp - prof_last_print >= 5.0:
+                            n = max(1, prof_acc["frames"])
+                            nfp = prof_acc["fp_calls"]
+                            fp_part = (
+                                f"avg_find_path_ms={prof_acc['find_path']/max(1,nfp)*1000:.2f} "
+                                f"(fp_calls={nfp})"
+                                if nfp
+                                else "find_path=n/a (0 calls)"
+                            )
+                            print(
+                                "[AUTO_POE2_PROFILE_FOLLOW] "
+                                f"frames={prof_acc['frames']} "
+                                f"avg_analyze_ms={prof_acc['analyze']/n*1000:.2f} "
+                                f"{fp_part}",
+                                flush=True,
+                            )
+                            prof_acc["analyze"] = 0.0
+                            prof_acc["find_path"] = 0.0
+                            prof_acc["frames"] = 0
+                            prof_acc["fp_calls"] = 0
+                            prof_last_print = nowp
 
                 except Exception as e:
                     if self.on_error:
@@ -288,7 +331,12 @@ class FollowController:
 
     # ── 核心處理 ─────────────────────────────────────────────────────
 
-    def _process(self, mstate: MinimapState) -> FollowState:
+    def _process(
+        self,
+        mstate: MinimapState,
+        profile_find_path: bool = False,
+        prof_acc: dict | None = None,
+    ) -> FollowState:
         now = time.perf_counter()
         fs = FollowState(
             self_pos=mstate.self_pos,
@@ -313,9 +361,18 @@ class FollowController:
             self._reset_stick()
             return fs
 
+        wp_step = int(getattr(mstate, "wall_path_pixel_step", 1) or 1)
+        if profile_find_path and prof_acc is not None:
+            tfp0 = time.perf_counter()
         path, used_margin = self._find_path(
-            mstate.wall_mask, mstate.self_pos, mstate.target_pos
+            mstate.wall_mask,
+            mstate.self_pos,
+            mstate.target_pos,
+            wall_path_pixel_step=wp_step,
         )
+        if profile_find_path and prof_acc is not None:
+            prof_acc["find_path"] += time.perf_counter() - tfp0
+            prof_acc["fp_calls"] += 1
         fs.path        = path
         fs.path_margin = used_margin
 
@@ -363,17 +420,34 @@ class FollowController:
 
     # ── A* 尋路 ──────────────────────────────────────────────────────
 
+    def _walkable_rows_cached(
+        self, wgrid: np.ndarray, cache_tag: str
+    ) -> list[list[int]]:
+        """將 (wgrid==0) 轉成可走矩陣列；牆未變時重用 tolist 結果。"""
+        if not hasattr(self, "_astar_walk_cache"):
+            self._astar_walk_cache = {}
+        key = (cache_tag, wgrid.shape, wgrid.tobytes())
+        c = self._astar_walk_cache
+        hit = c.get(cache_tag)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        mat = ((wgrid == 0).astype(np.int8)).tolist()
+        c[cache_tag] = (key, mat)
+        return mat
+
     def _find_path(
         self,
         wall_mask: np.ndarray,
         start:     Tuple[int, int],
         end:       Tuple[int, int],
-    ) -> List[Tuple[int, int]]:
+        *,
+        wall_path_pixel_step: int = 1,
+    ) -> tuple[list[tuple[int, int]], int]:
         """
         在 wall_mask 上執行 A*，回傳路徑點列表（原始像素座標）。
 
         執行順序（避免 margin 過大封死走廊）：
-          1. 先下採樣 wall_mask（grid_scale）
+          1. 先下採樣 wall_mask（grid_scale），或与 MinimapAnalyzer 預下採樣對齊
           2. 在格子空間施加 wall_margin 膨脹（margin_cells = margin_px / scale）
           3. 強制清空起終點附近 clear_r 格範圍，確保 A* 能出發
           4. 若帶 margin 的 A* 失敗，自動 retry（無 margin）
@@ -384,26 +458,30 @@ class FollowController:
             from pathfinding.core.grid import Grid
             from pathfinding.finder.a_star import AStarFinder
         except ImportError:
-            return [start, end]
+            return [start, end], 0
 
-        scale = self.grid_scale
-        H, W  = wall_mask.shape
-        h_new = H // scale
-        w_new = W // scale
+        scale = max(1, int(self.grid_scale))
+        step = max(1, int(wall_path_pixel_step))
 
-        # ── 1. 下採樣（先做，讓 margin 在格子空間生效）──────────────
-        if scale > 1:
+        # ── 1. 下採樣：與 analyze 端 path_wall_downsample 對齊時略過重採樣 ──
+        if step == scale:
+            wall_ds = np.ascontiguousarray(wall_mask).astype(np.uint8, copy=False)
+            h_new, w_new = wall_ds.shape
+        elif scale > 1:
+            H, W = wall_mask.shape
+            h_new = H // scale
+            w_new = W // scale
             cropped = wall_mask[: h_new * scale, : w_new * scale]
             wall_ds = cropped.reshape(h_new, scale, w_new, scale).max(axis=(1, 3))
+            wall_ds = wall_ds.astype(np.uint8)
         else:
             wall_ds = wall_mask.copy()
-        wall_ds = wall_ds.astype(np.uint8)
 
-        # 起終點格子座標
+        # 起終點格子座標（每格 = scale 像素）
         sx_g = min(int(start[0]) // scale, w_new - 1)
         sy_g = min(int(start[1]) // scale, h_new - 1)
-        ex_g = min(int(end[0])   // scale, w_new - 1)
-        ey_g = min(int(end[1])   // scale, h_new - 1)
+        ex_g = min(int(end[0]) // scale, w_new - 1)
+        ey_g = min(int(end[1]) // scale, h_new - 1)
 
         # ── 2. 格子空間 margin 膨脹 ──────────────────────────────────
         margin_cells = int(round(self.wall_margin_px / scale))
@@ -414,29 +492,29 @@ class FollowController:
         else:
             wall_margined = wall_ds
 
-        # ── 內部輔助：建立 matrix 並執行 A* ──────────────────────────
-        def _astar(wgrid: np.ndarray, clear_r: int = 1) -> list:
-            mat = ((wgrid == 0).astype(np.int8)).tolist()
-            # 強制清空起終點附近 clear_r 格（確保 A* 可出發/抵達）
+        # ── 內部輔助：可走矩陣列快取 + 端點清空 + A* ─────────────────
+        def _astar(wgrid: np.ndarray, clear_r: int, cache_tag: str) -> list:
+            base = self._walkable_rows_cached(wgrid, cache_tag)
+            mat = [row[:] for row in base]
             for (gx, gy) in [(sx_g, sy_g), (ex_g, ey_g)]:
                 for dy in range(-clear_r, clear_r + 1):
                     for dx in range(-clear_r, clear_r + 1):
                         ny, nx = gy + dy, gx + dx
                         if 0 <= ny < h_new and 0 <= nx < w_new:
                             mat[ny][nx] = 1
-            g      = Grid(matrix=mat)
+            g = Grid(matrix=mat)
             finder = AStarFinder(diagonal_movement=DiagonalMovement.always)
             nodes, _ = finder.find_path(g.node(sx_g, sy_g), g.node(ex_g, ey_g), g)
             return nodes
 
         # ── 3. 嘗試帶 margin 的路徑 ──────────────────────────────────
-        nodes = _astar(wall_margined, clear_r=max(1, margin_cells))
+        nodes = _astar(wall_margined, max(1, margin_cells), "wm")
         used_margin = margin_cells
 
         # ── 4. 若失敗，降級到無 margin 重試 ──────────────────────────
         if not nodes and margin_cells > 0:
-            nodes = _astar(wall_ds, clear_r=1)
-            used_margin = 0  # 標記為已降級
+            nodes = _astar(wall_ds, 1, "wd")
+            used_margin = 0
 
         if not nodes:
             return [start, end], 0
