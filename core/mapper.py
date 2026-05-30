@@ -111,6 +111,8 @@ class InputMapper:
         self._physical_analog_target: int = 0
         # 實體手把輸出強制導向虛擬槽（None=依綁定；1=強制虛擬控制器 2）
         self._physical_output_override: int | None = None
+        # 實體手把雙槽同步：True 時數位與類比同時寫入所有虛擬手把
+        self._physical_dual_sync: bool = False
 
     # ------------------------------------------------------------------
     # 公開 API
@@ -120,11 +122,19 @@ class InputMapper:
     def physical_output_override(self) -> int | None:
         return self._physical_output_override
 
+    @property
+    def physical_dual_sync(self) -> bool:
+        return self._physical_dual_sync
+
     def set_physical_output_override(self, index: int | None) -> None:
         """執行期覆寫實體手把的虛擬目標槽。僅允許 None 或 1（虛擬控制器 2）。"""
         if index is not None and index != 1:
             raise ValueError("physical_output_override 僅能為 None 或 1")
         self._physical_output_override = index
+
+    def set_physical_dual_sync(self, enabled: bool) -> None:
+        """執行期開關實體手把雙槽同步（同時映射至所有虛擬手把）。"""
+        self._physical_dual_sync = enabled
 
     def flush_physical_held_state(self) -> None:
         """
@@ -160,6 +170,16 @@ class InputMapper:
         if self._physical_output_override is not None:
             return self._physical_output_override
         return self._physical_analog_target
+
+    def _physical_digital_targets(self, binding: ButtonBinding) -> list[int]:
+        if self._physical_dual_sync and self._manager is not None:
+            return list(range(self._manager.count))
+        return [self._effective_physical_digital_target(binding)]
+
+    def _physical_analog_targets(self) -> list[int]:
+        if self._physical_dual_sync and self._manager is not None:
+            return list(range(self._manager.count))
+        return [self._effective_physical_analog_target()]
 
     def add_binding(self, key: str, binding: ButtonBinding) -> None:
         """
@@ -241,6 +261,7 @@ class InputMapper:
         # 釋放實體手把殘留輸入（兩槽皆嘗試 release，並雙槽類比歸零）
         self.flush_physical_held_state()
         self._physical_output_override = None
+        self._physical_dual_sync = False
 
         print("[InputMapper] 鍵盤監聽已停止。")
 
@@ -478,26 +499,28 @@ class InputMapper:
         binding = self._physical_bindings.get(code)
         if binding is None:
             return
-        try:
-            self._manager.press_button(
-                controller_index=self._effective_physical_digital_target(binding),
-                button=binding.button,
-            )
-        except Exception as e:
-            print(f"[InputMapper] 實體 press 失敗 (code='{code}')：{e}")
+        for ci in self._physical_digital_targets(binding):
+            try:
+                self._manager.press_button(
+                    controller_index=ci,
+                    button=binding.button,
+                )
+            except Exception as e:
+                print(f"[InputMapper] 實體 press 失敗 (code='{code}', ctrl={ci})：{e}")
 
     def _do_physical_release(self, code: str) -> None:
         """透過 GamepadManager 釋放實體手把映射的虛擬按鈕。"""
         binding = self._physical_bindings.get(code)
         if binding is None:
             return
-        try:
-            self._manager.release_button(
-                controller_index=self._effective_physical_digital_target(binding),
-                button=binding.button,
-            )
-        except Exception as e:
-            print(f"[InputMapper] 實體 release 失敗 (code='{code}')：{e}")
+        for ci in self._physical_digital_targets(binding):
+            try:
+                self._manager.release_button(
+                    controller_index=ci,
+                    button=binding.button,
+                )
+            except Exception as e:
+                print(f"[InputMapper] 實體 release 失敗 (code='{code}', ctrl={ci})：{e}")
 
     def _on_physical_analog(self, state: AnalogState) -> None:
         """
@@ -511,15 +534,16 @@ class InputMapper:
             return
         if self._manager is None:
             return
-        try:
-            self._manager.set_analog_state(
-                controller_index=self._effective_physical_analog_target(),
-                left_x=state.left_x,
-                left_y=state.left_y,
-                right_x=state.right_x,
-                right_y=state.right_y,
-                left_trigger=state.left_trigger,
-                right_trigger=state.right_trigger,
-            )
-        except Exception as e:
-            print(f"[InputMapper] analog passthrough 失敗：{e}")
+        for ci in self._physical_analog_targets():
+            try:
+                self._manager.set_analog_state(
+                    controller_index=ci,
+                    left_x=state.left_x,
+                    left_y=state.left_y,
+                    right_x=state.right_x,
+                    right_y=state.right_y,
+                    left_trigger=state.left_trigger,
+                    right_trigger=state.right_trigger,
+                )
+            except Exception as e:
+                print(f"[InputMapper] analog passthrough 失敗 (ctrl={ci})：{e}")

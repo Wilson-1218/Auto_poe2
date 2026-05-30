@@ -200,6 +200,7 @@ class ProfileManager:
             {
               "global_stop": "f9",      # 全局停止鍵（可為 None）
               "physical_route_toggle": "f12",  # 實體手把暫切虛擬控制器 2（可省略）
+              "physical_dual_sync_toggle": "divide",  # 實體手把雙槽同步（可省略）
               "slot_0": "f1",           # 槽位 0 的切換鍵
               "slot_1": "f2",           # 槽位 1 的切換鍵
               ...

@@ -1320,6 +1320,11 @@ class AppWindow(ctk.CTk):
         self._pr_capture_hook: Callable | None = None
         self._pr_hook_fired: list[bool] = [False]
 
+        self._physical_dual_sync_hotkey: str | None = None
+        self._pds_capture_active: bool = False
+        self._pds_capture_hook: Callable | None = None
+        self._pds_hook_fired: list[bool] = [False]
+
         # 在 ViGEm 初始化前先掃描實體手把槽位（ViGEm 會佔用低編號槽位）
         self._physical_slots_pre_vgem: list[int] = (
             PhysicalGamepadListener.scan_connected_controllers()
@@ -1764,8 +1769,13 @@ class AppWindow(ctk.CTk):
         self._physical_route_hotkey = (
             normalize_hotkey_spec(str(pr_key)) if pr_key else None
         )
+        pds_key = saved_hk.get("physical_dual_sync_toggle")
+        self._physical_dual_sync_hotkey = (
+            normalize_hotkey_spec(str(pds_key)) if pds_key else None
+        )
         self._update_gs_ui()
         self._update_pr_ui()
+        self._update_pds_ui()
 
         scripts = self._profiles.get_macro_scripts()
         for idx, slot in enumerate(self._macro_slots):
@@ -1921,6 +1931,11 @@ class AppWindow(ctk.CTk):
                 self._physical_route_hotkey,
                 lambda: self.after(0, self._toggle_physical_virtual_route),
             )
+        if self._physical_dual_sync_hotkey:
+            self._hotkey_manager.register(
+                self._physical_dual_sync_hotkey,
+                lambda: self.after(0, self._toggle_physical_dual_sync),
+            )
         # 各槽位熱鍵
         for idx, slot in enumerate(self._macro_slots):
             key = slot.get_hotkey()
@@ -1946,10 +1961,23 @@ class AppWindow(ctk.CTk):
         if not self._is_running or self._mapper is None:
             return
         self._mapper.flush_physical_held_state()
+        if self._mapper.physical_dual_sync:
+            self._mapper.set_physical_dual_sync(False)
         if self._mapper.physical_output_override == 1:
             self._mapper.set_physical_output_override(None)
         else:
             self._mapper.set_physical_output_override(1)
+
+    def _toggle_physical_dual_sync(self) -> None:
+        """熱鍵：實體手把輸出同時映射至兩支虛擬手把（再按關閉）。"""
+        if not self._is_running or self._mapper is None:
+            return
+        self._mapper.flush_physical_held_state()
+        if self._mapper.physical_dual_sync:
+            self._mapper.set_physical_dual_sync(False)
+        else:
+            self._mapper.set_physical_output_override(None)
+            self._mapper.set_physical_dual_sync(True)
 
     def _on_slot_hotkey_changed(self, slot: MacroSlotWidget, key_str: str | None) -> None:
         """槽位熱鍵變更回呼：更新 HotkeyManager 並存檔。"""
@@ -2026,7 +2054,7 @@ class AppWindow(ctk.CTk):
     # ── 全局停止熱鍵捕獲 ──────────────────────────────────────────────────
 
     def _start_gs_capture(self) -> None:
-        if self._gs_capture_active or self._pr_capture_active:
+        if self._gs_capture_active or self._pr_capture_active or self._pds_capture_active:
             return
         self._gs_capture_active = True
         self._gs_hook_fired[0] = False
@@ -2176,7 +2204,7 @@ class AppWindow(ctk.CTk):
     # ── 實體手把暫切虛擬槽熱鍵（與全局停止分開欄位）──────────────────────────
 
     def _start_pr_capture(self) -> None:
-        if self._pr_capture_active or self._gs_capture_active:
+        if self._pr_capture_active or self._gs_capture_active or self._pds_capture_active:
             return
         self._pr_capture_active = True
         self._pr_hook_fired[0] = False
@@ -2319,6 +2347,153 @@ class AppWindow(ctk.CTk):
             self._pr_badge.pack_forget()
             self._pr_clear_btn.pack_forget()
         self._sync_pr_pad_combo()
+
+    # ── 實體手把雙槽同步熱鍵 ───────────────────────────────────────────────
+
+    def _start_pds_capture(self) -> None:
+        if self._pds_capture_active or self._gs_capture_active or self._pr_capture_active:
+            return
+        self._pds_capture_active = True
+        self._pds_hook_fired[0] = False
+
+        self._pds_set_btn.configure(
+            text="按任意鍵…（取消點此）",
+            fg_color=("#C87020", "#7A4400"),
+            hover_color=("#A85E10", "#5A3200"),
+            command=self._cancel_pds_capture,
+            width=145,
+        )
+        self._pds_badge.pack_forget()
+        self._pds_clear_btn.pack_forget()
+
+        self._on_capture_start()
+
+        def _one_shot(event: keyboard.KeyboardEvent) -> None:
+            if event.event_type == keyboard.KEY_DOWN and not self._pds_hook_fired[0]:
+                self._pds_hook_fired[0] = True
+                captured = event.name
+                self.after(0, lambda k=captured: self._finalize_pds_capture(k))
+
+        self._pds_capture_hook = keyboard.hook(_one_shot, suppress=False)
+
+    def _finalize_pds_capture(self, key: str) -> None:
+        if self._pds_capture_hook is not None:
+            try:
+                keyboard.unhook(self._pds_capture_hook)
+            except Exception:
+                pass
+            self._pds_capture_hook = None
+
+        self._pds_capture_active = False
+
+        if self._physical_dual_sync_hotkey:
+            self._hotkey_manager.unregister(self._physical_dual_sync_hotkey)
+
+        spec = normalize_hotkey_spec(key.lower()) or key.lower()
+        self._physical_dual_sync_hotkey = spec
+        self._update_pds_ui()
+        self._on_capture_end()
+
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys["physical_dual_sync_toggle"] = spec
+        self._profiles.set_macro_hotkeys(hotkeys)
+
+        if self._is_running:
+            self._hotkey_manager.register(
+                spec,
+                lambda: self.after(0, self._toggle_physical_dual_sync),
+            )
+
+    def _cancel_pds_capture(self) -> None:
+        if self._pds_capture_hook is not None:
+            try:
+                keyboard.unhook(self._pds_capture_hook)
+            except Exception:
+                pass
+            self._pds_capture_hook = None
+        self._pds_capture_active = False
+        self._update_pds_ui()
+        self._on_capture_end()
+
+    def _clear_pds_hotkey(self) -> None:
+        if self._physical_dual_sync_hotkey:
+            self._hotkey_manager.unregister(self._physical_dual_sync_hotkey)
+        self._physical_dual_sync_hotkey = None
+        self._update_pds_ui()
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys.pop("physical_dual_sync_toggle", None)
+        self._profiles.set_macro_hotkeys(hotkeys)
+
+    def _sync_pds_pad_combo(self) -> None:
+        if not hasattr(self, "_pds_pad_combo"):
+            return
+        self._pds_pad_combo_suppress = True
+        try:
+            k = self._physical_dual_sync_hotkey
+            if k and is_pad_hotkey(k):
+                code = parse_pad_code(k)
+                disp = PHYSICAL_BUTTON_DISPLAY.get(code or "", PAD_COMBO_NONE_LABEL)
+                self._pds_pad_combo.set(disp)
+            else:
+                self._pds_pad_combo.set(PAD_COMBO_NONE_LABEL)
+        finally:
+            self._pds_pad_combo_suppress = False
+
+    def _on_pds_pad_combo_change(self, choice: str) -> None:
+        if getattr(self, "_pds_pad_combo_suppress", False):
+            return
+        if choice == PAD_COMBO_NONE_LABEL:
+            if self._physical_dual_sync_hotkey and is_pad_hotkey(self._physical_dual_sync_hotkey):
+                self._hotkey_manager.unregister(self._physical_dual_sync_hotkey)
+                self._physical_dual_sync_hotkey = None
+                self._update_pds_ui()
+                hotkeys = self._profiles.get_macro_hotkeys()
+                hotkeys.pop("physical_dual_sync_toggle", None)
+                self._profiles.set_macro_hotkeys(hotkeys)
+            return
+        code = PHYSICAL_DISPLAY_TO_CODE.get(choice)
+        if not code:
+            return
+        if self._physical_dual_sync_hotkey:
+            self._hotkey_manager.unregister(self._physical_dual_sync_hotkey)
+        spec = normalize_hotkey_spec(f"pad:{code}")
+        self._physical_dual_sync_hotkey = spec
+        self._update_pds_ui()
+        hotkeys = self._profiles.get_macro_hotkeys()
+        hotkeys["physical_dual_sync_toggle"] = spec
+        self._profiles.set_macro_hotkeys(hotkeys)
+        if self._is_running:
+            self._hotkey_manager.register(
+                spec,
+                lambda: self.after(0, self._toggle_physical_dual_sync),
+            )
+
+    def _update_pds_ui(self) -> None:
+        if not hasattr(self, "_pds_set_btn"):
+            return
+        if self._physical_dual_sync_hotkey:
+            self._pds_set_btn.configure(
+                text="重新設定",
+                fg_color="transparent", border_width=1,
+                hover_color=("gray70", "gray32"),
+                command=self._start_pds_capture,
+                width=72,
+            )
+            disp = format_hotkey_display(self._physical_dual_sync_hotkey)
+            self._pds_badge.configure(text=f"  {disp}  ")
+            self._pds_badge.pack(side="left", padx=(0, 4))
+            self._pds_clear_btn.pack(side="left", padx=(0, 4))
+        else:
+            self._pds_set_btn.configure(
+                text="點擊設定",
+                fg_color="transparent", border_width=1,
+                hover_color=("gray70", "gray32"),
+                command=self._start_pds_capture,
+                width=80,
+            )
+            self._pds_badge.pack_forget()
+            self._pds_clear_btn.pack_forget()
+        self._sync_pds_pad_combo()
 
     def _build_macro_tab(self, parent: ctk.CTkFrame) -> None:
         """建立「巨集」分頁：熱鍵設定 + 多槽位可捲動清單 + 新增按鈕。"""
@@ -2509,6 +2684,81 @@ class AppWindow(ctk.CTk):
         self._pr_pad_combo.set(PAD_COMBO_NONE_LABEL)
         self._pr_pad_combo.pack(side="left", padx=(0, 8))
 
+        pds_block = ctk.CTkFrame(hk_card, fg_color="transparent")
+        pds_block.pack(fill="x", padx=14, pady=(8, 10))
+
+        ctk.CTkLabel(
+            pds_block,
+            text="實體手把雙槽同步：啟用後將實體輸入（按鍵與搖桿／板機）同時映射至虛擬手把 1 與 2，再按一次關閉。",
+            font=FONT_SM,
+            text_color=HINT_GRAY,
+            wraplength=720,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        pds_row = ctk.CTkFrame(pds_block, fg_color="transparent")
+        pds_row.pack(fill="x")
+
+        ctk.CTkLabel(
+            pds_row,
+            text="同步熱鍵：",
+            font=FONT_BODY,
+        ).pack(side="left", padx=(0, 8))
+
+        self._pds_set_btn = ctk.CTkButton(
+            pds_row, text="點擊設定", width=80, height=26,
+            font=FONT_BODY,
+            fg_color="transparent", border_width=1,
+            command=self._start_pds_capture,
+        )
+        self._pds_set_btn.pack(side="left", padx=(0, 4))
+
+        self._pds_badge = ctk.CTkLabel(
+            pds_row, text="",
+            font=FONT_MONO,
+            fg_color=("#1E6B8F", "#154A63"), corner_radius=4,
+            text_color="white",
+        )
+        self._pds_badge.pack_forget()
+
+        self._pds_clear_btn = ctk.CTkButton(
+            pds_row, text="✕", width=22, height=22,
+            fg_color="transparent",
+            hover_color=("gray70", "gray32"),
+            text_color=("gray45", "gray60"),
+            font=FONT_TITLE,
+            command=self._clear_pds_hotkey,
+        )
+        self._pds_clear_btn.pack_forget()
+
+        ctk.CTkLabel(
+            pds_row,
+            text="（鍵盤）",
+            font=FONT_BODY, text_color="gray45",
+        ).pack(side="left", padx=(8, 0))
+
+        pds_pad_row = ctk.CTkFrame(pds_block, fg_color="transparent")
+        pds_pad_row.pack(fill="x", pady=(6, 0))
+
+        ctk.CTkLabel(
+            pds_pad_row,
+            text="或 手把（XInput，與上方擇一）：",
+            font=FONT_SM, text_color=HINT_GRAY,
+        ).pack(side="left", padx=(0, 8))
+
+        self._pds_pad_combo_suppress = False
+        self._pds_pad_combo = ctk.CTkComboBox(
+            pds_pad_row,
+            values=_hk_pad_vals,
+            width=280,
+            height=26,
+            font=FONT_BODY,
+            state="readonly" if XINPUT_AVAILABLE else "disabled",
+            command=self._on_pds_pad_combo_change,
+        )
+        self._pds_pad_combo.set(PAD_COMBO_NONE_LABEL)
+        self._pds_pad_combo.pack(side="left", padx=(0, 8))
+
         # ── 可捲動的槽位容器 ─────────────────────────────────────────
         self._macro_scroll = ctk.CTkScrollableFrame(parent, label_text="")
         self._macro_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(2, 4))
@@ -2543,6 +2793,12 @@ class AppWindow(ctk.CTk):
                 normalize_hotkey_spec(str(pr_key)) or str(pr_key)
             )
             self._update_pr_ui()
+        pds_key = saved_hk.get("physical_dual_sync_toggle")
+        if pds_key:
+            self._physical_dual_sync_hotkey = (
+                normalize_hotkey_spec(str(pds_key)) or str(pds_key)
+            )
+            self._update_pds_ui()
 
         # 預設建立 2 個槽位（會從設定檔載入各自的熱鍵）
         for _ in range(2):
