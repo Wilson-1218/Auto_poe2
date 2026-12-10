@@ -47,14 +47,44 @@ TARGET_LABELS: dict[str, str] = {
     "companion": "目前副手（跟隨者）",
 }
 
-VALID_TRIGGER_MODES: tuple[str, ...] = ("once", "toggle_loop", "hold", "interval")
+VALID_TRIGGER_MODES: tuple[str, ...] = (
+    "once",
+    "toggle_loop",
+    "hold",
+    "interval",
+    "on_active_input",
+)
 
 TRIGGER_MODE_LABELS: dict[str, str] = {
     "once": "單次執行",
     "toggle_loop": "切換循環",
     "hold": "按住連發",
     "interval": "週期定時",
+    "on_active_input": "連動觸發（主控開打）",
 }
+
+VALID_TRIGGER_STYLES: tuple[str, ...] = ("press", "hold")
+
+ACTIVE_TRIGGER_CHOICES: list[tuple[list[str], str, str]] = [
+    (["RT"], "hold", "按住 RT 時"),
+    (["RT"], "press", "按下 RT"),
+    (["LT"], "hold", "按住 LT 時"),
+    (["LT"], "press", "按下 LT"),
+    (["X"], "hold", "按住 X 時"),
+    (["X"], "press", "按下 X"),
+    (["Y"], "hold", "按住 Y 時"),
+    (["Y"], "press", "按下 Y"),
+    (["A"], "hold", "按住 A 時"),
+    (["A"], "press", "按下 A"),
+    (["B"], "hold", "按住 B 時"),
+    (["B"], "press", "按下 B"),
+    (["RB"], "hold", "按住 RB 時"),
+    (["RB"], "press", "按下 RB"),
+    (["LB"], "hold", "按住 LB 時"),
+    (["LB"], "press", "按下 LB"),
+    (["RT", "LT", "X", "Y", "A", "B", "RB", "LB"], "hold", "按住任意技能鍵時"),
+    (["RT", "LT", "X", "Y", "A", "B", "RB", "LB"], "press", "按下任意技能鍵"),
+]
 
 
 def resolve_target_controllers(
@@ -108,8 +138,10 @@ class MacroScript:
     controller: int = 0
     target: str = "p1"
     loop: bool = False
-    trigger_mode: str = "once"          # once | toggle_loop | hold | interval
-    interval_sec: float = 0.0           # interval 模式下的施放週期（秒）
+    trigger_mode: str = "once"          # once | toggle_loop | hold | interval | on_active_input
+    interval_sec: float = 0.0           # interval / on_active_input 的冷卻秒數
+    trigger_buttons: list[str] = field(default_factory=lambda: ["RT"])
+    trigger_style: str = "press"        # press（按下邊緣）| hold（按住期間冷卻一好即觸發）
     actions: list[MacroAction] = field(default_factory=list)
 
 
@@ -178,9 +210,13 @@ class MacroEngine:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._pause_event.set()
+        self._combat_trigger_event = threading.Event()
+        self._input_lock = threading.Lock()
+        self._held_active_buttons: set[str] = set()
 
         self._is_running: bool = False
         self._is_paused: bool = False
+        self._is_armed_waiting: bool = False
         self._current_action_index: int = 0
         self._controller_override: int | None = None
         self._target_override: str | None = None
@@ -195,8 +231,10 @@ class MacroEngine:
         self.on_progress: Callable[[int, int], None] | None = None
         self.on_finished: Callable[[], None] | None = None
         self.on_error: Callable[[str], None] | None = None
-        # interval 模式倒數回呼（秒；0 表示正在執行中）
+        # interval / on_active_input 模式倒數回呼（秒；0 表示正在執行中）
         self.on_countdown: Callable[[float], None] | None = None
+        # on_active_input 待命狀態回呼（True=等待主控按鍵觸發；False=已觸發或冷卻中）
+        self.on_armed: Callable[[bool], None] | None = None
         # 單輪動作開始／結束時通知外部（供跟隨系統短暫讓路並於結束後自動恢復）
         self.on_cycle_start: Callable[[set[int]], None] | None = None
         self.on_cycle_end: Callable[[set[int]], None] | None = None
@@ -210,6 +248,10 @@ class MacroEngine:
     @property
     def is_paused(self) -> bool:
         return self._is_paused
+
+    @property
+    def is_armed_waiting(self) -> bool:
+        return self._is_armed_waiting
 
     @property
     def script(self) -> MacroScript | None:
@@ -284,6 +326,19 @@ class MacroEngine:
         if trigger_mode == "interval" and interval_sec <= 0.0:
             interval_sec = 5.0
 
+        raw_trig = data.get("trigger_buttons")
+        trig_btns: list[str] = []
+        if isinstance(raw_trig, list):
+            for b in raw_trig:
+                bs = str(b).strip()
+                if bs in MACRO_VALID_BUTTONS and bs not in trig_btns:
+                    trig_btns.append(bs)
+        if not trig_btns:
+            trig_btns = ["RT"]
+
+        raw_style = str(data.get("trigger_style") or "press").strip().lower()
+        trig_style = raw_style if raw_style in VALID_TRIGGER_STYLES else "press"
+
         return MacroScript(
             name=str(data.get("name", "未命名腳本")),
             controller=controller_int,
@@ -291,6 +346,8 @@ class MacroEngine:
             loop=legacy_loop or trigger_mode == "toggle_loop",
             trigger_mode=trigger_mode,
             interval_sec=interval_sec,
+            trigger_buttons=trig_btns,
+            trigger_style=trig_style,
             actions=actions,
         )
 
@@ -369,7 +426,9 @@ class MacroEngine:
 
         self._stop_event.clear()
         self._pause_event.set()
+        self._combat_trigger_event.clear()
         self._is_paused = False
+        self._is_armed_waiting = False
         self._current_action_index = 0
         self._controller_override = controller_override
         self._target_override = target_override
@@ -390,8 +449,10 @@ class MacroEngine:
     def stop(self) -> None:
         self._stop_event.set()
         self._pause_event.set()
+        self._combat_trigger_event.set()
         self._is_running = False
         self._is_paused = False
+        self._is_armed_waiting = False
 
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
@@ -408,6 +469,32 @@ class MacroEngine:
         if self._is_running and self._is_paused:
             self._is_paused = False
             self._pause_event.set()
+
+    def notify_active_input(self, button_name: str, *, pressed: bool = True) -> None:
+        """
+        由主視窗在偵測到實體手把主控按下或放開技能鍵（如 RT/LT/X/Y）時呼叫。
+        - press 模式：於按下邊緣喚醒。
+        - hold  模式：按住期間即時追蹤，冷卻結束時若仍按住會立刻續放，放開即停手待命。
+        """
+        with self._input_lock:
+            if pressed:
+                self._held_active_buttons.add(button_name)
+            else:
+                self._held_active_buttons.discard(button_name)
+
+        if not pressed:
+            return
+        script = self._script
+        if (
+            not self._is_running
+            or self._is_paused
+            or not self._is_armed_waiting
+            or script is None
+            or script.trigger_mode != "on_active_input"
+        ):
+            return
+        if button_name in script.trigger_buttons:
+            self._combat_trigger_event.set()
 
     # ── 目標與時間軸編譯 ──────────────────────────────────────────────
 
@@ -491,6 +578,38 @@ class MacroEngine:
         mode = script.trigger_mode
         try:
             while not self._stop_event.is_set():
+                if mode == "on_active_input":
+                    self._combat_trigger_event.clear()
+                    self._is_armed_waiting = True
+                    already_held = False
+                    if script.trigger_style == "hold":
+                        with self._input_lock:
+                            already_held = any(
+                                b in self._held_active_buttons
+                                for b in script.trigger_buttons
+                            )
+                    if already_held and self._pause_event.is_set():
+                        self._combat_trigger_event.set()
+                    else:
+                        self._fire_armed(True)
+                    while not self._stop_event.is_set():
+                        if not self._pause_event.is_set():
+                            self._pause_event.wait()
+                            if script.trigger_style == "hold":
+                                with self._input_lock:
+                                    if any(
+                                        b in self._held_active_buttons
+                                        for b in script.trigger_buttons
+                                    ):
+                                        self._combat_trigger_event.set()
+                            continue
+                        if self._combat_trigger_event.wait(timeout=0.05):
+                            break
+                    self._is_armed_waiting = False
+                    self._fire_armed(False)
+                    if self._stop_event.is_set():
+                        break
+
                 cycle_started = time.monotonic()
                 events, touched_ctrls, end_ms = self._compile_cycle_events(script)
                 self._active_controllers.update(touched_ctrls)
@@ -519,11 +638,18 @@ class MacroEngine:
                     elapsed = time.monotonic() - cycle_started
                     wait_sec = max(0.05, float(script.interval_sec) - elapsed)
                     self._countdown_sleep(wait_sec)
+                elif mode == "on_active_input":
+                    # 施放後進入冷卻倒數，冷卻結束後回到「待命等待主控再次開打」
+                    elapsed = time.monotonic() - cycle_started
+                    wait_sec = max(0.0, float(script.interval_sec) - elapsed)
+                    if wait_sec > 0.05:
+                        self._countdown_sleep(wait_sec)
         except Exception as exc:
             self._fire_error(str(exc))
         finally:
             self._is_running = False
             self._is_paused = False
+            self._is_armed_waiting = False
             self._release_all_outputs()
             if not self._stop_event.is_set():
                 self._fire_finished()
@@ -696,6 +822,13 @@ class MacroEngine:
         if self.on_countdown:
             try:
                 self.on_countdown(remaining_sec)
+            except Exception:
+                pass
+
+    def _fire_armed(self, armed: bool) -> None:
+        if self.on_armed:
+            try:
+                self.on_armed(armed)
             except Exception:
                 pass
 

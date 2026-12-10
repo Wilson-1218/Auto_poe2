@@ -11,8 +11,9 @@
 **虛擬手把模擬器**，以 Path of Exile 2（POE2）遊戲為主要使用情境。  
 核心功能：
 - 將**鍵盤按鍵** / **實體手把按鈕**映射到 **ViGEm 虛擬 Xbox 360 手把**
-- 透過 **雙軌協同巨集 v2** 自動執行複雜按鈕序列：支援 P1 / P2 / 雙人同時 / 目前主控 / 目前副手 5 種目標、並行時間軸（`start_ms` + `duration_ms`）、4 種觸發模式（單次／切換循環／按住連發／週期定時倒數）、實體手把即時錄製，以及短巨集期間暫停跟隨並於播完自動恢復（完全相容舊版順序式 JSON）
-- **統一主控切換與自動跟隨（v2 零改檔・1080p 本機雙人同屏）**：按切換主控熱鍵（預設 `F9`）一鍵切換實體手把至 P1 或 P2，同時無縫切換單一統一自動跟隨方向（`P2→P1` ↔ `P1→P2`），無須分雙跟隨槽或雙槽同步；主畫面 `P1`/`P2` 頭頂標籤 + 原版右上小地圖藍白牆線雙訊號融合 → 距離場軟牆距 A* + LOS 拉直 → 左搖桿控制 + 卡牆脫困 + 路徑感知 Blink
+- 透過 **雙軌協同巨集 v2** 自動執行複雜按鈕序列：支援 P1 / P2 / 雙人同時 / 目前主控 / 目前副手 5 種目標、並行時間軸（`start_ms` + `duration_ms`）、5 種觸發模式（單次／切換循環／按住連發／週期定時倒數／**主控開打連動觸發（支援按下或按住 XX 時續放）**）、實體手把即時錄製（可靜音遊戲輸出）、手把雙鍵組合熱鍵（如 `Select + 十字鍵`）、副手單鍵互動穿透，以及短巨集期間暫停跟隨並於播完自動恢復
+- **統一主控切換與自動跟隨（v2 零改檔・1080p 本機雙人同屏）**：按切換主控熱鍵（預設 `F9`）一鍵切換實體手把至 P1 或 P2（附區分音效），同時無縫切換單一統一自動跟隨方向（`P2→P1` ↔ `P1→P2`），支援「緊貼光環／後方安全站位」兩種跟隨站位模式
+- **副手智慧保命監控（零改檔 1080p 球體偵測）**：即時量測左下／右下球體生命、護盾（支援 CI 1 血純盾流）與魔力比例，低於門檻自動喝水／保命／補魔，內建過場靜默與連續確認防誤觸
 
 **當前狀態**：PySide6 Qt6 UI、統一 F9 主控切換＋單槽自動跟隨 v2、雙軌巨集 v2 與實體手把錄製皆已就緒。細節以原始碼為準。  
 **入口點**：`main.py` → `AppWindow()`  
@@ -61,9 +62,10 @@
 │   └── profile_manager.py          # 讀寫 config/profiles.json（含多槽 follow_settings）
 │
 ├── automation/                     # 自動化執行引擎
-│   ├── macro_engine.py             # Macro v2 雙軌並行時間軸引擎（5 目標 / 4 觸發模式 / 週期倒數 / 舊版相容）
+│   ├── macro_engine.py             # Macro v2 雙軌並行時間軸引擎（5 目標 / 5 觸發模式含按住開打連動）
 │   ├── macro_recorder.py           # 實體手把即時錄製器（數位鍵 / 背鍵 / LT・RT 邊緣 → 重疊時間軸）
-│   ├── follow_controller.py        # 自動跟隨（含執行期 switch_role 無縫切換 P2→P1 / P1→P2）
+│   ├── survival_monitor.py         # 智慧保命監控引擎（血量 / CI 護盾 / 魔力自動喝水，過場靜默）
+│   ├── follow_controller.py        # 自動跟隨（含執行期 switch_role 無縫切換與後方安全站位模式）
 │   └── follow_reporter.py          # 跟隨回報 session（manifest + overlay）
 │
 ├── ai/
@@ -75,7 +77,8 @@
 │   ├── screen_tag_detector.py      # 主畫面 P1/P2 頭頂標籤 ROI 追蹤 + 帶遮罩模板比對
 │   ├── vanilla_minimap_detector.py # 原版小地圖橘/藍 ×（同屏對稱約束）與藍白牆線提取
 │   ├── hybrid_tracker.py           # 雙訊號融合、交叉驗證、時間基準平滑與一鍵校準
-│   ├── shared_follow_vision.py     # 兩跟隨槽共用單一背景 mss 擷取＋分析執行緒
+│   ├── shared_follow_vision.py     # 單一背景 mss 擷取＋雙鎖防競爭分析執行緒
+│   ├── vital_globe_detector.py     # 1080p 左右血球／CI 護盾／外圈護盾弧／魔力球像素量測
 │   └── templates/                  # 內建 1080p 原版 P1/P2 標籤與小地圖 × 模板
 │
 ├── tests/                          # pytest 單元測試（CI：.github/workflows/test.yml）
@@ -84,10 +87,11 @@
     ├── app_window.py               # PySide6 Qt6 主視窗（左側導覽列 + 5 頁堆疊 + MiniHudOverlay）
     ├── theme.py                    # POE2 暗金 Design System 與全局 QSS 樣式表
     ├── qt_utils.py                 # MainThreadDispatcher（QueuedConnection）、BGR→QPixmap、元件工廠
-    ├── mini_hud.py                 # 遊戲內置頂無邊框半透明迷你戰情條（支援滑鼠穿透）
-    ├── dashboard_page.py           # 戰情總覽儀表板（主控切換、單槽跟隨、雙軌快速巨集、熱鍵速查）
+    ├── mini_hud.py                 # 遊戲內置頂無邊框半透明迷你戰情條（穿透、記憶位置、極簡膠囊模式）
+    ├── dashboard_page.py           # 戰情總覽儀表板（主控切換、保命開關、單槽跟隨、雙軌快速巨集、手把備忘）
     ├── gamepad_diagram.py          # 互動式向量手把圖（點選綁鍵 + 實體按壓即時發光）
-    ├── controller_page.py          # P1/P2 控制器映射頁（互動手把圖 + 預設管理 + 鍵盤綁定）
+    ├── controller_page.py          # P1/P2 控制器映射頁（互動手把圖 + 鍵盤綁定 + 手把外鍵備忘分頁）
+    ├── survival_page.py            # 副手智慧保命監控頁（即時血盾魔力條、CI 純盾、選配補魔）
     ├── dual_track_timeline.py      # Qt6 QPainter 互動式 P1/P2 雙軌並行時間軸畫布（拖曳調整 start_ms）
     ├── follow_page.py              # Auto-Follow v2 統一單槽頁面（隨 F9 主控自動切換方向、巨集禮讓恢復）
     ├── follow_calibration_dialog.py# 1080p 原版 POE2 一鍵校準對話框

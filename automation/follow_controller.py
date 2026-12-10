@@ -36,6 +36,7 @@ from vision.follow_types import (
 )
 from vision.hybrid_tracker import HybridFollowVision
 from vision.shared_follow_vision import SharedFollowVision, capture_screen_once
+from vision.vital_globe_detector import is_game_hud_visible
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ STATUS_TEXT: dict[str, str] = {
     "following_astar":  "跟隨中（繞牆）",
     "recovering_stuck": "卡牆脫困中",
     "at_target":        "已到達目標",
+    "paused_menu":      "介面開啟（已暫停）",
     "coasting":         "維持方向（短暫失明）",
     "no_target":        "找不到目標",
     "no_self":          "找不到自身",
@@ -60,6 +62,7 @@ STATUS_COLOR: dict[str, tuple[str, str]] = {
     "following_astar":  ("#125A48", "#38E8B8"),
     "recovering_stuck": ("#5A4A10", "#F0C840"),
     "at_target":        ("#1A5A9A", "#3A9AE0"),
+    "paused_menu":      ("#3B3A54", "#A78BFA"),
     "coasting":         ("#1A4A35", "#44DD88"),
     "no_target":        ("#8A5A00", "#D4920A"),
     "no_self":          ("#8A5A00", "#D4920A"),
@@ -71,6 +74,11 @@ STATUS_COLOR: dict[str, tuple[str, str]] = {
 FOLLOW_ROLE_LABELS: dict[str, str] = {
     "p2_follows_p1": "P2 跟隨 P1（青藍追橘黃）",
     "p1_follows_p2": "P1 跟隨 P2（橘黃追青藍）",
+}
+
+FOLLOW_STANCE_LABELS: dict[str, str] = {
+    "tight": "緊貼光環（預設）",
+    "safe_behind": "後方安全站位（防重疊吃招）",
 }
 
 
@@ -117,6 +125,8 @@ class FollowController:
         # ── 距離與移動手感（統一以 1080p 螢幕像素為基準）──────────────
         self.stop_distance_px: float = 130.0       # 約等於 15 px 小地圖距離
         self.resume_hysteresis_px: float = 65.0    # 到點後需拉開至此距離才重新移動
+        self.follow_stance: str = "tight"          # "tight" | "safe_behind"
+        self.stance_offset_px: float = 180.0       # 後方安全站位偏移距離（1080p px）
         self.update_fps: float = 12.0
         self.stick_magnitude: float = 1.0
         self.stick_smoothing_sec: float = 0.08     # 時間常數（秒）；0=關閉平滑
@@ -130,6 +140,7 @@ class FollowController:
         # ── 失明保護與逾時 ───────────────────────────────────────────
         self.lost_timeout_sec: float = 30.0
         self.coast_stick_sec: float = 0.8
+        self.auto_pause_on_menu: bool = False      # 開啟全螢幕介面（倉庫／天賦／輿圖）自動暫停
 
         # ── 卡牆偵測與脫困 ───────────────────────────────────────────
         self.stuck_recovery_enabled: bool = True
@@ -158,6 +169,9 @@ class FollowController:
         self._smoothed_stick_xy: Optional[Tuple[float, float]] = None
         self._last_process_at: Optional[float] = None
         self._coast_started_at: Optional[float] = None
+        self._last_leader_pt: Optional[Tuple[float, float]] = None
+        self._leader_dir: Optional[Tuple[float, float]] = None
+        self._menu_absent_streak: int = 0
         self._holding_at_target: bool = False
 
         self._last_blink_at: Optional[float] = None
@@ -239,6 +253,9 @@ class FollowController:
         self._smoothed_stick_xy = None
         self._last_process_at = None
         self._coast_started_at = None
+        self._last_leader_pt = None
+        self._leader_dir = None
+        self._menu_absent_streak = 0
         self._holding_at_target = False
         self._last_blink_at = None
         self._blink_release_at = None
@@ -300,6 +317,30 @@ class FollowController:
                     if profile_follow:
                         prof_acc["analyze"] += analyze_ms / 1000.0
                         prof_acc["frames"] += 1
+
+                    if self.auto_pause_on_menu and frame is not None:
+                        if not is_game_hud_visible(frame):
+                            self._menu_absent_streak += 1
+                            if self._menu_absent_streak >= 3:
+                                self._reset_stick()
+                                self._last_stick_xy = None
+                                self._smoothed_stick_xy = None
+                                self._reset_stuck_state()
+                                lost_since = None
+                                paused_st = FollowState(
+                                    source="menu",
+                                    status="paused_menu",
+                                    fps=round(smoothed_fps, 1),
+                                    blink_enabled=self.blink_enabled,
+                                )
+                                if self.on_update:
+                                    self.on_update(paused_st)
+                                sleep_t = interval - (time.perf_counter() - t0)
+                                if sleep_t > 0:
+                                    self._stop_evt.wait(sleep_t)
+                                continue
+                        else:
+                            self._menu_absent_streak = 0
 
                     fstate = self._process(
                         obs, now=time.perf_counter(), profile_find_path=profile_follow, prof_acc=prof_acc
@@ -499,16 +540,17 @@ class FollowController:
             self._reset_stuck_state()
             return self._handle_blind(fs, kind, ts)
 
-        # 統一 1080p 螢幕等效距離
+        # 統一 1080p 螢幕等效距離 + 更新領隊行進方向（供後方安全站位用）
         if scr_ready:
             assert self_scr is not None and tgt_scr is not None
-            dist = math.hypot(
+            leader_dist = math.hypot(
                 tgt_scr.pos[0] - self_scr.pos[0], tgt_scr.pos[1] - self_scr.pos[1]
             )
             track_self_pt = self_scr.pos
+            self._update_leader_heading((float(tgt_scr.pos[0]), float(tgt_scr.pos[1])))
         else:
             assert self_mm is not None and tgt_mm is not None
-            dist = (
+            leader_dist = (
                 math.hypot(
                     tgt_mm.pos[0] - self_mm.pos[0], tgt_mm.pos[1] - self_mm.pos[1]
                 )
@@ -518,7 +560,37 @@ class FollowController:
                 int(round(self_mm.pos[0] * MINIMAP_TO_SCREEN_SCALE)),
                 int(round(self_mm.pos[1] * MINIMAP_TO_SCREEN_SCALE)),
             )
-        fs.distance = round(dist, 1)
+            self._update_leader_heading(
+                (
+                    float(tgt_mm.pos[0] * MINIMAP_TO_SCREEN_SCALE),
+                    float(tgt_mm.pos[1] * MINIMAP_TO_SCREEN_SCALE),
+                )
+            )
+
+        # 後方安全站位錨點（僅於無牆直走時套用，避免把錨點推入牆內）
+        stance_anchor_scr: Optional[Point] = None
+        if (
+            self.follow_stance == "safe_behind"
+            and scr_ready
+            and self._leader_dir is not None
+            and float(self.stance_offset_px) > 10.0
+        ):
+            assert tgt_scr is not None
+            lx, ly = self._leader_dir
+            off = float(self.stance_offset_px)
+            # 退至領隊身後並微偏側邊 25%，避免與領隊共線吃同一發扇形／直線技能
+            ax = int(round(tgt_scr.pos[0] - lx * off - ly * off * 0.25))
+            ay = int(round(tgt_scr.pos[1] - ly * off + lx * off * 0.25))
+            stance_anchor_scr = (ax, ay)
+
+        dist = leader_dist
+        if stance_anchor_scr is not None and self_scr is not None:
+            anchor_dist = math.hypot(
+                stance_anchor_scr[0] - self_scr.pos[0],
+                stance_anchor_scr[1] - self_scr.pos[1],
+            )
+            dist = anchor_dist
+        fs.distance = round(leader_dist, 1)
 
         # ── 到達與遲滯 ──
         resume_dist = float(self.stop_distance_px) + float(self.resume_hysteresis_px)
@@ -560,7 +632,8 @@ class FollowController:
                 nav_mode = "following_direct"
                 if scr_ready:
                     assert self_scr is not None and tgt_scr is not None
-                    dir_vec = self._unit_dir(self_scr.pos, tgt_scr.pos)
+                    aim_pt = stance_anchor_scr or tgt_scr.pos
+                    dir_vec = self._unit_dir(self_scr.pos, aim_pt)
                 else:
                     dir_vec = self._unit_dir(self_mm.pos, tgt_mm.pos)
             else:
@@ -590,7 +663,8 @@ class FollowController:
                 nav_mode = "following_astar"
         else:
             assert self_scr is not None and tgt_scr is not None
-            dir_vec = self._unit_dir(self_scr.pos, tgt_scr.pos)
+            aim_pt = stance_anchor_scr or tgt_scr.pos
+            dir_vec = self._unit_dir(self_scr.pos, aim_pt)
             nav_mode = "following_direct"
 
         if dir_vec is None:
@@ -734,6 +808,27 @@ class FollowController:
             if math.hypot(pt[0] - sx, pt[1] - sy) >= float(self.lookahead_px):
                 return pt
         return path[-1]
+
+    def _update_leader_heading(self, pt: Tuple[float, float]) -> None:
+        """以平滑位移估計領隊行進方向（供後方安全站位模式計算身後錨點）。"""
+        if self._last_leader_pt is None:
+            self._last_leader_pt = pt
+            return
+        dx = pt[0] - self._last_leader_pt[0]
+        dy = pt[1] - self._last_leader_pt[1]
+        step = math.hypot(dx, dy)
+        if step < 18.0:
+            return
+        self._last_leader_pt = pt
+        ux, uy = dx / step, dy / step
+        if self._leader_dir is None:
+            self._leader_dir = (ux, uy)
+        else:
+            nx = self._leader_dir[0] * 0.65 + ux * 0.35
+            ny = self._leader_dir[1] * 0.65 + uy * 0.35
+            nd = math.hypot(nx, ny)
+            if nd > 1e-3:
+                self._leader_dir = (nx / nd, ny / nd)
 
     def _dir_to_stick(self, dir_vec: Tuple[float, float]) -> Tuple[float, float]:
         ux, uy = dir_vec

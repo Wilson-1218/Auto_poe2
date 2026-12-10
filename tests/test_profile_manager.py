@@ -117,3 +117,60 @@ def test_hardware_remarks_roundtrip_and_hotkey_merge(tmp_profile: ProfileManager
     rmap = tmp_profile.get_hotkey_remark_map()
     assert rmap["f10"] == "左背鍵 (L4) / 右背鍵 (R4)"
     assert rmap["f9"] == "Home 左側鍵"
+
+
+def test_survival_settings_roundtrip(tmp_profile: ProfileManager) -> None:
+    cfg = tmp_profile.get_survival_settings()
+    assert cfg["target_mode"] == "companion"
+    assert cfg["flask_button"] == "D-PAD LEFT"
+    cfg["monitor_mode"] = "es"
+    cfg["es_threshold_pct"] = 50.0
+    tmp_profile.set_survival_settings(cfg)
+    assert tmp_profile.get_survival_settings()["monitor_mode"] == "es"
+    assert tmp_profile.get_survival_settings()["es_threshold_pct"] == 50.0
+
+
+def test_hud_settings_roundtrip(tmp_profile: ProfileManager) -> None:
+    cfg = tmp_profile.get_hud_settings()
+    assert cfg["compact"] is False
+    cfg.update({"compact": True, "x": 120, "y": 48})
+    tmp_profile.set_hud_settings(cfg)
+    reloaded = tmp_profile.get_hud_settings()
+    assert reloaded["compact"] is True
+    assert reloaded["x"] == 120
+    assert reloaded["y"] == 48
+
+
+def test_app_settings_and_named_build_profiles(tmp_path: Path) -> None:
+    pm = ProfileManager(path=tmp_path / "profiles.json")
+    pm.load()
+    acfg = pm.get_app_settings()
+    assert acfg["only_when_game_focused"] is False
+    acfg["coop_dodge_enabled"] = True
+    acfg["coop_dodge_trigger_button"] = "B"
+    pm.set_app_settings(acfg)
+    assert pm.get_app_settings()["coop_dodge_enabled"] is True
+
+    # 複製建立新流派設定檔並修改獨立設定
+    boss_path = pm.create_profile_from_current("打王光環隊")
+    assert boss_path.is_file()
+    assert pm.current_profile_name() == "打王光環隊"
+    pm.set_survival_settings({**pm.get_survival_settings(), "monitor_mode": "es"})
+
+    # 切回預設配置：原預設檔不受影響
+    pm.switch_profile(tmp_path / "profiles.json")
+    assert pm.current_profile_name() == "預設配置"
+    assert pm.get_survival_settings()["monitor_mode"] == "life"
+
+    # 重建實例並切換到打王配置 -> restore_last_active_profile 應自動記住
+    pm.switch_profile(boss_path)
+    pm2 = ProfileManager(path=tmp_path / "profiles.json")
+    pm2.restore_last_active_profile()
+    pm2.load()
+    assert pm2.current_profile_name() == "打王光環隊"
+    assert pm2.get_survival_settings()["monitor_mode"] == "es"
+
+    # 刪除自訂配置應切回預設並刪除檔案
+    pm2.delete_named_profile(boss_path)
+    assert not boss_path.exists()
+    assert pm2.current_profile_name() == "預設配置"

@@ -30,24 +30,23 @@ from PySide6.QtWidgets import (
 )
 
 from automation.follow_controller import (
+    FOLLOW_STANCE_LABELS,
     STATUS_COLOR,
     STATUS_TEXT,
     FollowController,
     FollowState,
 )
 from automation.follow_reporter import FollowReporter
-from core.constants import PHYSICAL_BUTTON_DISPLAY, PHYSICAL_DISPLAY_TO_CODE
 from core.controller_gate import ControllerGate
 from core.feedback_sound import play_follow_off, play_follow_on
 from core.gamepad_manager import GamepadManager
 from core.hotkey_capture import KeyboardCaptureSession
 from core.hotkey_manager import HotkeyManager
 from core.hotkey_spec import (
-    PAD_COMBO_NONE_LABEL,
     format_hotkey_display,
     is_pad_hotkey,
     normalize_hotkey_spec,
-    parse_pad_code,
+    pad_hotkey_dropdown_items,
 )
 from core.hotkey_validator import find_hotkey_conflicts
 from core.profile_manager import ProfileManager
@@ -100,6 +99,7 @@ class FollowSlotWidget(QWidget):
         self._is_visible_fn = is_visible_fn
         self._controller_gate = controller_gate
         self._on_status_changed = on_status_changed
+        self.on_state_sample: Optional[Callable[[FollowState], None]] = None
 
         self._active_player: int = 0
         self._ctrl: Optional[FollowController] = None
@@ -388,10 +388,9 @@ class FollowSlotWidget(QWidget):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self._pad_hk_combo.setMinimumContentsLength(8)
-        self._pad_hk_combo.addItem(PAD_COMBO_NONE_LABEL)
-        for disp in PHYSICAL_BUTTON_DISPLAY.values():
-            self._pad_hk_combo.addItem(disp)
-        self._pad_hk_combo.currentTextChanged.connect(self._on_pad_hk_changed)
+        for spec_val, disp in pad_hotkey_dropdown_items():
+            self._pad_hk_combo.addItem(disp, spec_val)
+        self._pad_hk_combo.currentIndexChanged.connect(self._on_pad_hk_changed)
         r3.addWidget(self._pad_hk_combo, 1)
         tl.addLayout(r3)
         left_col.addWidget(top_card)
@@ -401,10 +400,21 @@ class FollowSlotWidget(QWidget):
         sl = QVBoxLayout(slider_card)
         sl.setContentsMargins(14, 12, 14, 12)
         sl.setSpacing(8)
-        sl.addWidget(make_label("移動與尋路參數", "h2"))
+        sl.addWidget(make_label("移動、站位與尋路參數", "h2"))
+
+        stance_row = QHBoxLayout()
+        stance_row.setSpacing(8)
+        stance_row.addWidget(make_label("跟隨站位模式：", "muted"))
+        self._stance_combo = QComboBox()
+        for k, v in FOLLOW_STANCE_LABELS.items():
+            self._stance_combo.addItem(v, k)
+        self._stance_combo.currentIndexChanged.connect(self._on_stance_changed)
+        stance_row.addWidget(self._stance_combo, 1)
+        sl.addLayout(stance_row)
 
         self._sliders: dict[str, tuple[QSlider, QLabel, Callable[[int], str]]] = {}
         self._add_slider(sl, "stop_dist", "停步距離（1080p px）", 40, 350, 130, lambda v: f"{v} px")
+        self._add_slider(sl, "stance_off", "後方安全偏移距離", 80, 360, 180, lambda v: f"{v} px")
         self._add_slider(sl, "fps", "跟隨刷新率（Hz）", 5, 20, 12, lambda v: f"{v} Hz")
         self._add_slider(sl, "mag", "左搖桿推桿幅度", 30, 100, 100, lambda v: f"{v/100:.2f}")
         self._add_slider(sl, "smooth", "方向平滑時間（秒）", 0, 25, 8, lambda v: f"{v/100:.2f} s")
@@ -444,6 +454,13 @@ class FollowSlotWidget(QWidget):
         cb_row.addWidget(self._report_cb)
         cb_row.addStretch()
         ol.addLayout(cb_row)
+
+        menu_row = QHBoxLayout()
+        self._menu_pause_cb = QCheckBox("開啟全螢幕介面（倉庫／天賦／輿圖／過場）自動暫停跟隨")
+        self._menu_pause_cb.toggled.connect(lambda _: self._on_ui_changed())
+        menu_row.addWidget(self._menu_pause_cb)
+        menu_row.addStretch()
+        ol.addLayout(menu_row)
 
         blink_row = QHBoxLayout()
         self._blink_cb = QCheckBox("路徑感知遠距閃現")
@@ -621,7 +638,14 @@ class FollowSlotWidget(QWidget):
             if pk in self._palettes:
                 self._palette_combo.setCurrentText(self._palettes[pk].label)
 
+            stance = str(cfg.get("follow_stance", "tight"))
+            for i in range(self._stance_combo.count()):
+                if self._stance_combo.itemData(i) == stance:
+                    self._stance_combo.setCurrentIndex(i)
+                    break
             self._sliders["stop_dist"][0].setValue(int(round(float(cfg.get("stop_distance_px", 130.0)))))
+            self._sliders["stance_off"][0].setValue(int(round(float(cfg.get("stance_offset_px", 180.0)))))
+            self._sliders["stance_off"][0].setEnabled(stance == "safe_behind")
             self._sliders["fps"][0].setValue(int(round(float(cfg.get("follow_update_fps", 12.0)))))
             self._sliders["mag"][0].setValue(int(round(float(cfg.get("stick_magnitude", 1.0)) * 100)))
             self._sliders["smooth"][0].setValue(int(round(float(cfg.get("stick_smoothing_sec", 0.08)) * 100)))
@@ -633,6 +657,7 @@ class FollowSlotWidget(QWidget):
             self._invert_cb.setChecked(bool(cfg.get("invert_y", False)))
             self._debug_cb.setChecked(bool(cfg.get("debug_mode", False)))
             self._report_cb.setChecked(bool(cfg.get("follow_report_enabled", False)))
+            self._menu_pause_cb.setChecked(bool(cfg.get("auto_pause_on_menu", False)))
             self._blink_cb.setChecked(bool(cfg.get("blink_enabled", False)))
             self._blink_btn_combo.setCurrentText(str(cfg.get("blink_button", "B")))
             self._blink_dist_sl.setValue(int(round(float(cfg.get("blink_min_distance_px", 450.0)))))
@@ -651,6 +676,8 @@ class FollowSlotWidget(QWidget):
                 "minimap_region": dict(self._minimap_region),
                 "minimap_palette": self._selected_palette_key(),
                 "stop_distance_px": float(self._sliders["stop_dist"][0].value()),
+                "follow_stance": str(self._stance_combo.currentData() or "tight"),
+                "stance_offset_px": float(self._sliders["stance_off"][0].value()),
                 "follow_update_fps": float(self._sliders["fps"][0].value()),
                 "stick_magnitude": round(self._sliders["mag"][0].value() / 100.0, 2),
                 "stick_smoothing_sec": round(self._sliders["smooth"][0].value() / 100.0, 3),
@@ -661,6 +688,7 @@ class FollowSlotWidget(QWidget):
                 "invert_y": self._invert_cb.isChecked(),
                 "debug_mode": self._debug_cb.isChecked(),
                 "follow_report_enabled": self._report_cb.isChecked(),
+                "auto_pause_on_menu": self._menu_pause_cb.isChecked(),
                 "blink_enabled": self._blink_cb.isChecked(),
                 "blink_button": self._blink_btn_combo.currentText(),
                 "blink_min_distance_px": float(self._blink_dist_sl.value()),
@@ -670,6 +698,12 @@ class FollowSlotWidget(QWidget):
         return cfg
 
     def _on_ui_changed(self) -> None:
+        if not self._loading:
+            self._save_settings(persist=True)
+
+    def _on_stance_changed(self, _idx: int) -> None:
+        is_safe = self._stance_combo.currentData() == "safe_behind"
+        self._sliders["stance_off"][0].setEnabled(is_safe)
         if not self._loading:
             self._save_settings(persist=True)
 
@@ -694,6 +728,8 @@ class FollowSlotWidget(QWidget):
         ctrl.minimap_region = dict(cfg["minimap_region"])
         ctrl.minimap_palette = str(cfg.get("minimap_palette") or DEFAULT_PALETTE_KEY)
         ctrl.stop_distance_px = float(cfg["stop_distance_px"])
+        ctrl.follow_stance = str(cfg.get("follow_stance", "tight"))
+        ctrl.stance_offset_px = float(cfg.get("stance_offset_px", 180.0))
         ctrl.resume_hysteresis_px = float(cfg.get("resume_hysteresis_px", 65.0))
         ctrl.update_fps = float(cfg["follow_update_fps"])
         ctrl.stick_magnitude = float(cfg["stick_magnitude"])
@@ -702,6 +738,7 @@ class FollowSlotWidget(QWidget):
         ctrl.lookahead_px = int(cfg.get("lookahead_px", 18))
         ctrl.lost_timeout_sec = float(cfg["lost_timeout_sec"])
         ctrl.coast_stick_sec = float(cfg["coast_stick_sec"])
+        ctrl.auto_pause_on_menu = bool(cfg.get("auto_pause_on_menu", False))
         ctrl.invert_y = bool(cfg["invert_y"])
         ctrl.stuck_recovery_enabled = bool(cfg["stuck_recovery_enabled"])
         ctrl.blink_enabled = bool(cfg["blink_enabled"])
@@ -716,12 +753,14 @@ class FollowSlotWidget(QWidget):
         set_button_variant(self._hk_btn, "")
         self._pad_hk_combo.blockSignals(True)
         try:
-            if is_pad_hotkey(self._hotkey_str):
-                code = parse_pad_code(self._hotkey_str)
-                disp = PHYSICAL_BUTTON_DISPLAY.get(code or "", PAD_COMBO_NONE_LABEL)
-                self._pad_hk_combo.setCurrentText(disp)
-            else:
-                self._pad_hk_combo.setCurrentText(PAD_COMBO_NONE_LABEL)
+            norm = normalize_hotkey_spec(self._hotkey_str)
+            matched = 0
+            if is_pad_hotkey(norm):
+                for i in range(self._pad_hk_combo.count()):
+                    if self._pad_hk_combo.itemData(i) == norm:
+                        matched = i
+                        break
+            self._pad_hk_combo.setCurrentIndex(matched)
         finally:
             self._pad_hk_combo.blockSignals(False)
 
@@ -739,16 +778,15 @@ class FollowSlotWidget(QWidget):
     def _reset_default_hotkey(self) -> None:
         self._finalize_hotkey(ProfileManager._FOLLOW_DEFAULTS["follow_hotkey"])
 
-    def _on_pad_hk_changed(self, text: str) -> None:
+    def _on_pad_hk_changed(self, _idx: int) -> None:
         if self._loading:
             return
-        if text == PAD_COMBO_NONE_LABEL:
+        spec = self._pad_hk_combo.currentData()
+        if not spec:
             if is_pad_hotkey(self._hotkey_str):
                 self._reset_default_hotkey()
             return
-        code = PHYSICAL_DISPLAY_TO_CODE.get(text)
-        if code:
-            self._finalize_hotkey(f"pad:{code}")
+        self._finalize_hotkey(str(spec))
 
     def _finalize_hotkey(self, spec: str) -> None:
         norm = normalize_hotkey_spec(spec.strip())
@@ -914,6 +952,8 @@ class FollowSlotWidget(QWidget):
 
     def _on_follow_update(self, state: FollowState) -> None:
         self._last_state = state
+        if self.on_state_sample is not None:
+            self.on_state_sample(state)
         dbg_open = self._debug_win is not None and self._debug_win.isVisible()
         tab_vis = self._is_visible_fn()
         if self._ctrl is not None:

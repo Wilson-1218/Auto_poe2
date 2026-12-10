@@ -17,32 +17,40 @@ Auto_POE2 2.0 — PySide6 Qt6 主視窗（POE2 暗金戰情指揮中心）。
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
 from automation.macro_engine import MacroAction, target_from_controller_index
 from automation.macro_recorder import MacroRecorder
-from core.constants import BUTTON_NAME_TO_CONST, STICK_NAME_TO_AXIS
+from core.constants import BUTTON_NAME_TO_CONST, STICK_NAME_TO_AXIS, TRIGGER_BUTTON_NAMES
 from core.controller_gate import ControllerGate
 from core.feedback_sound import (
     play_macro_off,
     play_switch_to_p1,
     play_switch_to_p2,
 )
+from core.foreground_guard import is_game_window_foreground
 from core.gamepad_manager import GamepadManager
 from core.hotkey_manager import HotkeyManager
 from core.hotkey_spec import format_hotkey_display, normalize_hotkey_spec
@@ -62,9 +70,11 @@ from core.physical_gamepad_factory import (
 from core.platform import is_admin
 from core.profile_manager import (
     CONTROLLER_COUNT,
+    DEFAULT_PROFILE_NAME,
     ProfileManager,
     macro_script_to_relative,
 )
+from core.session_stats import SessionStats
 from ui.controller_page import ControllerPage
 from ui.dashboard_page import DashboardPage
 from ui.follow_page import FollowPage
@@ -72,6 +82,8 @@ from ui.macro_page import MacroCenterPage, MacroSlotCard
 from ui.mini_hud import MiniHudOverlay
 from ui.qt_utils import (
     MainThreadDispatcher,
+    load_app_icon,
+    load_app_icon_pixmap,
     make_card,
     make_divider,
     make_label,
@@ -80,6 +92,7 @@ from ui.qt_utils import (
 )
 from ui.settings_page import SettingsPage
 from ui.simulation_lifecycle import create_shared_follow_vision
+from ui.survival_page import SurvivalPage
 from vision.shared_follow_vision import SharedFollowVision
 
 logger = logging.getLogger(__name__)
@@ -93,11 +106,15 @@ class AppWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Auto_POE2 2.0 — Virtual Gamepad & Co-op Companion")
+        app_ico = load_app_icon()
+        if not app_ico.isNull():
+            self.setWindowIcon(app_ico)
         self.resize(1200, 760)
         self.setMinimumSize(1020, 660)
 
         self._dispatcher = MainThreadDispatcher(self)
         self._profiles = ProfileManager()
+        self._profiles.restore_last_active_profile()
         self._profiles.load()
 
         self._manager: Optional[GamepadManager] = None
@@ -114,6 +131,31 @@ class AppWindow(QMainWindow):
             resolve_button=self._resolve_phys_button_for_recorder
         )
         self._muted_for_record: bool = False
+        self._combat_lt_down: bool = False
+        self._combat_rt_down: bool = False
+
+        # 前景視窗保護、雙人同步閃避與實戰統計狀態
+        self._stats = SessionStats()
+        self._focus_paused: bool = False
+        self._only_when_game_focused: bool = False
+        self._game_window_keyword: str = "Path of Exile"
+        self._minimize_to_tray: bool = False
+        self._coop_dodge_enabled: bool = False
+        self._coop_dodge_trigger_btn: str = "B"
+        self._coop_dodge_comp_btn: str = "B"
+        self._coop_dodge_delay_ms: int = 40
+        self._coop_dodge_cd_sec: float = 0.8
+        self._last_coop_dodge_at: float = 0.0
+        self._tray: Optional[QSystemTrayIcon] = None
+        self._suppress_profile_combo: bool = False
+
+        self._focus_timer = QTimer(self)
+        self._focus_timer.setInterval(350)
+        self._focus_timer.timeout.connect(self._poll_foreground_focus)
+
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(1000)
+        self._stats_timer.timeout.connect(self._refresh_session_stats_ui)
 
         # 全局熱鍵狀態（已移除雙槽同步）
         saved_hk = self._profiles.get_macro_hotkeys()
@@ -127,11 +169,20 @@ class AppWindow(QMainWindow):
             if saved_hk.get("physical_route_toggle")
             else None
         )
+        self._companion_interact_hotkey: str | None = (
+            normalize_hotkey_spec(str(saved_hk["companion_interact"]))
+            if saved_hk.get("companion_interact")
+            else None
+        )
 
-        self._hud = MiniHudOverlay()
+        self._hud = MiniHudOverlay(on_position_changed=self._on_hud_position_changed)
         self._hud_enabled: bool = True
 
         self._build_ui()
+        self._setup_system_tray()
+        self._refresh_build_profile_combo()
+        self._restore_app_settings()
+        self._restore_hud_settings()
         self._init_macro_slots_from_profile()
         self._rescan_physical()
         self._sync_all_status_views()
@@ -156,7 +207,9 @@ class AppWindow(QMainWindow):
             on_stop_all=self._stop_all_macros,
             on_toggle_follow=self._toggle_follow,
             on_toggle_macro=self._trigger_slot_press,
+            on_toggle_survival=self._toggle_survival_monitor,
             on_open_remarks=self._open_hardware_remarks,
+            on_reset_stats=self._reset_session_stats,
         )
         self._follow_page = FollowPage(
             profile_manager=self._profiles,
@@ -165,6 +218,15 @@ class AppWindow(QMainWindow):
             dispatcher=self._dispatcher,
             controller_gate=self._controller_gate,
             on_status_changed=self._sync_all_status_views,
+        )
+        self._follow_page.slot.on_state_sample = self._on_follow_state_sample
+        self._survival_page = SurvivalPage(
+            profile_manager=self._profiles,
+            get_manager=lambda: self._manager,
+            get_active_player=lambda: self._active_player,
+            dispatcher=self._dispatcher,
+            on_status_changed=self._sync_all_status_views,
+            on_app_settings_changed=self._reload_app_settings_cache,
         )
         self._macro_page = MacroCenterPage(
             dispatcher=self._dispatcher,
@@ -189,13 +251,16 @@ class AppWindow(QMainWindow):
             on_export_profile=self._export_profile_json,
             on_import_profile=self._import_profile_json,
             on_toggle_hud_visible=self._on_hud_visibility_toggled,
-            on_toggle_hud_click_through=self._hud.set_click_through,
+            on_toggle_hud_click_through=self._on_hud_click_through_toggled,
+            on_toggle_hud_compact=self._on_hud_compact_toggled,
             on_reset_hud_pos=self._hud.reset_position,
+            on_app_settings_changed=self._on_settings_guard_changed,
         )
 
         for key, widget in [
             ("dashboard", self._dashboard),
             ("follow", self._follow_page),
+            ("survival", self._survival_page),
             ("macros", self._macro_page),
             ("controllers", self._controller_page),
             ("settings", self._settings_page),
@@ -207,6 +272,7 @@ class AppWindow(QMainWindow):
         # 初始化全局熱鍵列顯示
         self._macro_page.row_global_stop.set_value(self._global_stop_hotkey)
         self._macro_page.row_phys_route.set_value(self._phys_route_hotkey)
+        self._macro_page.row_companion_interact.set_value(self._companion_interact_hotkey)
 
         self._switch_page("dashboard")
 
@@ -218,13 +284,49 @@ class AppWindow(QMainWindow):
         lay.setContentsMargins(14, 16, 14, 14)
         lay.setSpacing(12)
 
-        # 品牌區
+        # 品牌區（專屬暗金雙人徽章 + 標題）
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        icon_pm = load_app_icon_pixmap(40)
+        if icon_pm is not None:
+            ico_lbl = QLabel()
+            ico_lbl.setPixmap(icon_pm)
+            ico_lbl.setFixedSize(40, 40)
+            brand_row.addWidget(ico_lbl)
         brand = QVBoxLayout()
         brand.setSpacing(2)
         brand.addWidget(make_label("Auto_POE2 2.0", "h1"))
         adm_txt = "PySide6 Qt6 · 管理員權限" if is_admin() else "PySide6 Qt6 · 建議系統管理員執行"
         brand.addWidget(make_label(adm_txt, "muted"))
-        lay.addLayout(brand)
+        brand_row.addLayout(brand, 1)
+        lay.addLayout(brand_row)
+
+        # 多流派配置切換器
+        prof_row = QHBoxLayout()
+        prof_row.setSpacing(4)
+        self._build_profile_combo = QComboBox()
+        self._build_profile_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._build_profile_combo.setMinimumContentsLength(6)
+        self._build_profile_combo.setToolTip("一鍵切換多組流派配置（巨集、保命、跟隨站位與熱鍵）")
+        self._build_profile_combo.currentIndexChanged.connect(self._on_build_profile_selected)
+        prof_row.addWidget(self._build_profile_combo, 1)
+
+        add_p = QPushButton("+")
+        add_p.setFixedWidth(28)
+        add_p.setToolTip("複製目前設定建立新流派配置")
+        set_button_variant(add_p, "ghost")
+        add_p.clicked.connect(self._create_new_build_profile)
+        prof_row.addWidget(add_p)
+
+        self._del_profile_btn = QPushButton("✕")
+        self._del_profile_btn.setFixedWidth(28)
+        self._del_profile_btn.setToolTip("刪除目前自訂流派配置")
+        set_button_variant(self._del_profile_btn, "ghost")
+        self._del_profile_btn.clicked.connect(self._delete_current_build_profile)
+        prof_row.addWidget(self._del_profile_btn)
+        lay.addLayout(prof_row)
 
         # 模擬控制主卡
         sim_card = make_card("true")
@@ -264,6 +366,7 @@ class AppWindow(QMainWindow):
         nav_items = [
             ("dashboard", "⚡  總覽儀表板"),
             ("follow", "🧭  自動跟隨 v2"),
+            ("survival", "🛡  智慧保命"),
             ("macros", "🎬  巨集中心 v2"),
             ("controllers", "🎮  控制器映射"),
             ("settings", "⚙  設定與教學"),
@@ -349,6 +452,8 @@ class AppWindow(QMainWindow):
             return
 
         self._is_running = True
+        self._focus_paused = False
+        self._stats.reset(running=True)
         self._register_all_hotkeys()
 
         for slot in self._macro_slots:
@@ -358,7 +463,11 @@ class AppWindow(QMainWindow):
         self._follow_page.on_active_player_changed(self._active_player)
         self._follow_page.slot.set_shared_vision(self._follow_shared_vision)
         self._follow_page.slot.on_simulation_start()
+        self._survival_page.set_shared_vision(self._follow_shared_vision)
+        self._survival_page.on_simulation_start()
 
+        self._focus_timer.start()
+        self._stats_timer.start()
         self._update_virtual_slot_labels()
         if self._hud_enabled:
             self._hud.show()
@@ -366,15 +475,22 @@ class AppWindow(QMainWindow):
         self._sync_all_status_views()
 
     def _stop_simulation(self) -> None:
+        self._focus_timer.stop()
+        self._stats_timer.stop()
+        self._focus_paused = False
         self._controller_page.force_cancel_capture()
         if self._macro_recorder.is_recording:
             self._on_stop_macro_record()
             self._macro_page.editor.force_stop_recording_ui()
         self._muted_for_record = False
 
+        self._survival_page.on_simulation_stop()
+        self._survival_page.set_shared_vision(None)
         self._follow_page.slot.on_simulation_stop()
         self._follow_page.slot.set_shared_vision(None)
         self._follow_shared_vision = None
+        self._combat_lt_down = False
+        self._combat_rt_down = False
 
         for slot in self._macro_slots:
             slot.deactivate()
@@ -497,9 +613,19 @@ class AppWindow(QMainWindow):
         # 2. 若正在錄製巨集，同步寫入錄製器
         if self._macro_recorder.is_recording:
             self._macro_recorder.on_physical_button(event.code, event.value)
+        # 3. 通知處於「連動觸發（主控開打）」的巨集槽（同步按下與放開狀態，支援「按住XX時」）
+        if event.value in (0, 1):
+            vbtn = self._resolve_phys_button_for_recorder(event.code)
+            if vbtn:
+                is_down = event.value == 1
+                if not self._focus_paused or not is_down:
+                    for slot in self._macro_slots:
+                        slot.notify_active_input(vbtn, pressed=is_down)
+                if is_down and not self._focus_paused:
+                    self._maybe_trigger_coop_dodge(vbtn)
         if self._mapper is None:
             return
-        # 3. 先分派手把熱鍵，再進 InputMapper
+        # 4. 先分派手把熱鍵，再進 InputMapper
         self._hotkey_manager.dispatch_physical_button(
             event.code, event.value, self._dispatcher.post
         )
@@ -510,6 +636,31 @@ class AppWindow(QMainWindow):
             self._macro_recorder.on_physical_triggers(
                 state.left_trigger, state.right_trigger
             )
+        # 偵測主控 LT / RT 板機按下與放開狀態，支援「按下」與「按住XX時」連動觸發
+        lt = int(state.left_trigger)
+        rt = int(state.right_trigger)
+        if not self._combat_lt_down and lt >= 128:
+            self._combat_lt_down = True
+            if not self._focus_paused:
+                for slot in self._macro_slots:
+                    slot.notify_active_input("LT", pressed=True)
+                self._maybe_trigger_coop_dodge("LT")
+        elif self._combat_lt_down and lt <= 64:
+            self._combat_lt_down = False
+            for slot in self._macro_slots:
+                slot.notify_active_input("LT", pressed=False)
+
+        if not self._combat_rt_down and rt >= 128:
+            self._combat_rt_down = True
+            if not self._focus_paused:
+                for slot in self._macro_slots:
+                    slot.notify_active_input("RT", pressed=True)
+                self._maybe_trigger_coop_dodge("RT")
+        elif self._combat_rt_down and rt <= 64:
+            self._combat_rt_down = False
+            for slot in self._macro_slots:
+                slot.notify_active_input("RT", pressed=False)
+
         if self._mapper is not None:
             self._mapper.on_physical_analog(state)
 
@@ -582,6 +733,11 @@ class AppWindow(QMainWindow):
                 self._phys_route_hotkey,
                 lambda: self._dispatcher.post(self._toggle_active_player),
             )
+        if self._companion_interact_hotkey:
+            self._hotkey_manager.register(
+                self._companion_interact_hotkey,
+                lambda: self._dispatcher.post(self._trigger_companion_interact),
+            )
         for idx in range(len(self._macro_slots)):
             self._register_slot_hotkey(idx)
 
@@ -600,6 +756,8 @@ class AppWindow(QMainWindow):
             self._global_stop_hotkey = spec
         elif profile_key == "physical_route_toggle":
             self._phys_route_hotkey = spec
+        elif profile_key == "companion_interact":
+            self._companion_interact_hotkey = spec
 
         if self._is_running and spec:
             if profile_key == "global_stop":
@@ -609,6 +767,10 @@ class AppWindow(QMainWindow):
             elif profile_key == "physical_route_toggle":
                 self._hotkey_manager.register(
                     spec, lambda: self._dispatcher.post(self._toggle_active_player)
+                )
+            elif profile_key == "companion_interact":
+                self._hotkey_manager.register(
+                    spec, lambda: self._dispatcher.post(self._trigger_companion_interact)
                 )
 
         if spec:
@@ -649,7 +811,88 @@ class AppWindow(QMainWindow):
     def _toggle_follow(self) -> None:
         self._follow_page.toggle_follow()
 
+    def _toggle_survival_monitor(self) -> None:
+        self._survival_page.toggle_monitoring()
+
+    def _trigger_companion_interact(self) -> None:
+        """免切換主控：直接向目前副手（1 - active_player）送出一次 A 鍵互動（進門／撿物／拉人）。"""
+        if not self._is_running or self._manager is None:
+            return
+        comp = 1 - self._active_player
+        btn_a = BUTTON_NAME_TO_CONST["A"]
+        mgr = self._manager
+        try:
+            mgr.press_button(comp, btn_a)
+        except Exception as exc:
+            logger.warning("[AppWindow] 副手互動 press 失敗：%s", exc)
+            return
+
+        def _release() -> None:
+            if self._manager is mgr:
+                try:
+                    mgr.release_button(comp, btn_a)
+                except Exception:
+                    pass
+
+        self._stats.companion_interacts += 1
+        QTimer.singleShot(75, _release)
+        self._refresh_session_stats_ui()
+
+    def _maybe_trigger_coop_dodge(self, pressed_vbtn: str) -> None:
+        """若啟用雙人同步閃避且主控按下翻滾鍵，排程同步讓副手翻滾躲招。"""
+        if not self._coop_dodge_enabled or not self._is_running:
+            return
+        if pressed_vbtn != self._coop_dodge_trigger_btn:
+            return
+        now = time.monotonic()
+        if (now - self._last_coop_dodge_at) < max(0.2, self._coop_dodge_cd_sec):
+            return
+        self._last_coop_dodge_at = now
+        self._dispatcher.post(self._execute_coop_dodge_on_main)
+
+    def _execute_coop_dodge_on_main(self) -> None:
+        if not self._is_running or self._manager is None:
+            return
+        comp = 1 - self._active_player
+        btn_name = self._coop_dodge_comp_btn
+        delay = max(0, int(self._coop_dodge_delay_ms))
+        mgr = self._manager
+        self._stats.coop_dodges += 1
+
+        def _do_press() -> None:
+            if self._manager is not mgr or not self._is_running:
+                return
+            if btn_name in TRIGGER_BUTTON_NAMES:
+                side = TRIGGER_BUTTON_NAMES[btn_name]
+                try:
+                    mgr.set_trigger(comp, side, 255)
+                except Exception:
+                    return
+                QTimer.singleShot(
+                    75,
+                    lambda: mgr.set_trigger(comp, side, 0) if self._manager is mgr else None,
+                )
+            else:
+                btn_c = BUTTON_NAME_TO_CONST.get(btn_name)
+                if btn_c is None:
+                    return
+                try:
+                    mgr.press_button(comp, btn_c)
+                except Exception:
+                    return
+                QTimer.singleShot(
+                    75,
+                    lambda: mgr.release_button(comp, btn_c) if self._manager is mgr else None,
+                )
+
+        if delay > 0:
+            QTimer.singleShot(delay, _do_press)
+        else:
+            _do_press()
+        self._refresh_session_stats_ui()
+
     def _on_macro_cycle_start(self, owner_id: str, controllers: set[int]) -> None:
+        self._stats.macro_cycles += 1
         companion_ctrl = 1 - self._active_player
         if companion_ctrl in controllers:
             self._follow_page.pause_for_macro(owner_id)
@@ -846,6 +1089,7 @@ class AppWindow(QMainWindow):
 
     def _save_all_profile_settings(self) -> None:
         self._follow_page.slot.flush_pending_save()
+        self._survival_page.flush_pending_save()
         self._profiles.save()
         QMessageBox.information(self, "已儲存", f"所有設定已寫入：\n{self._profiles.path}")
 
@@ -888,6 +1132,7 @@ class AppWindow(QMainWindow):
     def _apply_profile_to_ui(self) -> None:
         self._controller_page.reload_from_profile()
         self._follow_page.slot.reload_ui_from_profile()
+        self._survival_page.reload_ui_from_profile()
         saved_hk = self._profiles.get_macro_hotkeys()
         self._global_stop_hotkey = (
             normalize_hotkey_spec(str(saved_hk.get("global_stop", ""))) or None
@@ -895,14 +1140,256 @@ class AppWindow(QMainWindow):
         self._phys_route_hotkey = (
             normalize_hotkey_spec(str(saved_hk.get("physical_route_toggle", ""))) or None
         )
+        self._companion_interact_hotkey = (
+            normalize_hotkey_spec(str(saved_hk.get("companion_interact", ""))) or None
+        )
         self._macro_page.row_global_stop.set_value(self._global_stop_hotkey)
         self._macro_page.row_phys_route.set_value(self._phys_route_hotkey)
+        self._macro_page.row_companion_interact.set_value(self._companion_interact_hotkey)
+        self._rebuild_macro_slots_from_profile()
+        self._restore_app_settings()
+        self._restore_hud_settings()
+        self._refresh_build_profile_combo()
         if self._is_running:
             self._reload_all_bindings()
             self._hotkey_manager.unregister_all()
             self._register_all_hotkeys()
             self._follow_page.slot.reregister_follow_hotkey_if_active()
         self._sync_all_status_views()
+
+    def _rebuild_macro_slots_from_profile(self) -> None:
+        for slot in list(self._macro_slots):
+            slot.deactivate()
+            slot.hide()
+            slot.setParent(None)
+            slot.deleteLater()
+        self._macro_slots.clear()
+        self._init_macro_slots_from_profile()
+
+    # ── 多流派設定檔管理 ──────────────────────────────────────────────
+
+    def _refresh_build_profile_combo(self) -> None:
+        self._suppress_profile_combo = True
+        try:
+            self._build_profile_combo.clear()
+            cur_p = self._profiles.path.resolve()
+            sel = 0
+            for idx, (name, path) in enumerate(self._profiles.list_named_profiles()):
+                self._build_profile_combo.addItem(f"📂 {name}", str(path))
+                if path.resolve() == cur_p:
+                    sel = idx
+            self._build_profile_combo.setCurrentIndex(sel)
+            is_default = self._profiles.current_profile_name() == DEFAULT_PROFILE_NAME
+            self._del_profile_btn.setEnabled(not is_default)
+        finally:
+            self._suppress_profile_combo = False
+
+    def _on_build_profile_selected(self, idx: int) -> None:
+        if self._suppress_profile_combo or idx < 0:
+            return
+        path_str = self._build_profile_combo.currentData()
+        if not path_str:
+            return
+        target = Path(str(path_str))
+        if target.resolve() == self._profiles.path.resolve():
+            return
+        self._follow_page.slot.flush_pending_save()
+        self._survival_page.flush_pending_save()
+        try:
+            self._profiles.switch_profile(target)
+        except Exception as exc:
+            QMessageBox.critical(self, "切換流派失敗", str(exc))
+            self._refresh_build_profile_combo()
+            return
+        self._apply_profile_to_ui()
+
+    def _create_new_build_profile(self) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            "新增流派設定檔",
+            "將複製目前所有巨集、保命、跟隨與熱鍵設定為新配置，請輸入名稱：",
+        )
+        if not ok or not name.strip():
+            return
+        self._follow_page.slot.flush_pending_save()
+        self._survival_page.flush_pending_save()
+        try:
+            self._profiles.create_profile_from_current(name.strip())
+        except Exception as exc:
+            QMessageBox.warning(self, "建立失敗", str(exc))
+            return
+        self._refresh_build_profile_combo()
+
+    def _delete_current_build_profile(self) -> None:
+        name = self._profiles.current_profile_name()
+        if name == DEFAULT_PROFILE_NAME:
+            return
+        ans = QMessageBox.question(
+            self,
+            "刪除流派配置",
+            f"確定要刪除自訂流派設定檔「{name}」並切回預設配置嗎？",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._profiles.delete_named_profile(self._profiles.path)
+        except Exception as exc:
+            QMessageBox.warning(self, "刪除失敗", str(exc))
+            return
+        self._apply_profile_to_ui()
+
+    # ── 前景保護、系統匣與實戰統計 ────────────────────────────────────
+
+    def _restore_app_settings(self) -> None:
+        cfg = self._profiles.get_app_settings()
+        self._settings_page.load_app_settings(cfg)
+        self._reload_app_settings_cache()
+
+    def _on_settings_guard_changed(self) -> None:
+        cfg = dict(self._profiles.get_app_settings())
+        cfg.update(self._settings_page.collect_guard_settings())
+        self._profiles.set_app_settings(cfg, persist=True)
+        self._reload_app_settings_cache()
+
+    def _reload_app_settings_cache(self) -> None:
+        cfg = self._profiles.get_app_settings()
+        self._only_when_game_focused = bool(cfg.get("only_when_game_focused", False))
+        self._game_window_keyword = str(cfg.get("game_window_keyword", "Path of Exile"))
+        self._minimize_to_tray = bool(cfg.get("minimize_to_tray", False))
+        self._coop_dodge_enabled = bool(cfg.get("coop_dodge_enabled", False))
+        self._coop_dodge_trigger_btn = str(cfg.get("coop_dodge_trigger_button", "B"))
+        self._coop_dodge_comp_btn = str(cfg.get("coop_dodge_companion_button", "B"))
+        self._coop_dodge_delay_ms = int(cfg.get("coop_dodge_delay_ms", 40))
+        self._coop_dodge_cd_sec = float(cfg.get("coop_dodge_cooldown_sec", 0.8))
+        if not self._only_when_game_focused and self._focus_paused:
+            self._set_focus_paused(False)
+
+    def _poll_foreground_focus(self) -> None:
+        if not self._is_running or not self._only_when_game_focused:
+            if self._focus_paused:
+                self._set_focus_paused(False)
+            return
+        in_game = is_game_window_foreground(self._game_window_keyword)
+        if not in_game and not self._focus_paused:
+            self._set_focus_paused(True)
+        elif in_game and self._focus_paused:
+            self._set_focus_paused(False)
+
+    def _set_focus_paused(self, paused: bool) -> None:
+        self._focus_paused = bool(paused)
+        if self._focus_paused:
+            self._follow_page.pause_for_macro("__focus__")
+            self._survival_page.set_external_pause(True)
+        else:
+            self._survival_page.set_external_pause(False)
+            self._follow_page.resume_after_macro("__focus__")
+        self._refresh_session_stats_ui()
+        self._sync_all_status_views()
+
+    def _on_follow_state_sample(self, state) -> None:
+        self._stats.record_follow_status(state.status)
+
+    def _reset_session_stats(self) -> None:
+        self._stats.reset(running=self._is_running)
+        self._refresh_session_stats_ui()
+
+    def _refresh_session_stats_ui(self) -> None:
+        snap = self._survival_page.last_snapshot
+        life_cnt = snap.life_triggers if snap is not None else 0
+        mana_cnt = snap.mana_triggers if snap is not None else 0
+        txt = (
+            f"⏱ {self._stats.elapsed_str()}"
+            f" · 🧭 {self._stats.follow_direct_ratio_text()}"
+            f" · 🔓 脫困 {self._stats.stuck_recoveries}"
+            f" · 🧪 保命 {life_cnt + mana_cnt}"
+            f" · 🤸 閃避 {self._stats.coop_dodges}"
+            f" · 🎬 巨集 {self._stats.macro_cycles}"
+        )
+        self._dashboard.update_session_stats(txt, focus_paused=self._focus_paused)
+
+    @staticmethod
+    def _build_tray_icon() -> QIcon:
+        ico = load_app_icon()
+        if not ico.isNull():
+            return ico
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(QColor("#141820"))
+        p.setPen(QColor("#D8A956"))
+        p.drawEllipse(2, 2, 28, 28)
+        p.setBrush(QColor("#D8A956"))
+        p.drawEllipse(10, 10, 12, 12)
+        p.end()
+        return QIcon(pm)
+
+    def _setup_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self._build_tray_icon(), self)
+        tray.setToolTip("Auto_POE2 2.0 — Co-op Companion")
+        menu = QMenu(self)
+        menu.addAction("顯示主視窗", self._restore_from_tray)
+        menu.addAction("⇄ 切換主控 (P1↔P2)", self._toggle_active_player)
+        menu.addAction("🖥 顯示／隱藏迷你 HUD", self._toggle_hud_quick)
+        menu.addSeparator()
+        menu.addAction("退出程式", self._quit_from_tray)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+            QSystemTrayIcon.ActivationReason.Trigger,
+        ):
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_from_tray(self) -> None:
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def changeEvent(self, event: QEvent) -> None:
+        if (
+            event.type() == QEvent.Type.WindowStateChange
+            and self.isMinimized()
+            and self._minimize_to_tray
+            and self._tray is not None
+        ):
+            QTimer.singleShot(0, self.hide)
+        super().changeEvent(event)
+
+    def _restore_hud_settings(self) -> None:
+        cfg = self._profiles.get_hud_settings()
+        self._hud_enabled = bool(cfg.get("visible", True))
+        click_through = bool(cfg.get("click_through", False))
+        compact = bool(cfg.get("compact", False))
+        self._hud.restore_position(int(cfg.get("x", 28)), int(cfg.get("y", 22)))
+        self._hud.set_click_through(click_through)
+        self._hud.set_compact_mode(compact)
+        for cb, val in (
+            (self._settings_page.hud_show_cb, self._hud_enabled),
+            (self._settings_page.hud_pass_cb, click_through),
+            (self._settings_page.hud_compact_cb, compact),
+        ):
+            cb.blockSignals(True)
+            cb.setChecked(val)
+            cb.blockSignals(False)
+        self._sync_hud_controls()
+
+    def _save_hud_settings(self, **updates) -> None:
+        cfg = dict(self._profiles.get_hud_settings())
+        cfg.update(updates)
+        self._profiles.set_hud_settings(cfg, persist=True)
 
     def _sync_hud_controls(self) -> None:
         vis = self._hud.isVisible()
@@ -914,7 +1401,20 @@ class AppWindow(QMainWindow):
             self._hud.show()
         else:
             self._hud.hide()
+        self._save_hud_settings(visible=self._hud_enabled)
         self._sync_hud_controls()
+
+    def _on_hud_click_through_toggled(self, enabled: bool) -> None:
+        self._hud.set_click_through(enabled)
+        self._save_hud_settings(click_through=bool(enabled))
+
+    def _on_hud_compact_toggled(self, enabled: bool) -> None:
+        self._hud.set_compact_mode(enabled)
+        self._save_hud_settings(compact=bool(enabled))
+        self._sync_all_status_views()
+
+    def _on_hud_position_changed(self, x: int, y: int) -> None:
+        self._save_hud_settings(x=int(x), y=int(y))
 
     def _toggle_hud_quick(self) -> None:
         new_vis = not self._hud.isVisible()
@@ -1026,6 +1526,9 @@ class AppWindow(QMainWindow):
 
         self._macro_page.row_global_stop.set_remark(_rem_for(self._global_stop_hotkey))
         self._macro_page.row_phys_route.set_remark(_rem_for(self._phys_route_hotkey))
+        self._macro_page.row_companion_interact.set_remark(
+            _rem_for(self._companion_interact_hotkey)
+        )
         fslot.set_hotkey_remark(_rem_for(fslot.hotkey_spec))
         for slot in self._macro_slots:
             slot.set_remark(_rem_for(slot.get_hotkey()))
@@ -1044,15 +1547,29 @@ class AppWindow(QMainWindow):
                 active_macros.append(f"#{m['index'] + 1}")
         macro_hud = f"巨集: {' '.join(active_macros)}" if active_macros else "巨集: 待命"
 
-        # 6. 熱鍵速查 & 實體手把外鍵備忘
+        # 6. 熱鍵速查 & 實體手把外鍵備忘 & 智慧保命摘要
+        interact_hk_disp = (
+            format_hotkey_display(self._companion_interact_hotkey)
+            if self._companion_interact_hotkey
+            else ""
+        )
         self._dashboard.update_hotkey_cheat_sheet(
             [
                 ("切換主控 (P1↔P2)", route_hk_disp or "未設定", _rem_for(self._phys_route_hotkey)),
                 ("自動跟隨開關", fslot.hotkey_display, _rem_for(fslot.hotkey_spec)),
+                ("副手互動 (A)", interact_hk_disp or "未設定", _rem_for(self._companion_interact_hotkey)),
                 ("全局停止巨集", stop_hk_disp or "未設定", _rem_for(self._global_stop_hotkey)),
             ]
         )
         self._dashboard.update_hardware_remarks(remarks_list)
+
+        surv_hud, surv_alert = self._survival_page.summary_for_hud()
+        self._dashboard.update_survival_status(
+            sim_running=self._is_running,
+            monitoring=self._survival_page.is_monitoring,
+            summary_text=surv_hud,
+            alert_active=surv_alert,
+        )
 
         # 7. 迷你置頂 HUD
         hint_parts = [f"{fslot.hotkey_display}跟隨"]
@@ -1067,11 +1584,16 @@ class AppWindow(QMainWindow):
             follow_active=follow_active,
             macro_summary=macro_hud,
             macro_active=bool(active_macros),
+            survival_summary=surv_hud,
+            survival_alert=surv_alert,
             hotkey_hint=" · ".join(hint_parts),
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._follow_page.slot.flush_pending_save()
+        self._survival_page.flush_pending_save()
         self._stop_simulation()
+        if self._tray is not None:
+            self._tray.hide()
         self._hud.close()
         super().closeEvent(event)

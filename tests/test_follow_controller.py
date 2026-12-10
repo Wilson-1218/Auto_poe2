@@ -187,3 +187,22 @@ def test_switch_role_live_handoff_resets_old_controller_and_flips_direction() ->
     assert fs2.status == "following_direct"
     assert mgr.joystick_move.call_args[0][0] == 0
     assert mgr.joystick_move.call_args[0][1] < -0.9
+
+
+def test_safe_behind_stance_positions_companion_behind_leader_heading() -> None:
+    mgr = MagicMock()
+    fc = FollowController(mgr)
+    fc.follow_role = "p2_follows_p1"
+    fc.follow_stance = "safe_behind"
+    fc.stance_offset_px = 200.0
+    fc.stop_distance_px = 60.0
+    fc.stick_smoothing_sec = 0.0
+
+    # 領隊向右移動 (900,400) -> (1100,400)，建立向右行進朝向 (+1, 0)
+    fc._process(_obs(p1_scr=(900, 400), p2_scr=(1090, 400)), now=1.0)
+    fs = fc._process(_obs(p1_scr=(1100, 400), p2_scr=(1090, 400)), now=1.2)
+    # 副手原本緊貼領隊右側 (1090,400)，安全錨點應在領隊身後約 (900,450)，故副手應向左退 (sx < -0.8)
+    assert fs.status == "following_direct"
+    sx, sy = mgr.joystick_move.call_args[0][1:3]
+    assert sx < -0.8
+    assert sy < 0.0  # 同時略向螢幕下方微偏側邊（stick y 負值）

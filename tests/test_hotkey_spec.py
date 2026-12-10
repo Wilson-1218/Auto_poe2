@@ -38,3 +38,37 @@ def test_hotkey_manager_pad_press_and_release_for_hold_mode() -> None:
     hm.dispatch_physical_button("BTN_PADDLE_L", 0, lambda fn: fn())
 
     assert events == ["press", "release"]
+
+
+def test_pad_chord_normalization_and_dispatch_priority() -> None:
+    from core.hotkey_manager import HotkeyManager
+    from core.hotkey_spec import format_hotkey_display, parse_pad_codes
+
+    a = normalize_hotkey_spec("pad:dpad_up+btn_select")
+    b = normalize_hotkey_spec("pad:BTN_SELECT+DPAD_UP")
+    assert a == b == "pad:BTN_SELECT+DPAD_UP"
+    assert parse_pad_codes(a) == ("BTN_SELECT", "DPAD_UP")
+    assert "Select" in format_hotkey_display(a) and "↑" in format_hotkey_display(a)
+
+    hm = HotkeyManager()
+    events: list[str] = []
+    hm.register(
+        "pad:BTN_SELECT+DPAD_UP",
+        lambda: events.append("chord_press"),
+        on_release=lambda: events.append("chord_release"),
+    )
+    hm.register("pad:DPAD_UP", lambda: events.append("single_up"))
+
+    # 先按 Select，再按 ↑ → 優先觸發組合鍵，不誤觸單鍵 ↑
+    hm.dispatch_physical_button("BTN_SELECT", 1, lambda fn: fn())
+    hm.dispatch_physical_button("DPAD_UP", 1, lambda fn: fn())
+    assert events == ["chord_press"]
+
+    # 放開 ↑ → 觸發組合鍵 release
+    hm.dispatch_physical_button("DPAD_UP", 0, lambda fn: fn())
+    hm.dispatch_physical_button("BTN_SELECT", 0, lambda fn: fn())
+    assert events == ["chord_press", "chord_release"]
+
+    # 單獨按 ↑ → 正常觸發單鍵
+    hm.dispatch_physical_button("DPAD_UP", 1, lambda fn: fn())
+    assert events == ["chord_press", "chord_release", "single_up"]

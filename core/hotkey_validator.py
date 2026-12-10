@@ -20,6 +20,8 @@ def collect_registered_hotkeys(pm: ProfileManager) -> dict[str, str]:
         out["global_stop"] = _norm(macro["global_stop"]) or ""
     if macro.get("physical_route_toggle"):
         out["physical_route_toggle"] = _norm(macro["physical_route_toggle"]) or ""
+    if macro.get("companion_interact"):
+        out["companion_interact"] = _norm(macro["companion_interact"]) or ""
     for key, val in macro.items():
         if key.startswith("slot_") and val:
             out[f"macro_{key}"] = _norm(val) or ""

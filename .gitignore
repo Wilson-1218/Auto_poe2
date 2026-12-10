@@ -35,3 +35,7 @@ debug1.png
 macros/*.json
 !macros/sample_macro.json
 !macros/1.json
+
+# 使用者本機多流派配置與當前配置狀態
+config/builds/
+config/active_profile.json

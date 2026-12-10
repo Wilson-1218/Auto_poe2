@@ -14,14 +14,34 @@ from PySide6.QtWidgets import QApplication
 
 from core.logging_config import setup_logging
 from ui.app_window import AppWindow
+from ui.qt_utils import load_app_icon
 from ui.theme import APP_STYLESHEET
+
+
+def _set_windows_app_id() -> None:
+    """設定 Windows AppUserModelID，確保工作列顯示專屬圖標而非預設 Python 圖標。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "AutoPOE2.VirtualGamepad.2.0"
+        )
+    except Exception:
+        pass
 
 
 def main() -> None:
     setup_logging()
+    _set_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("Auto_POE2 2.0")
     app.setStyleSheet(APP_STYLESHEET)
+
+    icon = load_app_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
 
     window = AppWindow()
     window.show()

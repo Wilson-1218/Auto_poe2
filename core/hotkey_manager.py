@@ -16,7 +16,11 @@ from typing import Any, Callable
 
 import keyboard
 
-from core.hotkey_spec import is_pad_hotkey, normalize_hotkey_spec, parse_pad_code
+from core.hotkey_spec import (
+    is_pad_hotkey,
+    normalize_hotkey_spec,
+    parse_pad_codes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +32,10 @@ class HotkeyManager:
         self._lock = threading.Lock()
         # 鍵盤：key_str → (list[unhook_fn], callback, on_release)
         self._keyboard: dict[str, tuple[list[Callable[[], None]], Callable, Callable | None]] = {}
-        # 手把：正規化 pad:CODE → (callback, on_release)
-        self._pad: dict[str, tuple[Callable, Callable | None]] = {}
+        # 手把：正規化 pad:CODE 或 pad:C1+C2 → (codes_tuple, callback, on_release)
+        self._pad: dict[str, tuple[tuple[str, ...], Callable, Callable | None]] = {}
+        self._held_pad_codes: set[str] = set()
+        self._active_pad_chords: set[str] = set()
 
     def register(
         self,
@@ -52,10 +58,11 @@ class HotkeyManager:
 
         with self._lock:
             if is_pad_hotkey(norm):
-                if parse_pad_code(norm) is None:
+                codes = parse_pad_codes(norm)
+                if codes is None:
                     logger.info("[HotkeyManager] 無效的手把熱鍵規格：%r", spec)
                     return False
-                self._pad[norm] = (callback, on_release)
+                self._pad[norm] = (codes, callback, on_release)
                 return True
 
             if norm in self._keyboard:
@@ -113,6 +120,7 @@ class HotkeyManager:
             return
         with self._lock:
             self._pad.pop(norm, None)
+            self._active_pad_chords.discard(norm)
             if norm in self._keyboard:
                 self._remove_kb_locked(norm)
 
@@ -121,6 +129,8 @@ class HotkeyManager:
             for key_str in list(self._keyboard.keys()):
                 self._remove_kb_locked(key_str)
             self._pad.clear()
+            self._held_pad_codes.clear()
+            self._active_pad_chords.clear()
 
     def dispatch_physical_button(
         self,
@@ -128,20 +138,52 @@ class HotkeyManager:
         value: int,
         schedule: Callable[[Callable[[], None]], None],
     ) -> None:
-        """由實體手把事件呼叫：value==1 觸發 press，value==0 觸發 on_release（若有）。"""
+        """
+        由實體手把事件呼叫：
+          - 支援單鍵（pad:CODE）與雙鍵組合（pad:CODE1+CODE2）
+          - value==1 觸發 press（組合鍵優先於單鍵），value==0 觸發 on_release（若有）
+        """
         if value not in (0, 1):
             return
         c = (code or "").strip().upper()
-        norm = normalize_hotkey_spec(f"pad:{c}")
-        with self._lock:
-            entry = self._pad.get(norm)
-        if entry is None:
+        if not c:
             return
-        on_press, on_release = entry
-        if value == 1:
-            schedule(on_press)
-        elif value == 0 and on_release is not None:
-            schedule(on_release)
+
+        callbacks_to_fire: list[Callable] = []
+        with self._lock:
+            if value == 1:
+                self._held_pad_codes.add(c)
+                chord_fired = False
+                for norm, (codes, on_press, _) in self._pad.items():
+                    if len(codes) >= 2 and c in codes and norm not in self._active_pad_chords:
+                        if all(req in self._held_pad_codes for req in codes):
+                            self._active_pad_chords.add(norm)
+                            callbacks_to_fire.append(on_press)
+                            chord_fired = True
+                if not chord_fired:
+                    single_norm = normalize_hotkey_spec(f"pad:{c}")
+                    entry = self._pad.get(single_norm)
+                    if entry is not None:
+                        callbacks_to_fire.append(entry[1])
+            else:
+                self._held_pad_codes.discard(c)
+                for norm in list(self._active_pad_chords):
+                    entry = self._pad.get(norm)
+                    if entry is None:
+                        self._active_pad_chords.discard(norm)
+                        continue
+                    codes, _, on_release = entry
+                    if c in codes:
+                        self._active_pad_chords.discard(norm)
+                        if on_release is not None:
+                            callbacks_to_fire.append(on_release)
+                single_norm = normalize_hotkey_spec(f"pad:{c}")
+                entry = self._pad.get(single_norm)
+                if entry is not None and entry[2] is not None:
+                    callbacks_to_fire.append(entry[2])
+
+        for cb in callbacks_to_fire:
+            schedule(cb)
 
     @property
     def registered_keys(self) -> list[str]:

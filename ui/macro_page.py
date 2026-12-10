@@ -26,10 +26,12 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -37,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from automation.macro_engine import (
+    ACTIVE_TRIGGER_CHOICES,
     TARGET_LABELS,
     TRIGGER_MODE_LABELS,
     VALID_TARGETS,
@@ -48,21 +51,16 @@ from automation.macro_engine import (
     target_from_controller_index,
     total_timeline_ms,
 )
-from core.constants import (
-    MACRO_VALID_BUTTONS,
-    PHYSICAL_BUTTON_DISPLAY,
-    PHYSICAL_DISPLAY_TO_CODE,
-)
+from core.constants import MACRO_VALID_BUTTONS
 from core.controller_gate import ControllerGate
 from core.feedback_sound import play_macro_off, play_macro_on
 from core.gamepad_manager import GamepadManager
 from core.hotkey_capture import KeyboardCaptureSession
 from core.hotkey_spec import (
-    PAD_COMBO_NONE_LABEL,
     format_hotkey_display,
     is_pad_hotkey,
     normalize_hotkey_spec,
-    parse_pad_code,
+    pad_hotkey_dropdown_items,
 )
 from core.paths import app_base_dir
 from ui.dual_track_timeline import DualTrackTimelineWidget
@@ -151,10 +149,9 @@ class GlobalHotkeyRow(QWidget):
 
         lay.addWidget(make_label("手把：", "muted"))
         self._pad = QComboBox()
-        self._pad.addItem(PAD_COMBO_NONE_LABEL)
-        for disp in PHYSICAL_BUTTON_DISPLAY.values():
-            self._pad.addItem(disp)
-        self._pad.currentTextChanged.connect(self._on_pad_change)
+        for spec_val, disp in pad_hotkey_dropdown_items():
+            self._pad.addItem(disp, spec_val)
+        self._pad.currentIndexChanged.connect(self._on_pad_change)
         lay.addWidget(self._pad, 1)
 
     def set_value(self, spec: str | None) -> None:
@@ -180,13 +177,13 @@ class GlobalHotkeyRow(QWidget):
 
         self._suppress = True
         try:
+            matched = 0
             if self._spec and is_pad_hotkey(self._spec):
-                code = parse_pad_code(self._spec)
-                self._pad.setCurrentText(
-                    PHYSICAL_BUTTON_DISPLAY.get(code or "", PAD_COMBO_NONE_LABEL)
-                )
-            else:
-                self._pad.setCurrentText(PAD_COMBO_NONE_LABEL)
+                for i in range(self._pad.count()):
+                    if self._pad.itemData(i) == self._spec:
+                        matched = i
+                        break
+            self._pad.setCurrentIndex(matched)
         finally:
             self._suppress = False
 
@@ -218,17 +215,15 @@ class GlobalHotkeyRow(QWidget):
         self._refresh_ui()
         self._on_changed(None)
 
-    def _on_pad_change(self, choice: str) -> None:
+    def _on_pad_change(self, _idx: int) -> None:
         if self._suppress:
             return
-        if choice == PAD_COMBO_NONE_LABEL:
+        spec = self._pad.currentData()
+        if not spec:
             if self._spec and is_pad_hotkey(self._spec):
                 self._clear()
             return
-        code = PHYSICAL_DISPLAY_TO_CODE.get(choice)
-        if not code:
-            return
-        self._spec = normalize_hotkey_spec(f"pad:{code}")
+        self._spec = normalize_hotkey_spec(str(spec))
         self._refresh_ui()
         self._on_changed(self._spec)
 
@@ -274,6 +269,7 @@ class MacroSlotCard(QFrame):
         self._hk_session: Optional[KeyboardCaptureSession] = None
         self._suppress_pad: bool = False
         self._countdown_sec: float = 0.0
+        self._armed_waiting: bool = False
         self._remark_text: str = ""
 
         self.on_hotkey_changed: Optional[Callable[[str | None], None]] = None
@@ -293,6 +289,9 @@ class MacroSlotCard(QFrame):
         r1.addWidget(self._badge)
 
         self._name_lbl = make_label("尚未載入腳本…", "muted")
+        self._name_lbl.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         r1.addWidget(self._name_lbl, 1)
 
         self._mode_badge = make_label("單次", "gold")
@@ -311,6 +310,10 @@ class MacroSlotCard(QFrame):
 
         r1.addWidget(make_label("目標：", "muted"))
         self._target_combo = QComboBox()
+        self._target_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._target_combo.setMinimumContentsLength(8)
         for key, label in _SLOT_TARGET_CHOICES:
             self._target_combo.addItem(label, key)
         self._target_combo.currentIndexChanged.connect(self._on_target_changed)
@@ -356,11 +359,14 @@ class MacroSlotCard(QFrame):
         r3.addWidget(self._remark_lbl)
 
         self._pad_combo = QComboBox()
-        self._pad_combo.addItem(PAD_COMBO_NONE_LABEL)
-        for disp in PHYSICAL_BUTTON_DISPLAY.values():
-            self._pad_combo.addItem(disp)
-        self._pad_combo.currentTextChanged.connect(self._on_pad_changed)
-        self._pad_combo.setMinimumWidth(170)
+        self._pad_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._pad_combo.setMinimumContentsLength(10)
+        for spec_val, disp in pad_hotkey_dropdown_items():
+            self._pad_combo.addItem(disp, spec_val)
+        self._pad_combo.currentIndexChanged.connect(self._on_pad_changed)
+        self._pad_combo.setMinimumWidth(140)
         r3.addWidget(self._pad_combo)
 
         r3.addStretch()
@@ -428,6 +434,7 @@ class MacroSlotCard(QFrame):
             "target": eff_target,
             "mode": mode,
             "countdown": self._countdown_sec,
+            "armed": self._armed_waiting,
             "running": self.is_running,
             "has_script": self._script is not None,
         }
@@ -465,6 +472,9 @@ class MacroSlotCard(QFrame):
         self._engine.on_countdown = lambda sec: self._dispatcher.post(
             lambda s=sec: self._on_countdown(s)
         )
+        self._engine.on_armed = lambda armed: self._dispatcher.post(
+            lambda a=armed: self._on_armed(a)
+        )
         self._engine.on_cycle_start = lambda ctrls: self._dispatcher.post(
             lambda cs=set(ctrls): self._on_macro_cycle_start(self.owner_id, cs)
         )
@@ -483,10 +493,17 @@ class MacroSlotCard(QFrame):
         if self._engine and self._engine.is_running:
             self._engine.stop()
         self._countdown_sec = 0.0
+        self._armed_waiting = False
         self._on_macro_cycle_end(self.owner_id, {0, 1})
         self._engine = None
         self._manager = None
         self._refresh_ui()
+
+    def notify_active_input(self, button_name: str, *, pressed: bool = True) -> None:
+        """執行緒安全轉發主控實體按鍵按下／放開狀態至引擎（供 on_active_input 0ms 喚醒）。"""
+        eng = self._engine
+        if eng is not None:
+            eng.notify_active_input(button_name, pressed=pressed)
 
     def on_hotkey_press(self) -> None:
         """熱鍵按下：hold 模式啟動連發；其他模式切換播放／停止。"""
@@ -514,6 +531,7 @@ class MacroSlotCard(QFrame):
         if self._engine is not None:
             self._engine.stop()
         self._countdown_sec = 0.0
+        self._armed_waiting = False
         self._on_macro_cycle_end(self.owner_id, {0, 1})
         if play_sound and was_running:
             play_macro_off()
@@ -596,6 +614,13 @@ class MacroSlotCard(QFrame):
                 for a in data.get("actions", [])
                 if isinstance(a, dict)
             ]
+            raw_trig = data.get("trigger_buttons")
+            trig_btns = (
+                [str(b) for b in raw_trig if str(b) in MACRO_VALID_BUTTONS]
+                if isinstance(raw_trig, list)
+                else []
+            ) or ["RT"]
+            raw_style = str(data.get("trigger_style") or "press").strip().lower()
             self._script = MacroScript(
                 name=str(data.get("name", "未命名腳本")),
                 controller=ctrl,
@@ -603,6 +628,8 @@ class MacroSlotCard(QFrame):
                 loop=legacy_loop or mode == "toggle_loop",
                 trigger_mode=mode,
                 interval_sec=float(data.get("interval_sec", 0.0)),
+                trigger_buttons=trig_btns,
+                trigger_style="hold" if raw_style == "hold" else "press",
                 actions=actions,
             )
         except Exception as exc:
@@ -661,17 +688,15 @@ class MacroSlotCard(QFrame):
             self.on_hotkey_changed(None)
         self._notify()
 
-    def _on_pad_changed(self, choice: str) -> None:
+    def _on_pad_changed(self, _idx: int) -> None:
         if self._suppress_pad:
             return
-        if choice == PAD_COMBO_NONE_LABEL:
+        spec = self._pad_combo.currentData()
+        if not spec:
             if self._hotkey_str and is_pad_hotkey(self._hotkey_str):
                 self._clear_hotkey()
             return
-        code = PHYSICAL_DISPLAY_TO_CODE.get(choice)
-        if not code:
-            return
-        self._hotkey_str = normalize_hotkey_spec(f"pad:{code}")
+        self._hotkey_str = normalize_hotkey_spec(str(spec))
         self._refresh_hk_ui()
         if self.on_hotkey_changed is not None:
             self.on_hotkey_changed(self._hotkey_str)
@@ -687,13 +712,13 @@ class MacroSlotCard(QFrame):
             self._hk_clr.setEnabled(False)
         self._suppress_pad = True
         try:
+            matched = 0
             if self._hotkey_str and is_pad_hotkey(self._hotkey_str):
-                code = parse_pad_code(self._hotkey_str)
-                self._pad_combo.setCurrentText(
-                    PHYSICAL_BUTTON_DISPLAY.get(code or "", PAD_COMBO_NONE_LABEL)
-                )
-            else:
-                self._pad_combo.setCurrentText(PAD_COMBO_NONE_LABEL)
+                for i in range(self._pad_combo.count()):
+                    if self._pad_combo.itemData(i) == self._hotkey_str:
+                        matched = i
+                        break
+            self._pad_combo.setCurrentIndex(matched)
         finally:
             self._suppress_pad = False
 
@@ -709,6 +734,10 @@ class MacroSlotCard(QFrame):
             mlbl = TRIGGER_MODE_LABELS.get(s.trigger_mode, s.trigger_mode)
             if s.trigger_mode == "interval":
                 mlbl = f"定時 {s.interval_sec:.0f}s"
+            elif s.trigger_mode == "on_active_input":
+                btn_tag = "任意技" if len(s.trigger_buttons) > 2 else "/".join(s.trigger_buttons)
+                verb = "按住" if s.trigger_style == "hold" else "按下"
+                mlbl = f"⚔ {verb}{btn_tag} ({s.interval_sec:.0f}s)"
             self._mode_badge.setText(mlbl)
         else:
             self._name_lbl.setText("尚未載入腳本…")
@@ -730,8 +759,20 @@ class MacroSlotCard(QFrame):
                 self._play_btn.setText("▶ 繼續")
                 self._play_btn.setEnabled(True)
             else:
-                if self._countdown_sec > 0:
-                    self._status_lbl.setText(f"⏱ 倒數 {self._countdown_sec:.1f}s")
+                if self._armed_waiting:
+                    btn_tag = (
+                        "任意技"
+                        if self._script and len(self._script.trigger_buttons) > 2
+                        else ("/".join(self._script.trigger_buttons) if self._script else "RT")
+                    )
+                    verb = (
+                        "按住"
+                        if self._script and self._script.trigger_style == "hold"
+                        else "按"
+                    )
+                    self._status_lbl.setText(f"⚔ 待命(等{verb}{btn_tag})")
+                elif self._countdown_sec > 0:
+                    self._status_lbl.setText(f"⏱ 冷卻 {self._countdown_sec:.1f}s")
                 else:
                     self._status_lbl.setText("▶ 執行中")
                 self._play_btn.setText("▶ 播放")
@@ -755,11 +796,19 @@ class MacroSlotCard(QFrame):
     def _on_countdown(self, remaining_sec: float) -> None:
         self._countdown_sec = remaining_sec
         if self.is_running and remaining_sec > 0:
-            self._status_lbl.setText(f"⏱ 倒數 {remaining_sec:.1f}s")
+            self._status_lbl.setText(f"⏱ 冷卻 {remaining_sec:.1f}s")
             self._notify()
+
+    def _on_armed(self, armed: bool) -> None:
+        self._armed_waiting = bool(armed)
+        if armed:
+            self._countdown_sec = 0.0
+        self._refresh_ui()
+        self._notify()
 
     def _on_finished(self) -> None:
         self._countdown_sec = 0.0
+        self._armed_waiting = False
         self._on_macro_cycle_end(self.owner_id, {0, 1})
         play_macro_off()
         self._progress.setValue(100)
@@ -808,45 +857,67 @@ class MacroTimelineEditor(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
 
-        # 1. 頂部腳本屬性 + 觸發模式 + 讀寫 JSON
+        # 1. 頂部腳本屬性 + 觸發模式 + 讀寫 JSON（雙列防擠壓）
         meta = make_card("true")
-        ml = QHBoxLayout(meta)
-        ml.setContentsMargins(12, 8, 12, 8)
-        ml.setSpacing(8)
+        meta_col = QVBoxLayout(meta)
+        meta_col.setContentsMargins(12, 8, 12, 8)
+        meta_col.setSpacing(6)
 
-        ml.addWidget(make_label("名稱：", "muted"))
+        m_row1 = QHBoxLayout()
+        m_row1.setSpacing(8)
+        m_row1.addWidget(make_label("名稱：", "muted"))
         self._name_edit = QLineEdit("新雙人協同巨集")
-        ml.addWidget(self._name_edit, 1)
-
-        ml.addWidget(make_label("模式：", "muted"))
-        self._mode_combo = QComboBox()
-        for k in VALID_TRIGGER_MODES:
-            self._mode_combo.addItem(TRIGGER_MODE_LABELS[k], k)
-        self._mode_combo.currentIndexChanged.connect(self._sync_mode_fields)
-        ml.addWidget(self._mode_combo)
-
-        ml.addWidget(make_label("間隔(s)：", "muted"))
-        self._interval_spin = QDoubleSpinBox()
-        self._interval_spin.setRange(1.0, 600.0)
-        self._interval_spin.setSingleStep(1.0)
-        self._interval_spin.setValue(55.0)
-        ml.addWidget(self._interval_spin)
-
-        ml.addWidget(make_label("預設軌：", "muted"))
-        self._default_target_combo = QComboBox()
-        for k in VALID_TARGETS:
-            self._default_target_combo.addItem(TARGET_LABELS[k], k)
-        self._default_target_combo.currentIndexChanged.connect(self._rebuild_views)
-        ml.addWidget(self._default_target_combo)
+        m_row1.addWidget(self._name_edit, 1)
 
         open_btn = QPushButton("開啟")
         open_btn.clicked.connect(self._load_json)
-        ml.addWidget(open_btn)
+        m_row1.addWidget(open_btn)
+
+        tpl_btn = QPushButton("⚡ 載入範本")
+        set_button_variant(tpl_btn, "ghost")
+        tpl_menu = QMenu(tpl_btn)
+        tpl_menu.addAction("副手 55 秒定時 Buff（週期定時）", lambda: self.apply_template("companion_buff_55s"))
+        tpl_menu.addAction("主控按住 RT 副手自動補詛咒（每 8 秒）", lambda: self.apply_template("combat_hold_curse"))
+        tpl_menu.addAction("雙人同步開大爆發（P1 + P2 並行）", lambda: self.apply_template("dual_burst"))
+        tpl_menu.addAction("按住連發撿物／互動（A 鍵連點）", lambda: self.apply_template("hold_loot_a"))
+        tpl_btn.setMenu(tpl_menu)
+        m_row1.addWidget(tpl_btn)
 
         save_btn = QPushButton("💾 儲存")
         set_button_variant(save_btn, "gold")
         save_btn.clicked.connect(self._save_json)
-        ml.addWidget(save_btn)
+        m_row1.addWidget(save_btn)
+        meta_col.addLayout(m_row1)
+
+        m_row2 = QHBoxLayout()
+        m_row2.setSpacing(8)
+        m_row2.addWidget(make_label("模式：", "muted"))
+        self._mode_combo = QComboBox()
+        for k in VALID_TRIGGER_MODES:
+            self._mode_combo.addItem(TRIGGER_MODE_LABELS[k], k)
+        self._mode_combo.currentIndexChanged.connect(self._sync_mode_fields)
+        m_row2.addWidget(self._mode_combo)
+
+        m_row2.addWidget(make_label("冷卻(s)：", "muted"))
+        self._interval_spin = QDoubleSpinBox()
+        self._interval_spin.setRange(0.0, 600.0)
+        self._interval_spin.setSingleStep(1.0)
+        self._interval_spin.setValue(55.0)
+        m_row2.addWidget(self._interval_spin)
+
+        m_row2.addWidget(make_label("觸發鍵：", "muted"))
+        self._trig_btn_combo = QComboBox()
+        for btns, style, label in ACTIVE_TRIGGER_CHOICES:
+            self._trig_btn_combo.addItem(label, (list(btns), style))
+        m_row2.addWidget(self._trig_btn_combo)
+
+        m_row2.addWidget(make_label("預設軌：", "muted"))
+        self._default_target_combo = QComboBox()
+        for k in VALID_TARGETS:
+            self._default_target_combo.addItem(TARGET_LABELS[k], k)
+        self._default_target_combo.currentIndexChanged.connect(self._rebuild_views)
+        m_row2.addWidget(self._default_target_combo, 1)
+        meta_col.addLayout(m_row2)
         root.addWidget(meta)
 
         # 2. 實體手把即時錄製列（支援分軌疊錄 P1 / P2！）
@@ -963,7 +1034,82 @@ class MacroTimelineEditor(QWidget):
         self._sync_add_fields()
 
     def _sync_mode_fields(self) -> None:
-        self._interval_spin.setEnabled(self._mode_combo.currentData() == "interval")
+        mode = self._mode_combo.currentData()
+        self._interval_spin.setEnabled(mode in ("interval", "on_active_input"))
+        self._trig_btn_combo.setEnabled(mode == "on_active_input")
+
+    def apply_template(self, template_id: str) -> None:
+        """一鍵套用內建 POE2 雙人實戰巨集範本至雙軌時間軸編輯器。"""
+        presets: dict[str, dict] = {
+            "companion_buff_55s": {
+                "name": "副手 55 秒定時 Buff",
+                "target": "companion",
+                "mode": "interval",
+                "interval": 55.0,
+                "trig": (["RT"], "hold"),
+                "actions": [
+                    MacroAction("button_press", button="Y", target="companion", start_ms=0, duration_ms=100),
+                    MacroAction("button_press", button="RB", target="companion", start_ms=220, duration_ms=100),
+                ],
+            },
+            "combat_hold_curse": {
+                "name": "主控開打副手補詛咒 (8s)",
+                "target": "companion",
+                "mode": "on_active_input",
+                "interval": 8.0,
+                "trig": (["RT"], "hold"),
+                "actions": [
+                    MacroAction("button_press", button="LT", target="companion", start_ms=0, duration_ms=260),
+                    MacroAction("button_press", button="X", target="companion", start_ms=60, duration_ms=120),
+                ],
+            },
+            "dual_burst": {
+                "name": "雙人同步爆發連招 (P1+P2)",
+                "target": "p1",
+                "mode": "once",
+                "interval": 0.0,
+                "trig": (["RT"], "press"),
+                "actions": [
+                    MacroAction("button_press", button="LT", target="p1", start_ms=0, duration_ms=360),
+                    MacroAction("button_press", button="X", target="p1", start_ms=80, duration_ms=120),
+                    MacroAction("button_press", button="Y", target="p2", start_ms=100, duration_ms=150),
+                    MacroAction("button_press", button="RB", target="p2", start_ms=280, duration_ms=120),
+                    MacroAction("button_press", button="A", target="both", start_ms=440, duration_ms=140),
+                ],
+            },
+            "hold_loot_a": {
+                "name": "按住連發撿物 (A)",
+                "target": "active",
+                "mode": "hold",
+                "interval": 0.0,
+                "trig": (["RT"], "press"),
+                "actions": [
+                    MacroAction("button_press", button="A", target="active", start_ms=0, duration_ms=55),
+                    MacroAction("wait", target="active", start_ms=55, duration_ms=65),
+                ],
+            },
+        }
+        tpl = presets.get(template_id)
+        if not tpl:
+            return
+        self._current_path = None
+        self._name_edit.setText(tpl["name"])
+        for i in range(self._default_target_combo.count()):
+            if self._default_target_combo.itemData(i) == tpl["target"]:
+                self._default_target_combo.setCurrentIndex(i)
+                break
+        for i in range(self._mode_combo.count()):
+            if self._mode_combo.itemData(i) == tpl["mode"]:
+                self._mode_combo.setCurrentIndex(i)
+                break
+        self._interval_spin.setValue(float(tpl["interval"]))
+        for i in range(self._trig_btn_combo.count()):
+            if self._trig_btn_combo.itemData(i) == tpl["trig"]:
+                self._trig_btn_combo.setCurrentIndex(i)
+                break
+        self._sync_mode_fields()
+        self._actions = list(tpl["actions"])
+        self._rebuild_views()
 
     def _sync_add_fields(self) -> None:
         t = str(self._type_combo.currentData())
@@ -1164,7 +1310,18 @@ class MacroTimelineEditor(QWidget):
             for i in range(self._mode_combo.count()):
                 if self._mode_combo.itemData(i) == mode:
                     self._mode_combo.setCurrentIndex(i)
-            self._interval_spin.setValue(max(1.0, float(data.get("interval_sec", 55.0))))
+            self._interval_spin.setValue(max(0.0, float(data.get("interval_sec", 55.0))))
+            raw_tb = data.get("trigger_buttons")
+            raw_style = str(data.get("trigger_style") or "press").strip().lower()
+            norm_style = "hold" if raw_style == "hold" else "press"
+            if isinstance(raw_tb, list) and raw_tb:
+                norm_tb = [str(b) for b in raw_tb]
+                for i in range(self._trig_btn_combo.count()):
+                    item_data = self._trig_btn_combo.itemData(i)
+                    if item_data == (norm_tb, norm_style):
+                        self._trig_btn_combo.setCurrentIndex(i)
+                        break
+            self._sync_mode_fields()
 
             raw_acts = [a for a in data.get("actions", []) if isinstance(a, dict)]
             parsed = [
@@ -1221,13 +1378,22 @@ class MacroTimelineEditor(QWidget):
                 d["value"] = a.value
             serialized.append(d)
 
+        trig_data = self._trig_btn_combo.currentData()
+        trig_btns = list(trig_data[0]) if isinstance(trig_data, tuple) else ["RT"]
+        trig_style = str(trig_data[1]) if isinstance(trig_data, tuple) else "press"
         payload = {
             "name": self._name_edit.text().strip() or "未命名腳本",
             "controller": 1 if def_target == "p2" else 0,
             "target": def_target,
             "loop": mode == "toggle_loop",
             "trigger_mode": mode,
-            "interval_sec": float(self._interval_spin.value()) if mode == "interval" else 0.0,
+            "interval_sec": (
+                float(self._interval_spin.value())
+                if mode in ("interval", "on_active_input")
+                else 0.0
+            ),
+            "trigger_buttons": trig_btns if mode == "on_active_input" else ["RT"],
+            "trigger_style": trig_style if mode == "on_active_input" else "press",
             "actions": serialized,
         }
         try:
@@ -1322,8 +1488,16 @@ class MacroCenterPage(QWidget):
             on_capture_start=on_capture_start,
             on_capture_end=on_capture_end,
         )
+        self.row_companion_interact = GlobalHotkeyRow(
+            "副手單鍵互動 (A)：",
+            dispatcher=dispatcher,
+            on_changed=lambda v: on_global_hotkey_changed("companion_interact", v),
+            on_capture_start=on_capture_start,
+            on_capture_end=on_capture_end,
+        )
         hkl.addWidget(self.row_global_stop)
         hkl.addWidget(self.row_phys_route)
+        hkl.addWidget(self.row_companion_interact)
         spl.addWidget(hk_card)
 
         bar = QHBoxLayout()
@@ -1338,6 +1512,7 @@ class MacroCenterPage(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body = QWidget()
         self.slots_layout = QVBoxLayout(body)
         self.slots_layout.setContentsMargins(0, 0, 4, 0)

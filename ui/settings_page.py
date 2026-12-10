@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -39,10 +40,14 @@ class SettingsPage(QWidget):
         on_import_profile: Callable[[], None],
         on_toggle_hud_visible: Callable[[bool], None],
         on_toggle_hud_click_through: Callable[[bool], None],
+        on_toggle_hud_compact: Callable[[bool], None],
         on_reset_hud_pos: Callable[[], None],
+        on_app_settings_changed: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._on_app_settings_changed = on_app_settings_changed
+        self._loading_app_cfg = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
@@ -128,6 +133,11 @@ class SettingsPage(QWidget):
         self.hud_pass_cb.toggled.connect(on_toggle_hud_click_through)
         hl.addWidget(self.hud_pass_cb)
 
+        self.hud_compact_cb = QCheckBox("極簡膠囊模式（僅顯示主控／跟隨／倒數／血盾，幾乎零遮擋）")
+        self.hud_compact_cb.setChecked(False)
+        self.hud_compact_cb.toggled.connect(on_toggle_hud_compact)
+        hl.addWidget(self.hud_compact_cb)
+
         reset_row = QHBoxLayout()
         reset_hud = QPushButton("重設 HUD 至左上角")
         set_button_variant(reset_hud, "ghost")
@@ -141,6 +151,37 @@ class SettingsPage(QWidget):
         top_grid.setColumnStretch(1, 1)
 
         root.addLayout(top_grid)
+
+        # ── 中排：前景視窗保護（Alt+Tab 自動暫停）與系統匣設定 ──
+        guard_card = make_card("true")
+        ggl = QVBoxLayout(guard_card)
+        ggl.setContentsMargins(16, 12, 16, 12)
+        ggl.setSpacing(8)
+        ggl.addWidget(make_label("🪟 前景視窗保護與系統匣常駐", "h2"))
+
+        self.focus_guard_cb = QCheckBox(
+            "僅在 POE2 視窗為前景時運作（Alt+Tab 查市集／PoB 自動暫停跟隨、保命與連動巨集，切回即自動恢復）"
+        )
+        self.focus_guard_cb.toggled.connect(self._emit_app_cfg)
+        ggl.addWidget(self.focus_guard_cb)
+
+        kw_row = QHBoxLayout()
+        kw_row.setSpacing(8)
+        kw_row.addWidget(make_label("遊戲視窗標題關鍵字：", "muted"))
+        self.focus_keyword_edit = QLineEdit("Path of Exile")
+        self.focus_keyword_edit.setMaximumWidth(280)
+        self.focus_keyword_edit.editingFinished.connect(self._emit_app_cfg)
+        kw_row.addWidget(self.focus_keyword_edit)
+        kw_row.addWidget(make_label("（逗號分隔多關鍵字，預設匹配 Path of Exile 2）", "muted"))
+        kw_row.addStretch()
+        ggl.addLayout(kw_row)
+
+        self.tray_min_cb = QCheckBox(
+            "視窗最小化時收至右下角系統匣（不佔工作列，僅保留迷你 HUD 浮在遊戲畫面）"
+        )
+        self.tray_min_cb.toggled.connect(self._emit_app_cfg)
+        ggl.addWidget(self.tray_min_cb)
+        root.addWidget(guard_card)
 
         # ── 快速使用教學與系統依賴 ──
         guide_card = make_card("true")
@@ -171,6 +212,26 @@ class SettingsPage(QWidget):
 
         root.addWidget(guide_card)
         root.addStretch()
+
+    def load_app_settings(self, cfg: dict) -> None:
+        self._loading_app_cfg = True
+        try:
+            self.focus_guard_cb.setChecked(bool(cfg.get("only_when_game_focused", False)))
+            self.focus_keyword_edit.setText(str(cfg.get("game_window_keyword", "Path of Exile")))
+            self.tray_min_cb.setChecked(bool(cfg.get("minimize_to_tray", False)))
+        finally:
+            self._loading_app_cfg = False
+
+    def collect_guard_settings(self) -> dict:
+        return {
+            "only_when_game_focused": self.focus_guard_cb.isChecked(),
+            "game_window_keyword": self.focus_keyword_edit.text().strip() or "Path of Exile",
+            "minimize_to_tray": self.tray_min_cb.isChecked(),
+        }
+
+    def _emit_app_cfg(self) -> None:
+        if not self._loading_app_cfg and self._on_app_settings_changed is not None:
+            self._on_app_settings_changed()
 
     @staticmethod
     def _open_palettes_folder() -> None:

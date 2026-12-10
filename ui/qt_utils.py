@@ -11,8 +11,10 @@ from typing import Callable
 import cv2
 import numpy as np
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QWidget
+
+from core.paths import app_base_dir
 
 
 class MainThreadDispatcher(QObject):
@@ -86,3 +88,31 @@ def make_label(text: str, role: str | None = None) -> QLabel:
 def set_button_variant(btn: QPushButton, variant: str) -> None:
     btn.setProperty("variant", variant)
     repolish(btn)
+
+
+def load_app_icon() -> QIcon:
+    """載入應用程式暗金徽章圖標（優先多解析度 .ico，退回 .png）。"""
+    assets = app_base_dir() / "assets"
+    for name in ("app_icon.ico", "app_icon.png"):
+        p = assets / name
+        if p.is_file():
+            ico = QIcon(str(p))
+            if not ico.isNull():
+                return ico
+    return QIcon()
+
+
+def load_app_icon_pixmap(size: int = 38) -> QPixmap | None:
+    """載入指定邊長之平滑縮放品牌徽章 QPixmap。"""
+    p = app_base_dir() / "assets" / "app_icon.png"
+    if not p.is_file():
+        return None
+    pm = QPixmap(str(p))
+    if pm.isNull():
+        return None
+    return pm.scaled(
+        size,
+        size,
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )

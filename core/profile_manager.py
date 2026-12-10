@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 
 CONFIG_DIR = app_base_dir() / "config"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
+BUILDS_DIR = CONFIG_DIR / "builds"
+ACTIVE_PROFILE_META_PATH = CONFIG_DIR / "active_profile.json"
+DEFAULT_PROFILE_NAME = "預設配置"
 
 CONTROLLER_COUNT = 2
 FOLLOW_SLOT_COUNT = 1
@@ -401,6 +404,9 @@ class ProfileManager:
         "follow_hotkey": "f6",
         "minimap_region": {"left": 1548, "top": 5, "width": 362, "height": 275},
         "minimap_palette": "vanilla",
+        "follow_stance": "tight",              # tight（緊貼光環）| safe_behind（後方安全站位）
+        "stance_offset_px": 180.0,             # 後方安全站位偏移距離（1080p 螢幕等效 px）
+        "auto_pause_on_menu": False,           # 開啟全螢幕介面（倉庫／天賦／輿圖）自動暫停跟隨
     }
 
     # slot 1 預設：P1 跟隨 P2、controller=0（虛擬手把 1）、follow_hotkey="f11"
@@ -453,6 +459,183 @@ class ProfileManager:
         self.data[key] = settings
         if persist:
             self.save()
+
+    # ── 副手智慧保命監控設定（1080p 球體像素監控）─────────────────────────
+
+    _SURVIVAL_DEFAULTS: dict = {
+        "auto_start": False,
+        "target_mode": "companion",       # companion | p1 | p2 | both
+        "monitor_mode": "life",           # life | es | life_or_es
+        "life_threshold_pct": 55.0,
+        "es_threshold_pct": 45.0,
+        "flask_button": "D-PAD LEFT",
+        "flask_cooldown_sec": 3.5,
+        "confirm_frames": 2,
+        "mana_enabled": False,
+        "mana_threshold_pct": 30.0,
+        "mana_button": "D-PAD RIGHT",
+        "mana_cooldown_sec": 4.0,
+        "update_fps": 6.0,
+    }
+
+    def get_survival_settings(self) -> dict:
+        saved = self.data.setdefault("survival_settings", {})
+        for k, v in self._SURVIVAL_DEFAULTS.items():
+            saved.setdefault(k, v)
+        return saved
+
+    def set_survival_settings(self, settings: dict, *, persist: bool = True) -> None:
+        self.data["survival_settings"] = settings
+        if persist:
+            self.save()
+
+    # ── 迷你 HUD 與副手互動設定 ───────────────────────────────────────────
+
+    _HUD_DEFAULTS: dict = {
+        "visible": True,
+        "click_through": False,
+        "compact": False,
+        "x": 28,
+        "y": 22,
+    }
+
+    def get_hud_settings(self) -> dict:
+        saved = self.data.setdefault("hud_settings", {})
+        for k, v in self._HUD_DEFAULTS.items():
+            saved.setdefault(k, v)
+        return saved
+
+    def set_hud_settings(self, settings: dict, *, persist: bool = True) -> None:
+        self.data["hud_settings"] = settings
+        if persist:
+            self.save()
+
+    # ── 系統保護、系統匣與雙人同步閃避設定 ─────────────────────────────────
+
+    _APP_DEFAULTS: dict = {
+        "only_when_game_focused": False,
+        "game_window_keyword": "Path of Exile",
+        "minimize_to_tray": False,
+        "coop_dodge_enabled": False,
+        "coop_dodge_trigger_button": "B",
+        "coop_dodge_companion_button": "B",
+        "coop_dodge_delay_ms": 40,
+        "coop_dodge_cooldown_sec": 0.8,
+    }
+
+    def get_app_settings(self) -> dict:
+        saved = self.data.setdefault("app_settings", {})
+        for k, v in self._APP_DEFAULTS.items():
+            saved.setdefault(k, v)
+        return saved
+
+    def set_app_settings(self, settings: dict, *, persist: bool = True) -> None:
+        self.data["app_settings"] = settings
+        if persist:
+            self.save()
+
+    # ── 多流派設定檔管理（config/builds/*.json）────────────────────────────
+
+    @staticmethod
+    def _sanitize_profile_name(name: str) -> str:
+        bad = '<>:"/\\|?*'
+        clean = "".join("_" if c in bad else c for c in (name or "").strip()).strip(". ")
+        return clean[:40]
+
+    def builds_dir(self) -> Path:
+        return self.path.parent / "builds" if self.path.parent.name != "builds" else self.path.parent
+
+    def default_profile_path(self) -> Path:
+        if self.path.parent.name == "builds":
+            return self.path.parent.parent / "profiles.json"
+        return self.path
+
+    def active_meta_path(self) -> Path:
+        return self.default_profile_path().parent / "active_profile.json"
+
+    def current_profile_name(self) -> str:
+        if self.path.resolve() == self.default_profile_path().resolve():
+            return DEFAULT_PROFILE_NAME
+        return self.path.stem
+
+    def list_named_profiles(self) -> list[tuple[str, Path]]:
+        """列出預設配置與所有 config/builds/*.json 流派設定檔。"""
+        base = self.default_profile_path()
+        out: list[tuple[str, Path]] = [(DEFAULT_PROFILE_NAME, base)]
+        bdir = self.builds_dir()
+        if bdir.is_dir():
+            for p in sorted(bdir.glob("*.json"), key=lambda x: x.stem.lower()):
+                out.append((p.stem, p))
+        return out
+
+    def restore_last_active_profile(self) -> None:
+        """啟動時若上次選擇了自訂流派設定檔且檔案存在，自動切換至該檔。"""
+        meta = self.active_meta_path()
+        if not meta.is_file():
+            return
+        try:
+            raw = json.loads(meta.read_text(encoding="utf-8"))
+            name = str(raw.get("active_name", "")).strip()
+            if not name or name == DEFAULT_PROFILE_NAME:
+                return
+            cand = self.builds_dir() / f"{name}.json"
+            if cand.is_file():
+                self.path = cand
+                self._data = None
+        except Exception:
+            return
+
+    def _write_active_meta(self, name: str) -> None:
+        meta = self.active_meta_path()
+        try:
+            meta.parent.mkdir(parents=True, exist_ok=True)
+            meta.write_text(
+                json.dumps({"active_name": name}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def switch_profile(self, target_path: Path) -> dict:
+        """儲存目前配置並切換讀取指定的流派設定檔。"""
+        if self._data is not None:
+            self.save()
+        self.path = Path(target_path)
+        self._data = None
+        loaded = self.load()
+        self._write_active_meta(self.current_profile_name())
+        return loaded
+
+    def create_profile_from_current(self, name: str) -> Path:
+        """以目前設定為基底建立新的流派設定檔並立即切換過去。"""
+        safe = self._sanitize_profile_name(name)
+        if not safe or safe == DEFAULT_PROFILE_NAME:
+            raise ValueError("請輸入有效的流派名稱（不可為空或與預設名稱重複）。")
+        bdir = self.builds_dir()
+        bdir.mkdir(parents=True, exist_ok=True)
+        dst = bdir / f"{safe}.json"
+        if dst.exists():
+            raise FileExistsError(f"流派設定檔「{safe}」已存在。")
+        snapshot = _deep_copy(self.data)
+        dst.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.path = dst
+        self._data = snapshot
+        self._write_active_meta(safe)
+        return dst
+
+    def delete_named_profile(self, target_path: Path) -> None:
+        """刪除自訂流派設定檔（不可刪除預設配置），若為目前使用中則自動切回預設。"""
+        default_p = self.default_profile_path().resolve()
+        target_p = Path(target_path).resolve()
+        if target_p == default_p:
+            raise ValueError("預設配置不可刪除。")
+        if self.path.resolve() == target_p:
+            self.path = self.default_profile_path()
+            self._data = None
+            self.load()
+            self._write_active_meta(DEFAULT_PROFILE_NAME)
+        if target_p.is_file():
+            target_p.unlink()
 
     def _validate_and_repair(self) -> None:
         """

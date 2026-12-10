@@ -39,6 +39,7 @@ _MODE_SHORT: dict[str, str] = {
     "toggle_loop": "循環",
     "hold": "按住",
     "interval": "定時",
+    "on_active_input": "⚔ 連動",
 }
 
 
@@ -53,7 +54,9 @@ class DashboardPage(QWidget):
         on_stop_all: Callable[[], None],
         on_toggle_follow: Callable[[], None],
         on_toggle_macro: Callable[[int], None],
+        on_toggle_survival: Callable[[], None] | None = None,
         on_open_remarks: Callable[[], None] | None = None,
+        on_reset_stats: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -87,11 +90,19 @@ class DashboardPage(QWidget):
         hdr.addLayout(title_col)
         hdr.addStretch()
 
-        self._route_btn = QPushButton("⇄ 切換主控：P1 → P2")
+        self._route_btn = QPushButton("⇄ 主控 P1")
         self._route_btn.clicked.connect(on_toggle_active_player)
         hdr.addWidget(self._route_btn)
 
-        stop_btn = QPushButton("⏹ 停止所有巨集")
+        self._survival_btn = QPushButton("🛡 保命 OFF")
+        self._survival_btn.setEnabled(False)
+        if on_toggle_survival is not None:
+            self._survival_btn.clicked.connect(on_toggle_survival)
+        else:
+            self._survival_btn.clicked.connect(lambda: self._on_navigate("survival"))
+        hdr.addWidget(self._survival_btn)
+
+        stop_btn = QPushButton("⏹ 急停巨集")
         set_button_variant(stop_btn, "danger")
         stop_btn.clicked.connect(on_stop_all)
         hdr.addWidget(stop_btn)
@@ -226,6 +237,29 @@ class DashboardPage(QWidget):
         bot.setColumnStretch(0, 6)
         bot.setColumnStretch(1, 5)
         root.addLayout(bot)
+
+        # ── 底部精簡條：本次實戰統計 + 前景保護狀態 ──
+        stat_card = make_card("true")
+        stl = QHBoxLayout(stat_card)
+        stl.setContentsMargins(14, 9, 14, 9)
+        stl.setSpacing(10)
+        stl.addWidget(make_label("📊 實戰統計", "gold"))
+        self._stats_summary_lbl = make_label(
+            "⏱ 00:00 · 🧭 — · 🔓 脫困 0 · 🧪 保命 0 · 🤸 同步閃避 0 · 🎬 巨集 0",
+            "mono",
+        )
+        stl.addWidget(self._stats_summary_lbl, 1)
+
+        self._focus_badge = make_label("⏸ 非遊戲視窗（已靜默）", "gold")
+        self._focus_badge.setVisible(False)
+        stl.addWidget(self._focus_badge)
+
+        rst_btn = QPushButton("重置")
+        set_button_variant(rst_btn, "ghost")
+        if on_reset_stats is not None:
+            rst_btn.clicked.connect(on_reset_stats)
+        stl.addWidget(rst_btn)
+        root.addWidget(stat_card)
         root.addStretch()
 
     def _build_player_card(
@@ -284,10 +318,10 @@ class DashboardPage(QWidget):
         self._route_btn.setEnabled(sim_running)
         hk_part = f" [{route_hotkey_text}]" if route_hotkey_text else ""
         if active_player == 1:
-            self._route_btn.setText(f"⇄ 目前主控 P2 → 切回 P1{hk_part}")
+            self._route_btn.setText(f"⇄ 主控 P2{hk_part}")
             set_button_variant(self._route_btn, "gold")
         else:
-            self._route_btn.setText(f"⇄ 目前主控 P1 → 切至 P2{hk_part}")
+            self._route_btn.setText(f"⇄ 主控 P1{hk_part}")
             set_button_variant(self._route_btn, "")
 
     def update_follow_card(
@@ -324,6 +358,29 @@ class DashboardPage(QWidget):
         else:
             self._follow_btn.setText("▶ 開始跟隨")
             set_button_variant(self._follow_btn, "success")
+
+    def update_survival_status(
+        self,
+        *,
+        sim_running: bool,
+        monitoring: bool,
+        summary_text: str,
+        alert_active: bool,
+    ) -> None:
+        self._survival_btn.setEnabled(sim_running)
+        if not monitoring:
+            self._survival_btn.setText("🛡 保命：OFF")
+            set_button_variant(self._survival_btn, "")
+        elif alert_active:
+            self._survival_btn.setText(summary_text or "🛡 血量過低！")
+            set_button_variant(self._survival_btn, "danger")
+        else:
+            self._survival_btn.setText(summary_text or "🛡 保命：ON")
+            set_button_variant(self._survival_btn, "success")
+
+    def update_session_stats(self, text: str, *, focus_paused: bool = False) -> None:
+        self._stats_summary_lbl.setText(text)
+        self._focus_badge.setVisible(bool(focus_paused))
 
     def update_macro_summary(
         self,
@@ -362,7 +419,9 @@ class DashboardPage(QWidget):
 
             cd = float(item.get("countdown", 0.0))
             mode = str(item.get("mode", "once"))
-            if item["running"] and cd > 0.0:
+            if item["running"] and item.get("armed"):
+                rl.addWidget(make_label("⚔ 待命中", "gold"))
+            elif item["running"] and cd > 0.0:
                 rl.addWidget(make_label(f"⏱ {cd:.0f}s", "gold"))
             else:
                 rl.addWidget(make_label(_MODE_SHORT.get(mode, mode), "muted"))

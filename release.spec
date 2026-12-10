@@ -50,6 +50,7 @@ block_cipher = None
 
 datas = [
     *_sample_macro_datas(),
+    (str(ROOT / "assets"), "assets"),
     (str(ROOT / "presets"), "presets"),
     (str(ROOT / "vision" / "templates"), "vision/templates"),
     *_vgamepad_win_datas(),
@@ -108,6 +109,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="Auto_POE2",
+    icon=str(ROOT / "assets" / "app_icon.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

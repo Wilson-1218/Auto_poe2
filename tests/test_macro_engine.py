@@ -300,3 +300,102 @@ def test_legacy_sequential_json_still_runs_sequentially(tmp_path: Path) -> None:
 
     assert [c for c, _ in mgr.press_calls] == [1, 1]
     assert len(mgr.release_calls) == 2
+
+
+def test_on_active_input_waits_fires_on_matching_key_and_cools_down(tmp_path: Path) -> None:
+    import time
+
+    mgr = _FakeManager()
+    eng = MacroEngine(mgr, get_active_player=lambda: 0)  # type: ignore[arg-type]
+    script = {
+        "name": "combat buff",
+        "target": "companion",
+        "trigger_mode": "on_active_input",
+        "interval_sec": 0.12,
+        "trigger_buttons": ["RT"],
+        "actions": [
+            {"type": "button_press", "button": "Y", "start_ms": 0, "duration_ms": 10},
+        ],
+    }
+    p = tmp_path / "combat.json"
+    p.write_text(json.dumps(script), encoding="utf-8")
+    loaded = eng.load_script(str(p))
+    assert loaded.trigger_mode == "on_active_input"
+    assert loaded.trigger_buttons == ["RT"]
+
+    armed_events: list[bool] = []
+    eng.on_armed = lambda a: armed_events.append(a)
+    eng.start()
+    time.sleep(0.05)
+
+    # 待命期間未按 RT 不應自動施放；按非指定鍵 X 也不觸發
+    assert eng.is_armed_waiting is True
+    eng.notify_active_input("X")
+    time.sleep(0.04)
+    assert len(mgr.press_calls) == 0
+
+    # 主控按下 RT -> 立刻觸發副手 (controller 1) 按 Y
+    eng.notify_active_input("RT")
+    time.sleep(0.05)
+    assert len(mgr.press_calls) == 1
+    assert mgr.press_calls[0][0] == 1
+
+    # 冷卻期間再按 RT 不應重複施放
+    eng.notify_active_input("RT")
+    time.sleep(0.03)
+    assert len(mgr.press_calls) == 1
+
+    # 冷卻結束後回到待命（仍不盲目施放，直到主控再次按 RT）
+    time.sleep(0.12)
+    assert eng.is_armed_waiting is True
+    assert len(mgr.press_calls) == 1
+    eng.notify_active_input("RT")
+    time.sleep(0.05)
+    assert len(mgr.press_calls) == 2
+
+    eng.stop()
+    assert True in armed_events
+
+
+def test_on_active_input_hold_style_retriggers_while_held_and_stops_on_release(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    mgr = _FakeManager()
+    eng = MacroEngine(mgr, get_active_player=lambda: 0)  # type: ignore[arg-type]
+    script = {
+        "name": "hold combat buff",
+        "target": "companion",
+        "trigger_mode": "on_active_input",
+        "interval_sec": 0.08,
+        "trigger_buttons": ["RT"],
+        "trigger_style": "hold",
+        "actions": [
+            {"type": "button_press", "button": "Y", "start_ms": 0, "duration_ms": 10},
+        ],
+    }
+    p = tmp_path / "combat_hold.json"
+    p.write_text(json.dumps(script), encoding="utf-8")
+    loaded = eng.load_script(str(p))
+    assert loaded.trigger_style == "hold"
+
+    eng.start()
+    time.sleep(0.04)
+    assert len(mgr.press_calls) == 0
+
+    # 按住 RT 不放：應先觸發第 1 次，冷卻 0.08s 結束後因仍按住自動續放第 2 次
+    eng.notify_active_input("RT", pressed=True)
+    time.sleep(0.22)
+    count_while_held = len(mgr.press_calls)
+    assert count_while_held >= 2
+
+    # 放開 RT：冷卻結束後回到待命，不再觸發
+    eng.notify_active_input("RT", pressed=False)
+    time.sleep(0.16)
+    count_after_release = len(mgr.press_calls)
+    time.sleep(0.14)
+    assert len(mgr.press_calls) == count_after_release
+    assert eng.is_armed_waiting is True
+
+    eng.stop()
