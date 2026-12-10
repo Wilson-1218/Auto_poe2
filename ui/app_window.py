@@ -80,6 +80,7 @@ from core.profile_manager import (
 )
 from core.session_stats import SessionStats
 from ui.controller_page import ControllerPage
+from ui.craft_page import CraftPage
 from ui.dashboard_page import DashboardPage
 from ui.follow_page import FollowPage
 from ui.macro_page import MacroCenterPage, MacroSlotCard
@@ -99,6 +100,7 @@ from ui.settings_page import SettingsPage
 from ui.simulation_lifecycle import create_shared_follow_vision
 from ui.survival_page import SurvivalPage
 from ui.vigem_install_dialog import VigemInstallDialog
+from ui.waystone_page import WaystonePage
 from vision.shared_follow_vision import SharedFollowVision
 
 logger = logging.getLogger(__name__)
@@ -290,6 +292,17 @@ class AppWindow(QMainWindow):
         self._ritual_page = RitualPage(
             profile_manager=self._profiles,
             dispatcher=self._dispatcher,
+            on_hotkey_changed=self._sync_all_status_views,
+        )
+        self._craft_page = CraftPage(
+            profile_manager=self._profiles,
+            dispatcher=self._dispatcher,
+            on_hotkey_changed=self._sync_all_status_views,
+        )
+        self._waystone_page = WaystonePage(
+            profile_manager=self._profiles,
+            dispatcher=self._dispatcher,
+            on_hotkey_changed=self._sync_all_status_views,
         )
         self._settings_page = SettingsPage(
             on_save_all=self._save_all_profile_settings,
@@ -309,6 +322,8 @@ class AppWindow(QMainWindow):
             ("survival", self._survival_page),
             ("macros", self._macro_page),
             ("ritual", self._ritual_page),
+            ("craft", self._craft_page),
+            ("waystone", self._waystone_page),
             ("controllers", self._controller_page),
             ("settings", self._settings_page),
         ]:
@@ -422,6 +437,8 @@ class AppWindow(QMainWindow):
             ("survival", "🛡  智慧保命"),
             ("macros", "🎬  巨集中心 v2"),
             ("ritual", "🕯  祭祀選貨 Beta"),
+            ("craft", "🔨  半自動做裝 Beta"),
+            ("waystone", "🗺  換界石分類 Beta"),
             ("controllers", "🎮  控制器映射"),
             ("settings", "⚙  設定與教學"),
         ]
@@ -990,6 +1007,8 @@ class AppWindow(QMainWindow):
 
     def _stop_all_macros(self) -> None:
         self._ritual_page.stop_bot()
+        self._craft_page.stop_bot()
+        self._waystone_page.stop_bot()
         any_running = any(s.is_running for s in self._macro_slots)
         for slot in self._macro_slots:
             slot.stop(play_sound=False)
@@ -1217,6 +1236,8 @@ class AppWindow(QMainWindow):
         self._follow_page.slot.reload_ui_from_profile()
         self._survival_page.reload_ui_from_profile()
         self._ritual_page.reload_ui_from_profile()
+        self._craft_page.reload_ui_from_profile()
+        self._waystone_page.reload_ui_from_profile()
         saved_hk = self._profiles.get_macro_hotkeys()
         self._global_stop_hotkey = (
             normalize_hotkey_spec(str(saved_hk.get("global_stop", ""))) or None
@@ -1448,6 +1469,11 @@ class AppWindow(QMainWindow):
     def _restart_application(self) -> None:
         """安全停止模擬、儲存設定並重新啟動新執行個體（自動回到目前分頁）。"""
         self._ritual_page.stop_bot()
+        self._ritual_page.shutdown_hotkeys()
+        self._craft_page.stop_bot()
+        self._craft_page.shutdown_hotkeys()
+        self._waystone_page.stop_bot()
+        self._waystone_page.shutdown_hotkeys()
         self._follow_page.slot.flush_pending_save()
         self._survival_page.flush_pending_save()
         self._stop_simulation()
@@ -1678,6 +1704,8 @@ class AppWindow(QMainWindow):
                 ("切換主控 (P1↔P2)", route_hk_disp or "未設定", _rem_for(self._phys_route_hotkey)),
                 ("自動跟隨開關", fslot.hotkey_display, _rem_for(fslot.hotkey_spec)),
                 ("副手互動 (A)", interact_hk_disp or "未設定", _rem_for(self._companion_interact_hotkey)),
+                ("祭祀快速選貨", self._ritual_page.hotkey_display, _rem_for(self._ritual_page.hotkey_spec)),
+                ("半自動做裝", self._craft_page.hotkey_display, _rem_for(self._craft_page.hotkey_spec)),
                 ("全局停止巨集", stop_hk_disp or "未設定", _rem_for(self._global_stop_hotkey)),
             ]
         )
@@ -1711,6 +1739,11 @@ class AppWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._ritual_page.stop_bot()
+        self._ritual_page.shutdown_hotkeys()
+        self._craft_page.stop_bot()
+        self._craft_page.shutdown_hotkeys()
+        self._waystone_page.stop_bot()
+        self._waystone_page.shutdown_hotkeys()
         self._follow_page.slot.flush_pending_save()
         self._survival_page.flush_pending_save()
         self._stop_simulation()

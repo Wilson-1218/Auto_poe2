@@ -30,6 +30,15 @@ def collect_registered_hotkeys(pm: ProfileManager) -> dict[str, str]:
         hk = fs.get("follow_hotkey")
         if hk:
             out[f"follow_{slot}"] = _norm(hk) or ""
+    rit_hk = pm.get_ritual_settings().get("ritual_hotkey")
+    if rit_hk:
+        out["ritual"] = _norm(rit_hk) or ""
+    craft_hk = pm.get_craft_settings().get("craft_hotkey")
+    if craft_hk:
+        out["craft"] = _norm(craft_hk) or ""
+    ws_hk = pm.get_waystone_settings().get("waystone_hotkey")
+    if ws_hk:
+        out["waystone"] = _norm(ws_hk) or ""
     return out
 
 

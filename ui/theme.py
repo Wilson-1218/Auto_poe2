@@ -61,11 +61,51 @@ TEAL = "#2DD4BF"
 
 APP_STYLESHEET = (
     """
-QMainWindow, QDialog {
+QMainWindow, QDialog, QMessageBox {
     background-color: #0D0F13;
     color: #E8ECF4;
     font-family: "Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI", sans-serif;
     font-size: 13px;
+}
+
+QMenu {
+    background-color: #161A22;
+    color: #E8ECF4;
+    border: 1px solid #343D4F;
+    border-radius: 8px;
+    padding: 5px;
+}
+
+QMenu::item {
+    background-color: transparent;
+    color: #E8ECF4;
+    padding: 7px 18px 7px 14px;
+    border-radius: 5px;
+    font-size: 13px;
+}
+
+QMenu::item:selected {
+    background-color: rgba(216, 169, 86, 55);
+    color: #F3D18E;
+}
+
+QMenu::item:disabled {
+    color: #5E687D;
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: #262E3E;
+    margin: 5px 8px;
+}
+
+QToolTip {
+    background-color: #161A22;
+    color: #E8ECF4;
+    border: 1px solid #D8A956;
+    border-radius: 5px;
+    padding: 5px 8px;
+    font-size: 12px;
 }
 
 QWidget {
@@ -187,7 +227,7 @@ QPushButton[nav="true"] {
     border: none;
     border-left: 3px solid transparent;
     border-radius: 6px;
-    padding: 10px 14px;
+    padding: 8px 14px;
     text-align: left;
     font-size: 13px;
     font-weight: 600;

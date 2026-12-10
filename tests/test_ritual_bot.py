@@ -332,3 +332,19 @@ def test_is_reroll_and_defer_mode_on_real_screenshots() -> None:
     assert is_reroll_button_available(img4, RITUAL_REROLL_BTN_1080) is False
     assert is_defer_mode_active(img1, RITUAL_DEFER_BTN_1080) is False
     assert is_defer_mode_active(img4, RITUAL_DEFER_BTN_1080) is True
+
+
+def test_ritual_hotkey_default_and_conflict_detection(tmp_path: Path) -> None:
+    from core.hotkey_validator import find_hotkey_conflicts
+    from core.profile_manager import ProfileManager
+
+    pm = ProfileManager(path=tmp_path / "profiles.json")
+    pm.load()
+    assert pm.get_ritual_settings()["ritual_hotkey"] == "f7"
+    # 預設 F7 不應與 F6 / F9 / F12 衝突
+    assert not any("ritual" in (a, b) for a, b, _ in find_hotkey_conflicts(pm))
+
+    # 故意設成與跟隨相同的 f6 → 應偵測衝突
+    pm.set_ritual_settings({**pm.get_ritual_settings(), "ritual_hotkey": "f6"})
+    conflicts = find_hotkey_conflicts(pm)
+    assert any({"ritual", "follow_0"} == {a, b} for a, b, _ in conflicts)

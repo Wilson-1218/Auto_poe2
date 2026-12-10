@@ -82,6 +82,8 @@ class RitualBotConfig:
     tribute_to_king_at_end: bool = True      # 全部結束後自動點擊下方「向王上貢」把剩餘貢禮花完
     include_uniques: bool = True             # 是否納入傳奇裝備
     include_omens_currency: bool = True      # 是否納入預兆與通貨
+    whitelist_names: tuple[str, ...] = ()    # 必選白名單（繁中或英文關鍵字，高於門檻判斷）
+    blacklist_names: tuple[str, ...] = ()    # 必略過黑名單（最高優先排除）
     capture_target: str = "auto"
     game_window_keyword: str = "Path of Exile"
     require_game_focus: bool = True
@@ -218,6 +220,19 @@ def evaluate_ritual_item(
     qty = max(1, int(item.stack_size))
     total_ex = (price.price_exalted * qty) if price is not None else 0.0
     total_div = (price.price_divine * qty) if price is not None else 0.0
+
+    # 2.5 使用者介面內建黑名單／白名單（最高優先權，支援繁中與英文子字串）
+    en_name = price.name_en if price is not None else price_db.translate_to_english(item.name)
+    hay = f"{item.name} {item.base_type} {en_name}".lower()
+    for blk in config.blacklist_names:
+        tok = blk.strip().lower()
+        if tok and tok in hay:
+            return ("skip", f"黑名單略過：{blk.strip()}", price, total_ex, total_div)
+    for wht in config.whitelist_names:
+        tok = wht.strip().lower()
+        if tok and tok in hay:
+            dec = "buy" if (is_final_page or not config.defer_first) else "defer"
+            return (dec, f"白名單必選：{wht.strip()}", price, total_ex, total_div)
 
     # 3. 檢查自訂規則覆寫（白名單強制選取／跳過）
     if custom_rules:

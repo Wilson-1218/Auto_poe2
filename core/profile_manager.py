@@ -496,6 +496,7 @@ class ProfileManager:
     # ── 祭祀快速選貨（Beta · 鍵鼠自動化）設定 ─────────────────────────────
 
     _RITUAL_DEFAULTS: dict = {
+        "ritual_hotkey": "f7",
         "league": "",
         "min_value_exalted": 30.0,
         "max_rerolls": 0,
@@ -505,6 +506,9 @@ class ProfileManager:
         "include_omens_currency": True,
         "include_uniques": True,
         "use_custom_rules": False,
+        "whitelist_text": "",
+        "blacklist_text": "",
+        "auto_refresh_prices": True,
     }
 
     def get_ritual_settings(self) -> dict:
@@ -515,6 +519,62 @@ class ProfileManager:
 
     def set_ritual_settings(self, settings: dict, *, persist: bool = True) -> None:
         self.data["ritual_settings"] = settings
+        if persist:
+            self.save()
+
+    # ── 半自動做裝（Beta · 通貨倉）設定 ───────────────────────────────────
+
+    _CRAFT_DEFAULTS: dict = {
+        "craft_hotkey": "f8",
+        "workflow": "chaos_spam",
+        "primary_orb": "chaos_1",
+        "max_attempts": 10,
+        "dry_run": True,
+        "chaos_when_full": False,
+        "match_all": True,
+        "min_match_count": 1,
+        "conditions": [
+            {"pattern": "%精魂", "min_value": 35.0, "kind": "prefix", "min_tier": None},
+        ],
+        "forbid_text": "",
+    }
+
+    def get_craft_settings(self) -> dict:
+        saved = self.data.setdefault("craft_settings", {})
+        for k, v in self._CRAFT_DEFAULTS.items():
+            saved.setdefault(k, _deep_copy(v) if isinstance(v, (dict, list)) else v)
+        return saved
+
+    def set_craft_settings(self, settings: dict, *, persist: bool = True) -> None:
+        self.data["craft_settings"] = settings
+        if persist:
+            self.save()
+
+    # ── 換界石自動製作與分類（Beta）設定 ──────────────────────────────────
+
+    _WAYSTONE_DEFAULTS: dict = {
+        "waystone_hotkey": "",
+        "mode": "scan_only",
+        "source_grid": "inventory_12x5",
+        "extract_category": "danger",
+        "min_tier": 15,
+        "min_pack_size_pct": 20,
+        "min_rarity_pct": 0,
+        "min_drop_pct": 80,
+        "danger_mods_text": "點燃地面, 更少冷卻時間恢復率, 玩家獲得的藥劑充能, 無法回復, 元素要害, 時間鎖鏈",
+        "craft_exalt_to_6": False,
+        "craft_vaal_safe": False,
+        "max_orbs": 30,
+    }
+
+    def get_waystone_settings(self) -> dict:
+        saved = self.data.setdefault("waystone_settings", {})
+        for k, v in self._WAYSTONE_DEFAULTS.items():
+            saved.setdefault(k, v)
+        return saved
+
+    def set_waystone_settings(self, settings: dict, *, persist: bool = True) -> None:
+        self.data["waystone_settings"] = settings
         if persist:
             self.save()
 

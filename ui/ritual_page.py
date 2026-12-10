@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -43,6 +44,10 @@ from automation.ritual_bot import (
     RitualEvaluatedItem,
     RitualRunReport,
 )
+from core.hotkey_capture import KeyboardCaptureSession
+from core.hotkey_manager import HotkeyManager
+from core.hotkey_spec import format_hotkey_display, normalize_hotkey_spec
+from core.hotkey_validator import find_hotkey_conflicts
 from core.item_parser import ItemRule, load_rules_from_json
 from core.paths import app_base_dir
 from core.poe2_price_db import Poe2PriceDatabase
@@ -79,13 +84,19 @@ class RitualPage(QWidget):
         *,
         profile_manager: ProfileManager,
         dispatcher: MainThreadDispatcher,
+        on_hotkey_changed: Optional[Callable[[], None]] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._profiles = profile_manager
         self._dispatcher = dispatcher
+        self._on_hotkey_changed = on_hotkey_changed
         self._price_db = Poe2PriceDatabase()
         self._price_db.load_cache()
+
+        self._hk_mgr = HotkeyManager()
+        self._hk_session: Optional[KeyboardCaptureSession] = None
+        self._hotkey_str: str = "f7"
 
         self._stop_evt = threading.Event()
         self._bot_thread: Optional[threading.Thread] = None
@@ -98,10 +109,52 @@ class RitualPage(QWidget):
         self._build_ui()
         self.reload_ui_from_profile()
         self._refresh_price_summary()
+        self._maybe_schedule_auto_refresh()
 
     @property
     def is_running(self) -> bool:
         return self._bot_thread is not None and self._bot_thread.is_alive()
+
+    @property
+    def hotkey_spec(self) -> str:
+        return self._hotkey_str
+
+    @property
+    def hotkey_display(self) -> str:
+        return format_hotkey_display(self._hotkey_str) if self._hotkey_str else "未設定"
+
+    def shutdown_hotkeys(self) -> None:
+        """關閉／重啟程式時安全卸除祭祀全域快捷鍵。"""
+        if self._hk_session is not None:
+            self._hk_session.cancel()
+            self._hk_session = None
+        self._hk_mgr.unregister_all()
+
+    def _register_ritual_hotkey(self) -> None:
+        self._hk_mgr.unregister_all()
+        if not self._hotkey_str:
+            return
+        self._hk_mgr.register(
+            self._hotkey_str,
+            lambda: self._dispatcher.post(self._on_ritual_hotkey_triggered),
+        )
+
+    def _on_ritual_hotkey_triggered(self) -> None:
+        """遊戲內按下祭祀快捷鍵：未運行時立刻啟動（免 2 秒切窗倒數），運行中則立即停止。"""
+        if self.is_running or self._countdown_timer.isActive():
+            self.stop_bot()
+            return
+        if not self._price_db.is_loaded:
+            self._set_status("請先點擊「🔄 更新線上物價」載入市價資料庫後再使用快捷鍵。", "#FBBF24")
+            return
+        self._clear_table()
+        self._set_running_ui(True)
+        self._set_status(
+            f"⚡ 已由快捷鍵 [{self.hotkey_display}] 觸發，馬上開始掃描恩賜之物…",
+            "#F3D18E",
+        )
+        # 預留 150ms 讓手指離開快捷鍵再送出 Ctrl+Alt+C
+        self._countdown_timer.start(150)
 
     def stop_bot(self) -> None:
         """立即觸發急停（可由頁面按鈕或全域 F12 呼叫）。"""
@@ -199,6 +252,11 @@ class RitualPage(QWidget):
         self._search_result_lbl = make_label("—", "muted")
         self._search_result_lbl.setWordWrap(True)
         dl.addWidget(self._search_result_lbl)
+
+        self._auto_refresh_cb = QCheckBox("啟動時若物價超過 2 小時自動背景更新")
+        self._auto_refresh_cb.setChecked(True)
+        self._auto_refresh_cb.toggled.connect(lambda _: self._on_ui_changed())
+        dl.addWidget(self._auto_refresh_cb)
         dl.addStretch()
         top_grid.addWidget(db_card, 0, 0)
 
@@ -207,7 +265,30 @@ class RitualPage(QWidget):
         cl = QVBoxLayout(cfg_card)
         cl.setContentsMargins(16, 14, 16, 14)
         cl.setSpacing(10)
-        cl.addWidget(make_label("⚙ 選貨策略與三重安全閥", "h2"))
+        cl.addWidget(make_label("⚙ 選貨策略、快捷鍵與三重安全閥", "h2"))
+
+        hk_row = QHBoxLayout()
+        hk_row.setSpacing(6)
+        hk_row.addWidget(make_label("遊戲內啟動／停止快捷鍵：", "muted"))
+        self._hk_btn = QPushButton("[F7]")
+        self._hk_btn.setMinimumWidth(86)
+        self._hk_btn.clicked.connect(self._start_hk_capture)
+        hk_row.addWidget(self._hk_btn)
+
+        hk_clr = QPushButton("✕")
+        hk_clr.setFixedSize(28, 28)
+        hk_clr.setToolTip("清除快捷鍵")
+        set_button_variant(hk_clr, "icon")
+        hk_clr.clicked.connect(self._clear_hotkey)
+        hk_row.addWidget(hk_clr)
+
+        hk_rst = QPushButton("預設 F7")
+        set_button_variant(hk_rst, "ghost")
+        hk_rst.clicked.connect(self._reset_default_hotkey)
+        hk_row.addWidget(hk_rst)
+        hk_row.addWidget(make_label("（開恩賜之物直接按，免切窗）", "muted"))
+        hk_row.addStretch()
+        cl.addLayout(hk_row)
 
         th_row = QHBoxLayout()
         th_row.setSpacing(8)
@@ -278,6 +359,20 @@ class RitualPage(QWidget):
         cat_row.addStretch()
         cl.addLayout(cat_row)
 
+        wl_row = QHBoxLayout()
+        wl_row.setSpacing(6)
+        wl_row.addWidget(make_label("白名單(必選)：", "muted"))
+        self._whitelist_edit = QLineEdit()
+        self._whitelist_edit.setPlaceholderText("逗號分隔，例：獵首, 抹除之兆, Audience")
+        self._whitelist_edit.editingFinished.connect(self._on_ui_changed)
+        wl_row.addWidget(self._whitelist_edit, 1)
+        wl_row.addWidget(make_label("黑名單：", "muted"))
+        self._blacklist_edit = QLineEdit()
+        self._blacklist_edit.setPlaceholderText("逗號分隔，必略過名稱")
+        self._blacklist_edit.editingFinished.connect(self._on_ui_changed)
+        wl_row.addWidget(self._blacklist_edit, 1)
+        cl.addLayout(wl_row)
+
         safe_hint = make_label(
             "安全機制：執行中切離 POE2、按 F12、或手動晃動滑鼠超過 40px 皆會立即中止。",
             "muted",
@@ -336,6 +431,9 @@ class RitualPage(QWidget):
         self._loading = True
         try:
             cfg = self._profiles.get_ritual_settings()
+            self._hotkey_str = normalize_hotkey_spec(str(cfg.get("ritual_hotkey", "f7"))) or ""
+            self._refresh_hk_ui()
+            self._register_ritual_hotkey()
             self._populate_league_combo(str(cfg.get("league", "")))
             self._min_ex_spin.setValue(float(cfg.get("min_value_exalted", 30.0)))
             self._reroll_spin.setValue(int(cfg.get("max_rerolls", 0)))
@@ -345,6 +443,9 @@ class RitualPage(QWidget):
             self._omen_cb.setChecked(bool(cfg.get("include_omens_currency", True)))
             self._unique_cb.setChecked(bool(cfg.get("include_uniques", True)))
             self._rules_cb.setChecked(bool(cfg.get("use_custom_rules", False)))
+            self._whitelist_edit.setText(str(cfg.get("whitelist_text", "")))
+            self._blacklist_edit.setText(str(cfg.get("blacklist_text", "")))
+            self._auto_refresh_cb.setChecked(bool(cfg.get("auto_refresh_prices", True)))
             self._refresh_div_hint()
         finally:
             self._loading = False
@@ -378,6 +479,7 @@ class RitualPage(QWidget):
             return
         self._profiles.set_ritual_settings(
             {
+                "ritual_hotkey": self._hotkey_str,
                 "league": str(self._league_combo.currentData() or ""),
                 "min_value_exalted": float(self._min_ex_spin.value()),
                 "max_rerolls": int(self._reroll_spin.value()),
@@ -387,9 +489,74 @@ class RitualPage(QWidget):
                 "include_omens_currency": self._omen_cb.isChecked(),
                 "include_uniques": self._unique_cb.isChecked(),
                 "use_custom_rules": self._rules_cb.isChecked(),
+                "whitelist_text": self._whitelist_edit.text().strip(),
+                "blacklist_text": self._blacklist_edit.text().strip(),
+                "auto_refresh_prices": self._auto_refresh_cb.isChecked(),
             },
             persist=True,
         )
+
+    def _maybe_schedule_auto_refresh(self) -> None:
+        """若開啟自動刷新且快取缺失或超過 2 小時，延後 1.5 秒於背景靜默更新物價。"""
+        if not self._auto_refresh_cb.isChecked():
+            return
+        age = time.time() - float(self._price_db.updated_at or 0.0)
+        if (not self._price_db.is_loaded) or age >= 7200.0:
+            QTimer.singleShot(1500, self._start_price_sync)
+
+    # ── 快捷鍵捕獲與設定 ──────────────────────────────────────────────
+
+    def _refresh_hk_ui(self) -> None:
+        txt = f"[{format_hotkey_display(self._hotkey_str)}]" if self._hotkey_str else "點擊設定"
+        self._hk_btn.setText(txt)
+        set_button_variant(self._hk_btn, "")
+
+    def _start_hk_capture(self) -> None:
+        if self._hk_session is not None and self._hk_session.active:
+            return
+        set_button_variant(self._hk_btn, "capture")
+        self._hk_btn.setText("請按任意鍵…")
+        self._hk_session = KeyboardCaptureSession(
+            on_key=self._finalize_hotkey,
+            schedule=self._dispatcher.post,
+        )
+        self._hk_session.start()
+
+    def _clear_hotkey(self) -> None:
+        self._hotkey_str = ""
+        self._refresh_hk_ui()
+        self._register_ritual_hotkey()
+        self._on_ui_changed()
+        if self._on_hotkey_changed is not None:
+            self._on_hotkey_changed()
+
+    def _reset_default_hotkey(self) -> None:
+        self._finalize_hotkey(str(ProfileManager._RITUAL_DEFAULTS["ritual_hotkey"]))
+
+    def _finalize_hotkey(self, spec: str) -> None:
+        norm = normalize_hotkey_spec(spec.strip())
+        if not norm:
+            self._refresh_hk_ui()
+            return
+        self._hotkey_str = norm
+        self._refresh_hk_ui()
+        self._register_ritual_hotkey()
+        self._on_ui_changed()
+        if self._on_hotkey_changed is not None:
+            self._on_hotkey_changed()
+
+        cross = [
+            (a, b, sp)
+            for a, b, sp in find_hotkey_conflicts(self._profiles)
+            if "ritual" in (a, b)
+        ]
+        if cross:
+            others = ", ".join(b if a == "ritual" else a for a, b, _ in cross)
+            QMessageBox.warning(
+                self,
+                "熱鍵衝突提醒",
+                f"祭祀快捷鍵 [{format_hotkey_display(norm)}] 與以下功能重複：{others}",
+            )
 
     # ── 物價同步與快速查價 ────────────────────────────────────────────
 
@@ -484,6 +651,12 @@ class RitualPage(QWidget):
     def _launch_bot_thread(self) -> None:
         self._stop_evt.clear()
         app_cfg = self._profiles.get_app_settings()
+        wl_tokens = tuple(
+            t.strip() for t in self._whitelist_edit.text().replace("，", ",").split(",") if t.strip()
+        )
+        bl_tokens = tuple(
+            t.strip() for t in self._blacklist_edit.text().replace("，", ",").split(",") if t.strip()
+        )
         cfg = RitualBotConfig(
             min_value_exalted=float(self._min_ex_spin.value()),
             defer_first=self._defer_first_cb.isChecked(),
@@ -492,6 +665,8 @@ class RitualPage(QWidget):
             tribute_to_king_at_end=self._tribute_king_cb.isChecked(),
             include_uniques=self._unique_cb.isChecked(),
             include_omens_currency=self._omen_cb.isChecked(),
+            whitelist_names=wl_tokens,
+            blacklist_names=bl_tokens,
             capture_target=str(app_cfg.get("capture_monitor", "auto") or "auto"),
             game_window_keyword=str(
                 app_cfg.get("game_window_keyword", "Path of Exile") or "Path of Exile"

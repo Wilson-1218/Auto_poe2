@@ -477,18 +477,15 @@ CTkFont / tuple 字體可共用；全檔統一模組常數較易維護。
 
 ## 9. 尚未實作 / 未來可擴展方向
 
-### 9.1 新賽季 v3.0 路線圖（滑鼠＋鍵盤自動化，待新賽季物價確定後開發）
+### 9.1 v3.0 鍵鼠自動化套件（Beta 已全數就緒，新賽季開服可直接調規則開跑）
 
-以下三項功能為使用者規劃之下一階段目標，**無須使用 ViGEm 虛擬手把**，統一透過 **滑鼠＋鍵盤操作** 與 **POE2 剪貼簿物品解析（`Ctrl+C` / `Ctrl+Alt+C`）** 實作，並直接複用現有 `core/display_utils.py`（全解析度／POE2 視窗客戶區座標對齊）、`core/foreground_guard.py`（前景視窗保護）與全域 `F12` 急停／手動移動滑鼠即時中止安全閥：
+以下三項鍵鼠自動化功能皆已完成 Beta 實作並通過單元測試（**無須啟動 ViGEm 虛擬手把**，共用 `core/item_parser.py`、`core/grid_layout.py`、`core/mk_automation.py` 三大底層與三重安全閥 `F12`／前景保護／晃動滑鼠中止）：
 
-1. **自動祭祀（Ritual）快速選貨**
-   - 依規則表與新賽季高價物品／通貨價值清單（外置 JSON，未來可選配市價快照），自動掃描祭祀頁面格子，執行自動標記、延後（Defer）或直接兌換高價值道具。
-2. **半自動做裝（Crafting）**
-   - 鎖定目標裝備基底格與通貨位置，依使用者勾選的詞綴條件（支援 `AND` / `OR` 與數值門檻）自動重複點通貨並透過 `Ctrl+C` 解析詞綴，命中目標詞條立即停手並播放提示音。
-3. **換界石（Waystone）自動製作與分類**
-   - 整頁掃描倉庫或背包內換界石，依設定自動上通貨洗詞、避開危險詞綴（如反射／無法回復等），再依階級、詞條品質與用途自動 `Ctrl+Click` 分類至指定倉庫頁（高量刷圖／待腐化／回收重鑄）。
+1. **自動祭祀（Ritual）快速選貨**（`core/poe2_price_db.py` + `automation/ritual_bot.py` + `ui/ritual_page.py`，快捷鍵 `F7`）：串接 `api.poe2scout.com`（支援啟動逾 2 小時背景自動刷新＋Standard 傳奇參考價補齊）與 3,600+ 繁中↔英文字典，支援 UI 黑白名單、Dry-Run、點右上→選貨→「暫緩道具」、無法再延後立即 `Ctrl+左鍵` 搶買、不限刷新上限與結尾「向王上貢」。
+2. **半自動做裝助手（Crafting）**（`automation/craft_bot.py` + `ui/craft_page.py`，快捷鍵 `F8`）：已校準通貨倉中央格與各階通貨座標，支援混沌洗詞、白→藍→黃漸進與單通貨連點，支援 `AND`/`K-of-N` 詞綴數值與階層條件、防燒光顆數上限與安全試讀。
+3. **換界石自動製作與分類（Waystone）**（`automation/waystone_bot.py` + `ui/waystone_page.py`）：支援背包／普通倉／四倍倉／資料夾倉／換界石倉整頁掃描、危險詞黑名單分類、`Ctrl+左鍵` 搬運指定分類與背包批次點金／富豪／崇高／瓦爾。
 
-> **實作原則**：規則與物品價值表皆採外部可編輯 JSON 設計（已預建 `config/rules/sample_*.json` 範本與 `core/item_parser.py`、`core/grid_layout.py`、`core/mk_automation.py`、`core/poe2_price_db.py`、`automation/ritual_bot.py`、`ui/ritual_page.py` 並通過真實繁中樣本與 `ritual.png`/`ritual4.png`、`User_remarks/Stock_preview/` 倉庫實圖校準）。各倉庫實機參考圖皆存放於本機 `User_remarks/Stock_preview/`（含 12×12、24×24、資料夾內倉庫、通貨倉、換界石倉等 19 張 1080p 原圖），新賽季若有版面調整可直接覆蓋重校。
+> 各倉庫 1080p 實機參考圖皆保留於本機 `User_remarks/Stock_preview/`（已加入 `.gitignore`），新賽季若版面微調可直接覆蓋重校。
 
 ### 9.2 既有架構擴展點
 
