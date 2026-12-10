@@ -62,16 +62,21 @@ def analyze_globe_in_frame(
         return PlayerVitals(100.0, 0.0, 100.0, False, False, False, 0.0)
 
     h, w = frame_bgr.shape[:2]
-    # 若為完整畫面且解析度非 1080p，自動等比例縮放座標
+    # 若為完整畫面（任何解析度：720p/1080p/1440p/4K/21:9 超寬螢幕）：
+    # POE2 血魔球依視窗高度等比例縮放，且 P1 貼齊左緣、P2 貼齊右緣
     if origin_x == 0 and origin_y == 0 and w >= 800 and h >= 600:
-        sx = w / float(DEFAULT_SCREEN_W)
         sy = h / float(DEFAULT_SCREEN_H)
+        sx = sy
+        if player_index == 0:
+            cx = int(round(P1_GLOBE_CX * sy))
+        else:
+            cx = w - int(round((DEFAULT_SCREEN_W - P2_GLOBE_CX) * sy))
     else:
         sx = 1.0
         sy = 1.0
+        cx_ref = P1_GLOBE_CX if player_index == 0 else P2_GLOBE_CX
+        cx = int(round(cx_ref * sx)) - origin_x
 
-    cx_ref = P1_GLOBE_CX if player_index == 0 else P2_GLOBE_CX
-    cx = int(round(cx_ref * sx)) - origin_x
     cy = int(round(GLOBE_CY * sy)) - origin_y
     y_top = max(0, int(round(GLOBE_Y_TOP * sy)) - origin_y)
     y_bot = min(h - 1, int(round(GLOBE_Y_BOT * sy)) - origin_y)
@@ -169,16 +174,18 @@ def is_game_hud_visible(
     h, w = frame_bgr.shape[:2]
     if w < 800 or h < 600:
         return True
-    sx = w / float(DEFAULT_SCREEN_W)
     sy = h / float(DEFAULT_SCREEN_H)
     y_top = max(0, int(round(GLOBE_Y_TOP * sy)))
     y_bot = min(h - 1, int(round(GLOBE_Y_BOT * sy)))
-    dx = max(1, int(round(2 * sx)))
+    dx = max(1, int(round(2 * sy)))
     if y_bot - y_top < 20:
         return True
 
-    for cx_ref in (P1_GLOBE_CX, P2_GLOBE_CX):
-        cx = int(round(cx_ref * sx))
+    cx_candidates = (
+        int(round(P1_GLOBE_CX * sy)),
+        w - int(round((DEFAULT_SCREEN_W - P2_GLOBE_CX) * sy)),
+    )
+    for cx in cx_candidates:
         if cx < dx or cx + dx >= w:
             continue
         strip = frame_bgr[y_top:y_bot + 1, cx - dx:cx + dx + 1]

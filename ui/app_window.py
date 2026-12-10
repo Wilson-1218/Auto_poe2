@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QCloseEvent, QColor, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -45,6 +45,7 @@ from automation.macro_engine import MacroAction, target_from_controller_index
 from automation.macro_recorder import MacroRecorder
 from core.constants import BUTTON_NAME_TO_CONST, STICK_NAME_TO_AXIS, TRIGGER_BUTTON_NAMES
 from core.controller_gate import ControllerGate
+from core.env_diagnostics import check_vigembus_service
 from core.feedback_sound import (
     play_macro_off,
     play_switch_to_p1,
@@ -93,6 +94,7 @@ from ui.qt_utils import (
 from ui.settings_page import SettingsPage
 from ui.simulation_lifecycle import create_shared_follow_vision
 from ui.survival_page import SurvivalPage
+from ui.vigem_install_dialog import VigemInstallDialog
 from vision.shared_follow_vision import SharedFollowVision
 
 logger = logging.getLogger(__name__)
@@ -109,8 +111,7 @@ class AppWindow(QMainWindow):
         app_ico = load_app_icon()
         if not app_ico.isNull():
             self.setWindowIcon(app_ico)
-        self.resize(1200, 760)
-        self.setMinimumSize(1020, 660)
+        self._fit_window_to_screen()
 
         self._dispatcher = MainThreadDispatcher(self)
         self._profiles = ProfileManager()
@@ -186,6 +187,21 @@ class AppWindow(QMainWindow):
         self._init_macro_slots_from_profile()
         self._rescan_physical()
         self._sync_all_status_views()
+
+    def _fit_window_to_screen(self) -> None:
+        """依目前主螢幕可用空間調整初始與最小視窗大小，避免小筆電或 150% DPI 被工作列遮擋。"""
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            self.resize(1200, 760)
+            self.setMinimumSize(1020, 660)
+            return
+        avail = screen.availableGeometry()
+        min_w = min(1020, max(800, avail.width() - 24))
+        min_h = min(660, max(540, avail.height() - 24))
+        init_w = min(1200, max(min_w, avail.width() - 40))
+        init_h = min(760, max(min_h, avail.height() - 40))
+        self.setMinimumSize(min_w, min_h)
+        self.resize(init_w, init_h)
 
     # ── UI 建構 ───────────────────────────────────────────────────────
 
@@ -296,7 +312,7 @@ class AppWindow(QMainWindow):
         brand = QVBoxLayout()
         brand.setSpacing(2)
         brand.addWidget(make_label("Auto_POE2 2.0", "h1"))
-        adm_txt = "PySide6 Qt6 · 管理員權限" if is_admin() else "PySide6 Qt6 · 建議系統管理員執行"
+        adm_txt = "Qt6 · 管理員權限" if is_admin() else "Qt6 · 建議管理員執行"
         brand.addWidget(make_label(adm_txt, "muted"))
         brand_row.addLayout(brand, 1)
         lay.addLayout(brand_row)
@@ -314,16 +330,16 @@ class AppWindow(QMainWindow):
         prof_row.addWidget(self._build_profile_combo, 1)
 
         add_p = QPushButton("+")
-        add_p.setFixedWidth(28)
+        add_p.setFixedSize(30, 30)
         add_p.setToolTip("複製目前設定建立新流派配置")
-        set_button_variant(add_p, "ghost")
+        set_button_variant(add_p, "icon")
         add_p.clicked.connect(self._create_new_build_profile)
         prof_row.addWidget(add_p)
 
         self._del_profile_btn = QPushButton("✕")
-        self._del_profile_btn.setFixedWidth(28)
+        self._del_profile_btn.setFixedSize(30, 30)
         self._del_profile_btn.setToolTip("刪除目前自訂流派配置")
-        set_button_variant(self._del_profile_btn, "ghost")
+        set_button_variant(self._del_profile_btn, "icon")
         self._del_profile_btn.clicked.connect(self._delete_current_build_profile)
         prof_row.addWidget(self._del_profile_btn)
         lay.addLayout(prof_row)
@@ -355,7 +371,8 @@ class AppWindow(QMainWindow):
         phys_row.addWidget(self._phys_lbl, 1)
         rescan_btn = QPushButton("重連")
         set_button_variant(rescan_btn, "ghost")
-        rescan_btn.setFixedWidth(54)
+        rescan_btn.setStyleSheet("padding: 4px 8px; font-size: 12px;")
+        rescan_btn.setFixedWidth(52)
         rescan_btn.clicked.connect(self._do_rescan)
         phys_row.addWidget(rescan_btn)
         sl.addLayout(phys_row)
@@ -404,6 +421,8 @@ class AppWindow(QMainWindow):
         for k, btn in self._nav_btns.items():
             btn.setProperty("active", "true" if k == key else "false")
             repolish(btn)
+        if key == "settings":
+            self._settings_page.ensure_diagnostics_loaded()
 
     def _open_hardware_remarks(self) -> None:
         self._switch_page("controllers")
@@ -426,6 +445,25 @@ class AppWindow(QMainWindow):
         try:
             self._manager = GamepadManager(count=CONTROLLER_COUNT)
         except Exception as exc:
+            vg_status, _, _ = check_vigembus_service()
+            if vg_status != "ok":
+                reply = QMessageBox.question(
+                    self,
+                    "需要安裝 ViGEmBus 虛擬手把驅動",
+                    "尚未偵測到運行中的 ViGEmBus 虛擬手把驅動。\n\n"
+                    "是否立即由本程式自動一鍵安裝（優先使用隨附離線檔，免手動找載點）？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    dlg = VigemInstallDialog(self)
+                    dlg.start_immediately()
+                    dlg.exec()
+                    self._settings_page.refresh_diagnostics()
+                    res = dlg.result_info
+                    if res is not None and res.ok and res.service_status == "ok":
+                        self._start_simulation()
+                return
             QMessageBox.critical(self, "虛擬手把初始化失敗", str(exc))
             return
 
@@ -1253,6 +1291,7 @@ class AppWindow(QMainWindow):
 
     def _reload_app_settings_cache(self) -> None:
         cfg = self._profiles.get_app_settings()
+        capture_mon = str(cfg.get("capture_monitor", "auto") or "auto")
         self._only_when_game_focused = bool(cfg.get("only_when_game_focused", False))
         self._game_window_keyword = str(cfg.get("game_window_keyword", "Path of Exile"))
         self._minimize_to_tray = bool(cfg.get("minimize_to_tray", False))
@@ -1261,6 +1300,13 @@ class AppWindow(QMainWindow):
         self._coop_dodge_comp_btn = str(cfg.get("coop_dodge_companion_button", "B"))
         self._coop_dodge_delay_ms = int(cfg.get("coop_dodge_delay_ms", 40))
         self._coop_dodge_cd_sec = float(cfg.get("coop_dodge_cooldown_sec", 0.8))
+        if self._follow_shared_vision is not None:
+            self._follow_shared_vision.set_capture_target(
+                capture_mon, game_window_keyword=self._game_window_keyword
+            )
+        self._survival_page.set_capture_target(
+            capture_mon, game_window_keyword=self._game_window_keyword
+        )
         if not self._only_when_game_focused and self._focus_paused:
             self._set_focus_paused(False)
 

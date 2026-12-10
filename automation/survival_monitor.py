@@ -18,10 +18,12 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+import cv2
 import mss
 import numpy as np
 
 from core.constants import BUTTON_NAME_TO_CONST, TRIGGER_BUTTON_NAMES
+from core.display_utils import compute_globe_capture_regions, resolve_capture_rect
 from core.gamepad_manager import GamepadManager
 from vision.shared_follow_vision import SharedFollowVision
 from vision.vital_globe_detector import (
@@ -89,6 +91,10 @@ class SurvivalMonitor:
 
         self.update_fps: float = 6.0
         self.press_duration_sec: float = 0.07
+        self.capture_target: str = "auto"
+        self.game_window_keyword: str = "Path of Exile"
+        self._cached_screen_rect: Optional[dict[str, int]] = None
+        self._last_rect_resolve_at: float = 0.0
 
         self.on_update: Optional[Callable[[SurvivalSnapshot], None]] = None
 
@@ -265,12 +271,12 @@ class SurvivalMonitor:
                 pass
 
     def _grab_both_vitals(self, sct: mss.mss) -> tuple[PlayerVitals, PlayerVitals]:
-        # 優先複用 SharedFollowVision 的現成 1080p 幀，零額外截圖開銷
+        # 優先複用 SharedFollowVision 的現成正規化幀，零額外截圖開銷
         sv = self.shared_vision
         if sv is not None:
             try:
                 frame, _ = sv.get_latest(timeout=0.05)
-                if frame is not None and frame.shape[0] >= 1000 and frame.shape[1] >= 1800:
+                if frame is not None and frame.shape[0] >= 600 and frame.shape[1] >= 800:
                     return (
                         analyze_globe_in_frame(frame, player_index=0),
                         analyze_globe_in_frame(frame, player_index=1),
@@ -278,9 +284,28 @@ class SurvivalMonitor:
             except Exception:
                 pass
 
-        # 跟隨未啟動時，僅擷取左下與右下兩塊 260×260 球體區域
-        raw1 = np.ascontiguousarray(np.array(sct.grab(P1_GLOBE_REGION))[:, :, :3])
-        raw2 = np.ascontiguousarray(np.array(sct.grab(P2_GLOBE_REGION))[:, :, :3])
+        # 跟隨未啟動時，依目前螢幕／POE2 視窗解析度動態擷取左下與右下兩塊球體區域
+        now_mono = time.monotonic()
+        if (
+            self._cached_screen_rect is None
+            or (now_mono - self._last_rect_resolve_at) >= 2.0
+        ):
+            self._cached_screen_rect = resolve_capture_rect(
+                self.capture_target, game_keyword=self.game_window_keyword
+            )
+            self._last_rect_resolve_at = now_mono
+
+        p1_reg, p2_reg = compute_globe_capture_regions(self._cached_screen_rect)
+        raw1 = np.ascontiguousarray(np.array(sct.grab(p1_reg))[:, :, :3])
+        raw2 = np.ascontiguousarray(np.array(sct.grab(p2_reg))[:, :, :3])
+        ref_w, ref_h = P1_GLOBE_REGION["width"], P1_GLOBE_REGION["height"]
+        if raw1.shape[1] != ref_w or raw1.shape[0] != ref_h:
+            interp = cv2.INTER_AREA if raw1.shape[0] > ref_h else cv2.INTER_LINEAR
+            raw1 = cv2.resize(raw1, (ref_w, ref_h), interpolation=interp)
+        if raw2.shape[1] != ref_w or raw2.shape[0] != ref_h:
+            interp = cv2.INTER_AREA if raw2.shape[0] > ref_h else cv2.INTER_LINEAR
+            raw2 = cv2.resize(raw2, (ref_w, ref_h), interpolation=interp)
+
         p1 = analyze_globe_in_frame(
             raw1,
             player_index=0,

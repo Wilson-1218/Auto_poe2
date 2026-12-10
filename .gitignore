@@ -39,3 +39,7 @@ macros/*.json
 # 使用者本機多流派配置與當前配置狀態
 config/builds/
 config/active_profile.json
+
+# 本地快取／打包用官方 ViGEmBus 驅動安裝檔（由 Release CI 自動下載隨附，不納入 Git 版控）
+drivers/*.exe
+drivers/*.part

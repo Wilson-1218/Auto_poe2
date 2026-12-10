@@ -9,11 +9,46 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
 
+import cv2
 import numpy as np
 
 from core.paths import app_base_dir
 
 Point = Tuple[int, int]
+
+
+def cv_imread(path: str | Path, flags: int = cv2.IMREAD_COLOR) -> Optional[np.ndarray]:
+    """
+    支援 Unicode / 中文路徑的 OpenCV 讀圖封裝。
+    Windows 上 cv2.imread() 遇到非 ASCII 路徑會靜默回傳 None，改以 np.fromfile + imdecode 避開。
+    """
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        buf = np.fromfile(str(p), dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        return cv2.imdecode(buf, flags)
+    except OSError:
+        return None
+
+
+def cv_imwrite(path: str | Path, img: np.ndarray) -> bool:
+    """
+    支援 Unicode / 中文路徑的 OpenCV 存圖封裝（取代不支援中文路徑的 cv2.imwrite）。
+    """
+    p = Path(path)
+    ext = p.suffix or ".png"
+    try:
+        ok, encoded = cv2.imencode(ext, img)
+        if not ok:
+            return False
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(encoded.tobytes())
+        return True
+    except OSError:
+        return False
 
 # 1080p（1920x1080）預設主畫面與原版右上角小地圖擷取區域
 DEFAULT_SCREEN_REGION: dict[str, int] = {

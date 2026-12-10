@@ -13,10 +13,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-import cv2
 import numpy as np
 
 from automation.follow_controller import FollowState
+from vision.follow_types import cv_imwrite
 
 logger = logging.getLogger(__name__)
 
@@ -150,12 +150,12 @@ class FollowReporter:
             overlay_rel: Optional[str] = None
             if state.frame_bgr is not None:
                 ov_path = self._frames_dir / f"{idx:04d}_overlay.png"
-                cv2.imwrite(str(ov_path), state.frame_bgr)
+                cv_imwrite(ov_path, state.frame_bgr)
                 overlay_rel = f"frames/{ov_path.name}"
             if self.save_raw and raw_frame is not None:
-                cv2.imwrite(str(self._frames_dir / f"{idx:04d}_raw.png"), raw_frame)
+                cv_imwrite(self._frames_dir / f"{idx:04d}_raw.png", raw_frame)
             if self.save_wall_mask and wall_mask is not None:
-                cv2.imwrite(str(self._frames_dir / f"{idx:04d}_wall.png"), wall_mask)
+                cv_imwrite(self._frames_dir / f"{idx:04d}_wall.png", wall_mask)
 
             entry = {
                 "seq": idx,

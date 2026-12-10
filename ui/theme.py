@@ -285,6 +285,32 @@ QPushButton[variant="ghost"]:hover {
     border-color: #47546D;
 }
 
+QPushButton[variant="icon"] {
+    background-color: #1A1F2B;
+    color: #D8E0EE;
+    border: 1px solid #353F52;
+    border-radius: 7px;
+    padding: 0px;
+    font-size: 14px;
+    font-weight: 700;
+}
+
+QPushButton[variant="icon"]:hover {
+    background-color: #252C3D;
+    color: #F3D18E;
+    border-color: #D8A956;
+}
+
+QPushButton[variant="icon"]:pressed {
+    background-color: #151923;
+}
+
+QPushButton[variant="icon"]:disabled {
+    background-color: #141821;
+    color: #5E687D;
+    border-color: #252B37;
+}
+
 QPushButton[variant="capture"] {
     background-color: #7A4400;
     color: #FEF3C7;

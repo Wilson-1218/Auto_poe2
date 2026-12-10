@@ -36,6 +36,22 @@ jobs:
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm release.spec
 
+      - name: Bundle verified official ViGEmBus v1.22.0 installer
+        shell: pwsh
+        run: |
+          $drvDir = "dist/Auto_POE2/drivers"
+          New-Item -ItemType Directory -Force -Path $drvDir | Out-Null
+          $outFile = Join-Path $drvDir "ViGEmBus_1.22.0_x64_x86_arm64.exe"
+          $url = "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe"
+          $expected = "89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a"
+          Invoke-WebRequest -Uri $url -OutFile $outFile
+          $actual = (Get-FileHash -Path $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            Remove-Item -Force $outFile -ErrorAction SilentlyContinue
+            throw "ViGEmBus SHA-256 mismatch! expected=$expected actual=$actual"
+          }
+          Write-Host "Verified ViGEmBus v1.22.0 bundled at $outFile"
+
       - name: Zip portable app folder
         shell: pwsh
         run: |

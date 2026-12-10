@@ -18,6 +18,27 @@ from ui.qt_utils import load_app_icon
 from ui.theme import APP_STYLESHEET
 
 
+def _enable_windows_dpi_awareness() -> None:
+    """
+    啟用 Per-Monitor DPI Awareness v2，確保高 DPI（125%/150%/200%）筆電與 2K/4K 螢幕下
+    Win32 視窗座標與 mss 物理像素擷取完全一致。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        user32 = ctypes.windll.user32
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        # Windows 8.1 / 舊版備援
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
+
 def _set_windows_app_id() -> None:
     """設定 Windows AppUserModelID，確保工作列顯示專屬圖標而非預設 Python 圖標。"""
     if sys.platform != "win32":
@@ -34,6 +55,7 @@ def _set_windows_app_id() -> None:
 
 def main() -> None:
     setup_logging()
+    _enable_windows_dpi_awareness()
     _set_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("Auto_POE2 2.0")

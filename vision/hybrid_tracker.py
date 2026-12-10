@@ -18,6 +18,10 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from core.display_utils import (
+    adapt_minimap_region_for_frame,
+    normalize_frame_to_1080p_height,
+)
 from vision.follow_types import (
     CalibrationResult,
     DEFAULT_MINIMAP_REGION,
@@ -217,13 +221,15 @@ class HybridFollowVision:
         now: Optional[float] = None,
         path_wall_downsample: Optional[int] = None,
     ) -> FollowObservation:
-        """對單張完整 1080p BGR 幀執行雙訊號偵測、交叉驗證與時間平滑。"""
+        """對單張任意解析度 BGR 幀執行高度正規化、雙訊號偵測、交叉驗證與時間平滑。"""
         ts = time.perf_counter() if now is None else float(now)
-        fh, fw = frame_bgr.shape[:2]
+        work_bgr, _ = normalize_frame_to_1080p_height(frame_bgr)
+        fh, fw = work_bgr.shape[:2]
+        eff_mm_reg = adapt_minimap_region_for_frame(self.minimap_region, fw, fh)
 
         # 1. 主畫面 P1 / P2 頭頂標籤偵測
         raw_p1_scr, raw_p2_scr = self.screen_detector.detect(
-            frame_bgr, minimap_region=self.minimap_region
+            work_bgr, minimap_region=eff_mm_reg
         )
         p1_scr = self._p1_scr_trk.update(raw_p1_scr, ts)
         p2_scr = self._p2_scr_trk.update(raw_p2_scr, ts)
@@ -238,7 +244,7 @@ class HybridFollowVision:
                 screen_hint_vec = (vx / vn, vy / vn)
 
         # 2. 原版小地圖雙人 × 與牆壁提取
-        mm_bgr = self.minimap_detector.crop_minimap(frame_bgr)
+        mm_bgr = self.minimap_detector.crop_minimap(work_bgr, region=eff_mm_reg)
         raw_p1_mm, raw_p2_mm, wall_mask, wall_step = (
             self.minimap_detector.analyze_minimap(
                 mm_bgr,
@@ -299,7 +305,7 @@ class HybridFollowVision:
             p2_minimap=p2_mm,
             wall_mask=wall_mask,
             wall_path_pixel_step=wall_step,
-            minimap_region=dict(self.minimap_region),
+            minimap_region=dict(eff_mm_reg),
             screen_size=(fw, fh),
             source=source,
             p1_jump_rejected=self._p1_scr_trk.rejected_jump or self._p1_mm_trk.rejected_jump,
@@ -311,10 +317,14 @@ class HybridFollowVision:
         self, frame_bgr: np.ndarray, *, save_templates: bool = False
     ) -> CalibrationResult:
         """
-        對單張真實 1080p 畫面執行一鍵偵測與預覽繪製；save_templates=True 時存下新模板。
+        對單張真實遊戲畫面（自動高度正規化至 1080px）執行一鍵偵測與預覽繪製；save_templates=True 時存下新模板。
         """
+        work_bgr, _ = normalize_frame_to_1080p_height(frame_bgr)
+        fh, fw = work_bgr.shape[:2]
+        eff_mm_reg = adapt_minimap_region_for_frame(self.minimap_region, fw, fh)
+
         p1_scr, p2_scr = self.screen_detector.detect(
-            frame_bgr, minimap_region=self.minimap_region, force_full_scan=True
+            work_bgr, minimap_region=eff_mm_reg, force_full_scan=True
         )
         hint_vec: Optional[tuple[float, float]] = None
         if p1_scr is not None and p2_scr is not None:
@@ -324,7 +334,7 @@ class HybridFollowVision:
             if vn > 15.0:
                 hint_vec = (vx / vn, vy / vn)
 
-        mm_bgr = self.minimap_detector.crop_minimap(frame_bgr)
+        mm_bgr = self.minimap_detector.crop_minimap(work_bgr, region=eff_mm_reg)
         p1_mm, p2_mm, wall_full, _ = self.minimap_detector.analyze_minimap(
             mm_bgr, screen_hint_vec=hint_vec, downsample_step=1
         )
@@ -333,12 +343,12 @@ class HybridFollowVision:
         if save_templates:
             if p1_scr is not None and p1_scr.tag_pos is not None:
                 p_img, _ = self.screen_detector.save_template_from_center(
-                    frame_bgr, p1_scr.tag_pos, is_p1=True
+                    work_bgr, p1_scr.tag_pos, is_p1=True
                 )
                 saved.append(p_img.name)
             if p2_scr is not None and p2_scr.tag_pos is not None:
                 p_img, _ = self.screen_detector.save_template_from_center(
-                    frame_bgr, p2_scr.tag_pos, is_p1=False
+                    work_bgr, p2_scr.tag_pos, is_p1=False
                 )
                 saved.append(p_img.name)
             if p1_mm is not None:
@@ -353,7 +363,7 @@ class HybridFollowVision:
                 saved.append(p_m.name)
 
         # 繪製主畫面縮圖預覽 + 小地圖牆線預覽
-        vis_scr = frame_bgr.copy()
+        vis_scr = work_bgr.copy()
         if p1_scr is not None:
             pt = p1_scr.tag_pos or p1_scr.pos
             cv2.rectangle(

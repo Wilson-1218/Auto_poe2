@@ -73,6 +73,10 @@ _DEFAULT_PROFILE: dict = {
             "physical_bindings": [],
         },
     ],
+    "macro_hotkeys": {
+        "global_stop": "f12",
+        "physical_route_toggle": "f9",
+    },
 }
 
 
@@ -513,6 +517,7 @@ class ProfileManager:
     # ── 系統保護、系統匣與雙人同步閃避設定 ─────────────────────────────────
 
     _APP_DEFAULTS: dict = {
+        "capture_monitor": "auto",
         "only_when_game_focused": False,
         "game_window_keyword": "Path of Exile",
         "minimize_to_tray": False,

@@ -13,8 +13,53 @@ from __future__ import annotations
 from typing import Callable
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
+
+
+def clamp_point_to_rects(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    screen_rects: list[tuple[int, int, int, int]],
+) -> tuple[int, int]:
+    """
+    確保懸浮 HUD 位置落在現有任一顯示器的可視區域內：
+      - 若目標座標已位於某個顯示器範圍內，僅安全夾限使其不超出該螢幕邊緣（支援副螢幕負座標）。
+      - 若原先記憶的副螢幕已拔除或跨電腦匯入導致完全失落在螢幕外，自動歸位至主螢幕左上角。
+    """
+    if not screen_rects:
+        return (max(0, int(x)), max(0, int(y)))
+
+    ix, iy = int(x), int(y)
+    w = max(40, int(width))
+    h = max(24, int(height))
+
+    # 檢查是否有任一顯示器包含中心點或左上角（允許 12px 邊界容差）
+    cx = ix + w // 2
+    cy = iy + h // 2
+    for rx, ry, rw, rh in screen_rects:
+        if (rx - 12 <= cx <= rx + rw + 12 and ry - 12 <= cy <= ry + rh + 12) or (
+            rx <= ix < rx + rw and ry <= iy < ry + rh
+        ):
+            clamped_x = max(rx, min(ix, rx + max(0, rw - w)))
+            clamped_y = max(ry, min(iy, ry + max(0, rh - h)))
+            return (clamped_x, clamped_y)
+
+    # 找不到所在顯示器（例如拔除副螢幕／換小螢幕筆電）：回到第一螢幕左上角安全區
+    rx, ry, rw, rh = screen_rects[0]
+    return (
+        rx + min(28, max(0, rw - w)),
+        ry + min(22, max(0, rh - h)),
+    )
 
 
 class MiniHudOverlay(QWidget):
@@ -126,7 +171,21 @@ class MiniHudOverlay(QWidget):
         self.adjustSize()
 
     def restore_position(self, x: int, y: int) -> None:
-        self.move(max(0, int(x)), max(0, int(y)))
+        self.adjustSize()
+        screens = QGuiApplication.screens()
+        rects = [
+            (
+                s.availableGeometry().x(),
+                s.availableGeometry().y(),
+                s.availableGeometry().width(),
+                s.availableGeometry().height(),
+            )
+            for s in screens
+        ]
+        cx, cy = clamp_point_to_rects(
+            int(x), int(y), max(120, self.width()), max(32, self.height()), rects
+        )
+        self.move(cx, cy)
 
     def reset_position(self) -> None:
         self.move(28, 22)

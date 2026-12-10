@@ -39,13 +39,17 @@ class FollowCalibrationDialog(QDialog):
         *,
         minimap_region: Optional[dict[str, int]] = None,
         minimap_palette: str = "vanilla",
+        capture_target: str = "auto",
+        game_window_keyword: str = "Path of Exile",
         on_saved: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("🎯 一鍵校準（1080p 原版 POE2）")
+        self.setWindowTitle("🎯 一鍵校準（支援 720p–4K / 多螢幕自動適配）")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
 
         self._on_saved = on_saved
+        self._capture_target = str(capture_target or "auto")
+        self._game_window_keyword = str(game_window_keyword or "Path of Exile")
         self._vision = HybridFollowVision(
             minimap_region=dict(minimap_region or DEFAULT_MINIMAP_REGION),
             minimap_palette=minimap_palette,
@@ -59,7 +63,7 @@ class FollowCalibrationDialog(QDialog):
         lay.addWidget(make_label("一鍵校準主畫面 P1/P2 標籤與原版小地圖", "h2"))
         lay.addWidget(
             make_label(
-                "請讓 1080p POE2 畫面同時看得到 P1、P2 與右上角小地圖，按「2 秒後擷取」切回遊戲即可自動辨識。",
+                "請讓 POE2 畫面同時看得到 P1、P2 與右上角小地圖，按「2 秒後擷取」切回遊戲即可自動縮放並辨識（免改遊戲檔）。",
                 "muted",
             )
         )
@@ -127,7 +131,10 @@ class FollowCalibrationDialog(QDialog):
 
     def _capture_now(self) -> None:
         try:
-            frame = capture_screen_once()
+            frame = capture_screen_once(
+                capture_target=self._capture_target,
+                game_window_keyword=self._game_window_keyword,
+            )
         except Exception as exc:
             QMessageBox.critical(self, "擷取失敗", str(exc))
             return

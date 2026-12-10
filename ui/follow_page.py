@@ -38,6 +38,7 @@ from automation.follow_controller import (
 )
 from automation.follow_reporter import FollowReporter
 from core.controller_gate import ControllerGate
+from core.display_utils import desktop_region_to_normalized_1080, resolve_capture_rect
 from core.feedback_sound import play_follow_off, play_follow_on
 from core.gamepad_manager import GamepadManager
 from core.hotkey_capture import KeyboardCaptureSession
@@ -534,7 +535,7 @@ class FollowSlotWidget(QWidget):
 
         btn_grid = QGridLayout()
         btn_grid.setSpacing(8)
-        cal_btn = QPushButton("🎯 一鍵校準 (1080p)")
+        cal_btn = QPushButton("🎯 一鍵校準（全解析度）")
         set_button_variant(cal_btn, "gold")
         cal_btn.clicked.connect(self._open_calibration)
         btn_grid.addWidget(cal_btn, 0, 0, 1, 2)
@@ -543,7 +544,7 @@ class FollowSlotWidget(QWidget):
         pick_btn.clicked.connect(self._pick_minimap_region)
         btn_grid.addWidget(pick_btn, 1, 0)
 
-        reset_r = QPushButton("重設 1080p 預設")
+        reset_r = QPushButton("重設自動右緣預設")
         set_button_variant(reset_r, "ghost")
         reset_r.clicked.connect(self._reset_default_region)
         btn_grid.addWidget(reset_r, 1, 1)
@@ -829,10 +830,15 @@ class FollowSlotWidget(QWidget):
             if self._shared_vision is not None:
                 self._shared_vision.reload_templates()
 
+        app_cfg = self._profiles.get_app_settings()
         dlg = FollowCalibrationDialog(
             self,
             minimap_region=self._minimap_region,
             minimap_palette=self._selected_palette_key(),
+            capture_target=str(app_cfg.get("capture_monitor", "auto") or "auto"),
+            game_window_keyword=str(
+                app_cfg.get("game_window_keyword", "Path of Exile") or "Path of Exile"
+            ),
             on_saved=_on_saved,
         )
         dlg.exec()
@@ -845,7 +851,16 @@ class FollowSlotWidget(QWidget):
             return
         dlg = CaptureRegionPickerDialog(self, bgr, m_left, m_top)
         if dlg.exec() and dlg.selected_region is not None:
-            self._minimap_region = dict(dlg.selected_region)
+            app_cfg = self._profiles.get_app_settings()
+            scr_rect = resolve_capture_rect(
+                str(app_cfg.get("capture_monitor", "auto") or "auto"),
+                game_keyword=str(
+                    app_cfg.get("game_window_keyword", "Path of Exile") or "Path of Exile"
+                ),
+            )
+            self._minimap_region = desktop_region_to_normalized_1080(
+                dlg.selected_region, scr_rect
+            )
             self._refresh_region_lbl()
             self._save_settings(persist=True)
 

@@ -227,6 +227,17 @@ class SurvivalPage(QWidget):
         if self._monitor is not None:
             self._monitor.set_external_pause(paused)
 
+    def set_capture_target(
+        self, capture_target: str, *, game_window_keyword: str | None = None
+    ) -> None:
+        if self._monitor is not None:
+            self._monitor.capture_target = str(capture_target or "auto")
+            if game_window_keyword is not None:
+                self._monitor.game_window_keyword = str(
+                    game_window_keyword or "Path of Exile"
+                )
+            self._monitor._last_rect_resolve_at = 0.0
+
     def on_simulation_start(self) -> None:
         mgr = self._get_manager()
         if mgr is None:
@@ -299,7 +310,7 @@ class SurvivalPage(QWidget):
         tcol.addWidget(make_label("智慧保命監控（自動喝水／護盾）", "h1"))
         tcol.addWidget(
             make_label(
-                "1080p 原版 POE2 左下／右下血盾球像素監控 · 支援 CI 純盾流 · 過場自動靜默防誤喝",
+                "全解析度原版 POE2 左下／右下血盾球像素監控（720p–4K / 21:9）· 支援 CI 純盾流 · 過場自動靜默",
                 "muted",
             )
         )
@@ -604,6 +615,12 @@ class SurvivalPage(QWidget):
         mon.mana_button = str(cfg["mana_button"])
         mon.mana_cooldown_sec = float(cfg["mana_cooldown_sec"])
         mon.update_fps = float(cfg["update_fps"])
+        app_cfg = self._profiles.get_app_settings()
+        mon.capture_target = str(app_cfg.get("capture_monitor", "auto") or "auto")
+        mon.game_window_keyword = str(
+            app_cfg.get("game_window_keyword", "Path of Exile") or "Path of Exile"
+        )
+        mon._last_rect_resolve_at = 0.0
 
     def _refresh_toggle_btn(self) -> None:
         if self._monitor is None:

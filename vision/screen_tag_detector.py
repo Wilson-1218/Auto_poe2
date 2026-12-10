@@ -23,6 +23,8 @@ from vision.follow_types import (
     DEFAULT_MINIMAP_REGION,
     PlayerDetection,
     Point,
+    cv_imread,
+    cv_imwrite,
     template_dir,
 )
 
@@ -96,9 +98,7 @@ class ScreenTagDetector:
 
     @staticmethod
     def _read_img(path: Path, flags: int) -> Optional[np.ndarray]:
-        if not path.is_file():
-            return None
-        return cv2.imread(str(path), flags)
+        return cv_imread(path, flags)
 
     @property
     def templates_ready(self) -> dict[str, bool]:
@@ -354,7 +354,7 @@ class ScreenTagDetector:
         name = "screen_p1" if is_p1 else "screen_p2"
         p_img = self._templates_path / f"{name}.png"
         p_msk = self._templates_path / f"{name}_mask.png"
-        cv2.imwrite(str(p_img), crop)
-        cv2.imwrite(str(p_msk), mask)
+        cv_imwrite(p_img, crop)
+        cv_imwrite(p_msk, mask)
         self.reload_templates()
         return p_img, p_msk

@@ -18,9 +18,12 @@ from typing import Optional
 import mss
 import numpy as np
 
+from core.display_utils import (
+    normalize_frame_to_1080p_height,
+    resolve_capture_rect,
+)
 from vision.follow_types import (
     DEFAULT_MINIMAP_REGION,
-    DEFAULT_SCREEN_REGION,
     FollowObservation,
 )
 from vision.hybrid_tracker import HybridFollowVision
@@ -30,9 +33,16 @@ logger = logging.getLogger(__name__)
 
 def capture_screen_once(
     region: Optional[dict[str, int]] = None,
+    *,
+    capture_target: str = "auto",
+    game_window_keyword: str = "Path of Exile",
 ) -> np.ndarray:
-    """一次性安全擷取螢幕 BGR 幀（在呼叫者執行緒建立並立刻釋放 mss，供校準用）。"""
-    reg = dict(region or DEFAULT_SCREEN_REGION)
+    """一次性安全擷取螢幕或 POE2 遊戲視窗 BGR 幀（在呼叫者執行緒建立並立刻釋放 mss，供校準用）。"""
+    reg = (
+        dict(region)
+        if region is not None
+        else resolve_capture_rect(capture_target, game_keyword=game_window_keyword)
+    )
     with mss.mss() as sct:
         raw = sct.grab(reg)
         arr = np.array(raw)
@@ -53,14 +63,26 @@ class SharedFollowVision:
         self,
         *,
         screen_region: Optional[dict[str, int]] = None,
+        capture_target: str = "auto",
+        game_window_keyword: str = "Path of Exile",
         minimap_region: Optional[dict[str, int]] = None,
         minimap_palette: str = "vanilla",
         fps: float = 15.0,
         path_wall_downsample: int = 3,
     ) -> None:
-        self._screen_region: dict[str, int] = dict(
-            screen_region or DEFAULT_SCREEN_REGION
+        self._explicit_screen_region: Optional[dict[str, int]] = (
+            dict(screen_region) if screen_region is not None else None
         )
+        self._capture_target: str = str(capture_target or "auto")
+        self._game_window_keyword: str = str(game_window_keyword or "Path of Exile")
+        self._screen_region: dict[str, int] = (
+            dict(screen_region)
+            if screen_region is not None
+            else resolve_capture_rect(
+                self._capture_target, game_keyword=self._game_window_keyword
+            )
+        )
+        self._last_rect_resolve_at: float = time.monotonic()
         self._minimap_region: dict[str, int] = dict(
             minimap_region or DEFAULT_MINIMAP_REGION
         )
@@ -84,6 +106,20 @@ class SharedFollowVision:
         self._latest_obs: Optional[FollowObservation] = None
         self._latest_gen: int = 0
         self._last_error: Optional[str] = None
+
+    def set_capture_target(
+        self,
+        capture_target: str,
+        *,
+        game_window_keyword: Optional[str] = None,
+    ) -> None:
+        """即時切換擷取螢幕目標（auto / monitor:1 / monitor:2…）。"""
+        with self._lock:
+            self._explicit_screen_region = None
+            self._capture_target = str(capture_target or "auto")
+            if game_window_keyword is not None:
+                self._game_window_keyword = str(game_window_keyword or "Path of Exile")
+            self._last_rect_resolve_at = 0.0
 
     def set_minimap_region(self, region: dict[str, int]) -> None:
         reg = dict(region)
@@ -157,13 +193,27 @@ class SharedFollowVision:
             sct = mss.mss()
             while not self._stop_evt.is_set():
                 t0 = time.perf_counter()
+                now_mono = time.monotonic()
                 with self._lock:
-                    scr_reg = dict(self._screen_region)
+                    need_refresh = (
+                        self._explicit_screen_region is None
+                        and (now_mono - self._last_rect_resolve_at) >= 2.0
+                    )
+                    tgt = self._capture_target
+                    kw = self._game_window_keyword
                     fps = self._fps
                     ds = self._downsample
+                if need_refresh:
+                    new_rect = resolve_capture_rect(tgt, game_keyword=kw)
+                    with self._lock:
+                        self._screen_region = new_rect
+                        self._last_rect_resolve_at = now_mono
+                with self._lock:
+                    scr_reg = dict(self._screen_region)
                 try:
                     raw = sct.grab(scr_reg)
-                    frame = np.ascontiguousarray(np.array(raw)[:, :, :3])
+                    raw_bgr = np.ascontiguousarray(np.array(raw)[:, :, :3])
+                    frame, _ = normalize_frame_to_1080p_height(raw_bgr)
                     with self._vision_lock:
                         obs = self._vision.analyze(frame, path_wall_downsample=ds)
                     with self._lock:

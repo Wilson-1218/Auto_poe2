@@ -46,10 +46,19 @@ def _sample_macro_datas():
     return out
 
 
+def _optional_driver_datas():
+    """若本機已有官方簽章 ViGEmBus 安裝檔，一併隨附至打包目錄 drivers/ 供離線一鍵安裝。"""
+    drv = ROOT / "drivers" / "ViGEmBus_1.22.0_x64_x86_arm64.exe"
+    if drv.is_file():
+        return [(str(drv), "drivers")]
+    return []
+
+
 block_cipher = None
 
 datas = [
     *_sample_macro_datas(),
+    *_optional_driver_datas(),
     (str(ROOT / "assets"), "assets"),
     (str(ROOT / "presets"), "presets"),
     (str(ROOT / "vision" / "templates"), "vision/templates"),

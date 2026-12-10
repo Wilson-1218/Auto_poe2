@@ -12,6 +12,7 @@ from typing import Callable
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -22,10 +23,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.display_utils import list_monitors
+from core.env_diagnostics import DiagnosticItem, run_environment_diagnostics
+from core.vigem_installer import VIGEM_RELEASES_PAGE
 from ui.qt_utils import make_card, make_label, set_button_variant
+from ui.vigem_install_dialog import VigemInstallDialog
 from vision.minimap_palettes import user_palettes_dir
 
-VIGEM_BUS_RELEASES_URL = "https://github.com/ViGEm/ViGEmBus/releases/latest"
+VIGEM_BUS_RELEASES_URL = VIGEM_RELEASES_PAGE
 
 
 class SettingsPage(QWidget):
@@ -48,6 +53,8 @@ class SettingsPage(QWidget):
         super().__init__(parent)
         self._on_app_settings_changed = on_app_settings_changed
         self._loading_app_cfg = False
+        self._diag_loaded = False
+        self._saved_capture_monitor = "auto"
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
@@ -152,12 +159,28 @@ class SettingsPage(QWidget):
 
         root.addLayout(top_grid)
 
-        # ── 中排：前景視窗保護（Alt+Tab 自動暫停）與系統匣設定 ──
+        # ── 中排：顯示器擷取目標、前景視窗保護與系統匣常駐 ──
         guard_card = make_card("true")
         ggl = QVBoxLayout(guard_card)
         ggl.setContentsMargins(16, 12, 16, 12)
         ggl.setSpacing(8)
-        ggl.addWidget(make_label("🪟 前景視窗保護與系統匣常駐", "h2"))
+        ggl.addWidget(make_label("🪟 顯示器適配、前景保護與系統匣常駐", "h2"))
+
+        mon_row = QHBoxLayout()
+        mon_row.setSpacing(8)
+        mon_row.addWidget(make_label("遊戲畫面擷取來源：", "muted"))
+        self.monitor_combo = QComboBox()
+        self.monitor_combo.setMinimumWidth(310)
+        self.monitor_combo.currentIndexChanged.connect(lambda _: self._emit_app_cfg())
+        mon_row.addWidget(self.monitor_combo)
+
+        rescan_mon_btn = QPushButton("↻ 重掃螢幕")
+        set_button_variant(rescan_mon_btn, "ghost")
+        rescan_mon_btn.clicked.connect(self.refresh_monitor_list)
+        mon_row.addWidget(rescan_mon_btn)
+        mon_row.addStretch()
+        ggl.addLayout(mon_row)
+        self.refresh_monitor_list()
 
         self.focus_guard_cb = QCheckBox(
             "僅在 POE2 視窗為前景時運作（Alt+Tab 查市集／PoB 自動暫停跟隨、保命與連動巨集，切回即自動恢復）"
@@ -172,7 +195,7 @@ class SettingsPage(QWidget):
         self.focus_keyword_edit.setMaximumWidth(280)
         self.focus_keyword_edit.editingFinished.connect(self._emit_app_cfg)
         kw_row.addWidget(self.focus_keyword_edit)
-        kw_row.addWidget(make_label("（逗號分隔多關鍵字，預設匹配 Path of Exile 2）", "muted"))
+        kw_row.addWidget(make_label("（逗號分隔多關鍵字，自動定位 POE2 視窗與前景保護）", "muted"))
         kw_row.addStretch()
         ggl.addLayout(kw_row)
 
@@ -182,6 +205,31 @@ class SettingsPage(QWidget):
         self.tray_min_cb.toggled.connect(self._emit_app_cfg)
         ggl.addWidget(self.tray_min_cb)
         root.addWidget(guard_card)
+
+        # ── 跨電腦系統環境一鍵體檢 ──
+        diag_card = make_card("true")
+        dl = QVBoxLayout(diag_card)
+        dl.setContentsMargins(16, 12, 16, 12)
+        dl.setSpacing(8)
+        dh = QHBoxLayout()
+        dh.addWidget(make_label("🩺 系統環境體檢（跨電腦相容檢查）", "h2"))
+        dh.addStretch()
+        self._install_vigem_btn = QPushButton("⚡ 一鍵安裝 ViGEmBus")
+        set_button_variant(self._install_vigem_btn, "ghost")
+        self._install_vigem_btn.clicked.connect(self._open_vigem_installer)
+        dh.addWidget(self._install_vigem_btn)
+        self._diag_btn = QPushButton("🔄 重新檢測")
+        set_button_variant(self._diag_btn, "ghost")
+        self._diag_btn.clicked.connect(self.refresh_diagnostics)
+        dh.addWidget(self._diag_btn)
+        dl.addLayout(dh)
+
+        self._diag_container = QVBoxLayout()
+        self._diag_container.setSpacing(5)
+        self._diag_placeholder = make_label("點擊「重新檢測」檢查管理員權限、ViGEmBus 驅動、顯示器與模板狀態。", "muted")
+        self._diag_container.addWidget(self._diag_placeholder)
+        dl.addLayout(self._diag_container)
+        root.addWidget(diag_card)
 
         # ── 快速使用教學與系統依賴 ──
         guide_card = make_card("true")
@@ -203,7 +251,13 @@ class SettingsPage(QWidget):
         gl.addWidget(lbl)
 
         link_row = QHBoxLayout()
-        vg_btn = QPushButton("⬇ 下載 ViGEm Bus Driver（GitHub Releases）")
+        link_row.setSpacing(8)
+        auto_vg_btn = QPushButton("⚡ 一鍵自動安裝 ViGEmBus（離線隨附／官方校驗）")
+        set_button_variant(auto_vg_btn, "gold")
+        auto_vg_btn.clicked.connect(self._open_vigem_installer)
+        link_row.addWidget(auto_vg_btn)
+
+        vg_btn = QPushButton("🌐 手動下載頁（GitHub Releases）")
         set_button_variant(vg_btn, "ghost")
         vg_btn.clicked.connect(lambda: webbrowser.open(VIGEM_BUS_RELEASES_URL))
         link_row.addWidget(vg_btn)
@@ -213,9 +267,97 @@ class SettingsPage(QWidget):
         root.addWidget(guide_card)
         root.addStretch()
 
+    def refresh_monitor_list(self) -> None:
+        prev_loading = self._loading_app_cfg
+        self._loading_app_cfg = True
+        try:
+            cur_data = str(
+                self.monitor_combo.currentData() or self._saved_capture_monitor or "auto"
+            )
+            self.monitor_combo.clear()
+            self.monitor_combo.addItem(
+                "自動偵測 POE2 視窗（推薦，支援多螢幕／720p–4K／21:9）", "auto"
+            )
+            for m in list_monitors():
+                self.monitor_combo.addItem(m.label, m.target_key)
+            matched = 0
+            for i in range(self.monitor_combo.count()):
+                if self.monitor_combo.itemData(i) == cur_data:
+                    matched = i
+                    break
+            self.monitor_combo.setCurrentIndex(matched)
+        finally:
+            self._loading_app_cfg = prev_loading
+
+    def ensure_diagnostics_loaded(self) -> None:
+        if not self._diag_loaded:
+            self.refresh_diagnostics()
+
+    def refresh_diagnostics(self) -> None:
+        self._diag_loaded = True
+        kw = self.focus_keyword_edit.text().strip() or "Path of Exile"
+        items = run_environment_diagnostics(game_window_keyword=kw)
+        self._render_diagnostics(items)
+
+    def _render_diagnostics(self, items: list[DiagnosticItem]) -> None:
+        while self._diag_container.count():
+            child = self._diag_container.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        style_map = {
+            "ok": ("✓ 正常", "#4ADE80", "rgba(34,197,94,35)", "rgba(34,197,94,100)"),
+            "warn": ("! 提示", "#FBBF24", "rgba(245,158,11,35)", "rgba(245,158,11,110)"),
+            "error": ("✕ 缺少", "#F87171", "rgba(239,68,68,45)", "rgba(248,113,113,120)"),
+        }
+        for item in items:
+            if item.key == "vigem":
+                if item.status == "ok":
+                    self._install_vigem_btn.setText("⚙ 重裝／修復 ViGEmBus")
+                    set_button_variant(self._install_vigem_btn, "ghost")
+                else:
+                    self._install_vigem_btn.setText("⚡ 一鍵安裝 ViGEmBus")
+                    set_button_variant(self._install_vigem_btn, "gold")
+            row_w = QWidget()
+            rl = QHBoxLayout(row_w)
+            rl.setContentsMargins(0, 2, 0, 2)
+            rl.setSpacing(10)
+
+            txt, fg, bg, bd = style_map.get(item.status, style_map["warn"])
+            badge = QLabel(txt)
+            badge.setFixedSize(62, 22)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setStyleSheet(
+                f"background: {bg}; color: {fg}; border: 1px solid {bd};"
+                "border-radius: 4px; padding: 1px 4px; font-weight: 700; font-size: 11px;"
+            )
+            rl.addWidget(badge)
+
+            title_lbl = QLabel(f"{item.title}：")
+            title_lbl.setFixedWidth(124)
+            title_lbl.setStyleSheet("color: #E2E8F0; font-weight: 600; font-size: 12px;")
+            rl.addWidget(title_lbl)
+
+            detail_txt = item.detail if not item.hint else f"{item.detail} — {item.hint}"
+            det_lbl = QLabel(detail_txt)
+            det_lbl.setWordWrap(True)
+            det_lbl.setStyleSheet("color: #94A0B8; font-size: 12px;")
+            rl.addWidget(det_lbl, 1)
+            self._diag_container.addWidget(row_w)
+
     def load_app_settings(self, cfg: dict) -> None:
         self._loading_app_cfg = True
         try:
+            self._saved_capture_monitor = str(cfg.get("capture_monitor", "auto") or "auto")
+            matched = 0
+            for i in range(self.monitor_combo.count()):
+                if self.monitor_combo.itemData(i) == self._saved_capture_monitor:
+                    matched = i
+                    break
+            self.monitor_combo.setCurrentIndex(matched)
             self.focus_guard_cb.setChecked(bool(cfg.get("only_when_game_focused", False)))
             self.focus_keyword_edit.setText(str(cfg.get("game_window_keyword", "Path of Exile")))
             self.tray_min_cb.setChecked(bool(cfg.get("minimize_to_tray", False)))
@@ -224,6 +366,7 @@ class SettingsPage(QWidget):
 
     def collect_guard_settings(self) -> dict:
         return {
+            "capture_monitor": str(self.monitor_combo.currentData() or "auto"),
             "only_when_game_focused": self.focus_guard_cb.isChecked(),
             "game_window_keyword": self.focus_keyword_edit.text().strip() or "Path of Exile",
             "minimize_to_tray": self.tray_min_cb.isChecked(),
@@ -232,6 +375,11 @@ class SettingsPage(QWidget):
     def _emit_app_cfg(self) -> None:
         if not self._loading_app_cfg and self._on_app_settings_changed is not None:
             self._on_app_settings_changed()
+
+    def _open_vigem_installer(self) -> None:
+        dlg = VigemInstallDialog(self)
+        dlg.exec()
+        self.refresh_diagnostics()
 
     @staticmethod
     def _open_palettes_folder() -> None:

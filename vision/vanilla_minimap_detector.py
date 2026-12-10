@@ -25,6 +25,8 @@ from vision.follow_types import (
     DEFAULT_MINIMAP_REGION,
     PlayerDetection,
     Point,
+    cv_imread,
+    cv_imwrite,
     template_dir,
 )
 from vision.minimap_palettes import (
@@ -100,10 +102,8 @@ class VanillaMinimapDetector:
 
     def reload_templates(self) -> None:
         td = self._templates_path
-        p1 = td / "minimap_p1.png"
-        p2 = td / "minimap_p2.png"
-        self._p1_tmpl = cv2.imread(str(p1), cv2.IMREAD_COLOR) if p1.is_file() else None
-        self._p2_tmpl = cv2.imread(str(p2), cv2.IMREAD_COLOR) if p2.is_file() else None
+        self._p1_tmpl = cv_imread(td / "minimap_p1.png", cv2.IMREAD_COLOR)
+        self._p2_tmpl = cv_imread(td / "minimap_p2.png", cv2.IMREAD_COLOR)
 
     @property
     def templates_ready(self) -> dict[str, bool]:
@@ -112,13 +112,19 @@ class VanillaMinimapDetector:
             "p2": self._p2_tmpl is not None,
         }
 
-    def crop_minimap(self, full_frame_bgr: np.ndarray) -> np.ndarray:
-        """從完整 1080p 畫面裁切出右上角小地圖區域。"""
+    def crop_minimap(
+        self,
+        full_frame_bgr: np.ndarray,
+        *,
+        region: Optional[dict[str, int]] = None,
+    ) -> np.ndarray:
+        """從完整遊戲畫面裁切出右上角小地圖區域。"""
+        reg = region if region is not None else self.minimap_region
         fh, fw = full_frame_bgr.shape[:2]
-        x1 = max(0, min(int(self.minimap_region.get("left", 1548)), fw - 1))
-        y1 = max(0, min(int(self.minimap_region.get("top", 5)), fh - 1))
-        x2 = max(x1 + 1, min(x1 + int(self.minimap_region.get("width", 362)), fw))
-        y2 = max(y1 + 1, min(y1 + int(self.minimap_region.get("height", 275)), fh))
+        x1 = max(0, min(int(reg.get("left", 1548)), fw - 1))
+        y1 = max(0, min(int(reg.get("top", 5)), fh - 1))
+        x2 = max(x1 + 1, min(x1 + int(reg.get("width", 362)), fw))
+        y2 = max(y1 + 1, min(y1 + int(reg.get("height", 275)), fh))
         return full_frame_bgr[y1:y2, x1:x2]
 
     def analyze_minimap(
@@ -368,6 +374,6 @@ class VanillaMinimapDetector:
         crop = mm_bgr[y1:y2, x1:x2]
         self._templates_path.mkdir(parents=True, exist_ok=True)
         path = self._templates_path / ("minimap_p1.png" if is_p1 else "minimap_p2.png")
-        cv2.imwrite(str(path), crop)
+        cv_imwrite(path, crop)
         self.reload_templates()
         return path

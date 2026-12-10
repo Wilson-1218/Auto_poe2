@@ -138,8 +138,8 @@ class GlobalHotkeyRow(QWidget):
         lay.addWidget(self._btn)
 
         self._clr = QPushButton("✕")
-        self._clr.setFixedWidth(30)
-        set_button_variant(self._clr, "ghost")
+        self._clr.setFixedSize(30, 30)
+        set_button_variant(self._clr, "icon")
         self._clr.clicked.connect(self._clear)
         lay.addWidget(self._clr)
 
@@ -320,8 +320,8 @@ class MacroSlotCard(QFrame):
         r1.addWidget(self._target_combo)
 
         rm_btn = QPushButton("✕")
-        rm_btn.setFixedWidth(30)
-        set_button_variant(rm_btn, "ghost")
+        rm_btn.setFixedSize(30, 30)
+        set_button_variant(rm_btn, "icon")
         rm_btn.clicked.connect(lambda: self._on_remove(self))
         r1.addWidget(rm_btn)
         lay.addLayout(r1)
@@ -349,8 +349,8 @@ class MacroSlotCard(QFrame):
         r3.addWidget(self._hk_btn)
 
         self._hk_clr = QPushButton("✕")
-        self._hk_clr.setFixedWidth(28)
-        set_button_variant(self._hk_clr, "ghost")
+        self._hk_clr.setFixedSize(28, 28)
+        set_button_variant(self._hk_clr, "icon")
         self._hk_clr.clicked.connect(self._clear_hotkey)
         r3.addWidget(self._hk_clr)
 
@@ -1279,8 +1279,8 @@ class MacroTimelineEditor(QWidget):
         lay.addWidget(make_label(f"{act.duration_ms}ms", "mono"))
 
         rm = QPushButton("✕")
-        rm.setFixedWidth(26)
-        set_button_variant(rm, "ghost")
+        rm.setFixedSize(28, 28)
+        set_button_variant(rm, "icon")
         rm.clicked.connect(lambda _c=False, i=idx: self._remove_action(i))
         lay.addWidget(rm)
         return row
