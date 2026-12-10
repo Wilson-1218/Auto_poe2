@@ -45,6 +45,7 @@ class SharedMinimapGrabber:
         self._frame_lock = threading.Lock()
         self._cond = threading.Condition(self._frame_lock)
         self._latest: np.ndarray | None = None
+        self._generation = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -71,12 +72,17 @@ class SharedMinimapGrabber:
 
     def get_frame_bgr(self) -> np.ndarray:
         """取得最新一幀 BGR 複本（由 Follow 執行緒呼叫）。"""
+        _gen, frame = self.get_frame_bgr_with_generation()
+        return frame
+
+    def get_frame_bgr_with_generation(self) -> tuple[int, np.ndarray]:
+        """取得 (generation, BGR 複本)。"""
         with self._cond:
             while self._latest is None and not self._stop.is_set():
                 self._cond.wait(timeout=1.0)
             if self._latest is None:
                 raise RuntimeError("共用小地圖擷取已停止或尚未有畫面")
-            return self._latest.copy()
+            return self._generation, self._latest.copy()
 
     def _run(self) -> None:
         interval = 1.0 / self._fps
@@ -88,6 +94,7 @@ class SharedMinimapGrabber:
                     frame = np.asarray(raw, dtype=np.uint8)[:, :, :3]
                     with self._cond:
                         self._latest = frame
+                        self._generation += 1
                         self._cond.notify_all()
                 except Exception:
                     pass

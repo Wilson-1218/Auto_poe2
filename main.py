@@ -16,10 +16,12 @@
   安裝 ViGEm Bus Driver：https://github.com/ViGEm/ViGEmBus/releases/latest
 """
 
+from core.logging_config import setup_logging
 from ui.app_window import AppWindow
 
 
 def main() -> None:
+    setup_logging()
     app = AppWindow()
     app.mainloop()
 

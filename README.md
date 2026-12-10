@@ -16,7 +16,7 @@
 | 區塊 | 說明 |
 |------|------|
 | **控制器 1 / 2** | 各一支虛擬手把的鍵盤映射與實體手把（XInput）映射 |
-| **巨集** | 載入 JSON 腳本、熱鍵槽位、播放／暫停／停止、全局停止熱鍵 |
+| **巨集** | 載入 JSON 腳本、熱鍵槽位、播放／暫停／停止、全局停止熱鍵；**實體手把切換虛擬槽**（`physical_route_toggle`）；**雙槽同步**（`physical_dual_sync_toggle`，啟用時實體輸入同時映射至虛擬手把 1 與 2，同步進行中會自動暫停跟隨） |
 | **巨集編輯** | 視覺化編輯巨集（按鍵、搖桿、等待等） |
 | **自動跟隨** | 小地圖截圖區域 + HSV；可框選範圍；**偵測逾時**（預設連續 30 秒找不到自身或目標則自動停止，可調或關閉）；**失明維持**（短暫偵測閃斷時可維持上一左搖桿方向，可調或關閉） |
 
@@ -44,10 +44,10 @@ cd Auto_poe2_1.0
 建議 Python 3.10+（依本機環境為準）。
 
 ```bash
-pip install vgamepad customtkinter keyboard opencv-python mss Pillow pathfinding numpy
+pip install -r requirements.txt
 ```
 
-> 實際匯入模組以專案程式為準；進階架構與陷阱見下方 **AGENT_CONTEXT.md**。
+> 含 `vgamepad`、`customtkinter`、`keyboard`、`opencv-python`、`mss`、`Pillow`、`pathfinding`、`numpy`、`pygame`（SDL HID 實體手把）。進階架構見 **AGENT_CONTEXT.md**。
 
 ### 3. 安裝 ViGEm Bus
 

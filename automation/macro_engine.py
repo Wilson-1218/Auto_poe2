@@ -33,7 +33,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from core.constants import BUTTON_NAME_TO_CONST
+from core.constants import (
+    BUTTON_NAME_TO_CONST,
+    MACRO_VALID_BUTTONS,
+    TRIGGER_BUTTON_NAMES,
+)
 from core.gamepad_manager import GamepadManager
 
 
@@ -105,6 +109,7 @@ class MacroEngine:
         self._is_paused: bool = False
         self._current_action_index: int = 0
         self._controller_override: int | None = None
+        self._active_controllers: set[int] = set()
 
         self.on_progress: Callable[[int, int], None] | None = None
         self.on_finished: Callable[[], None] | None = None
@@ -207,10 +212,10 @@ class MacroEngine:
                 raise ValueError(
                     f"actions[{index}] type='{action_type}' 缺少 'button' 欄位。"
                 )
-            if btn not in BUTTON_NAME_TO_CONST:
+            if btn not in MACRO_VALID_BUTTONS:
                 raise ValueError(
                     f"actions[{index}] button='{btn}' 無效。\n"
-                    f"有效按鍵：{', '.join(BUTTON_NAME_TO_CONST.keys())}"
+                    f"有效按鍵：{', '.join(sorted(MACRO_VALID_BUTTONS))}"
                 )
 
         if action_type == "joystick":
@@ -277,6 +282,7 @@ class MacroEngine:
         self._is_paused = False
         self._current_action_index = 0
         self._controller_override = controller_override
+        self._active_controllers.clear()
         self._is_running = True
 
         self._thread = threading.Thread(
@@ -297,11 +303,28 @@ class MacroEngine:
             self._thread.join(timeout=2.0)
         self._thread = None
 
-        if self._script:
+        self._release_all_outputs()
+
+    def _resolve_controller(self, action: MacroAction, script: MacroScript) -> int:
+        if action.controller is not None:
+            return action.controller
+        if self._controller_override is not None:
+            return self._controller_override
+        return script.controller
+
+    def _release_all_outputs(self) -> None:
+        """停止或結束時釋放巨集可能佔用的虛擬手把輸入。"""
+        controllers: set[int] = set(self._active_controllers)
+        if self._script is not None:
+            controllers.add(self._script.controller)
+        if self._controller_override is not None:
+            controllers.add(self._controller_override)
+        for ctrl in controllers:
             try:
-                self._manager.reset_all(self._script.controller)
+                self._manager.reset_all(ctrl)
             except Exception:
                 pass
+        self._active_controllers.clear()
 
     def pause(self) -> None:
         """暫停執行（呼叫 resume() 繼續）。"""
@@ -337,15 +360,8 @@ class MacroEngine:
                     self._current_action_index = idx
                     self._fire_progress(idx, len(script.actions))
 
-                    ctrl = (
-                        action.controller
-                        if action.controller is not None
-                        else (
-                            self._controller_override
-                            if self._controller_override is not None
-                            else script.controller
-                        )
-                    )
+                    ctrl = self._resolve_controller(action, script)
+                    self._active_controllers.add(ctrl)
                     self._execute_action(action, ctrl)
 
                 if not script.loop or self._stop_event.is_set():
@@ -357,27 +373,46 @@ class MacroEngine:
         finally:
             self._is_running = False
             self._is_paused = False
+            self._release_all_outputs()
             if not self._stop_event.is_set():
                 self._fire_finished()
+
+    def _trigger_side_for_button(self, button: str) -> str | None:
+        return TRIGGER_BUTTON_NAMES.get(button)
 
     def _execute_action(self, action: MacroAction, ctrl: int) -> None:
         """執行單一動作。"""
         t = action.type
 
         if t == "button_press":
-            btn_const = BUTTON_NAME_TO_CONST[action.button]
-            self._manager.press_button(ctrl, btn_const)
-            self._interruptible_sleep(action.duration_ms / 1000.0)
-            if not self._stop_event.is_set():
-                self._manager.release_button(ctrl, btn_const)
+            trig_side = self._trigger_side_for_button(action.button)
+            if trig_side:
+                self._manager.set_trigger(ctrl, trig_side, 255)
+                self._interruptible_sleep(action.duration_ms / 1000.0)
+                if not self._stop_event.is_set():
+                    self._manager.set_trigger(ctrl, trig_side, 0)
+            else:
+                btn_const = BUTTON_NAME_TO_CONST[action.button]
+                self._manager.press_button(ctrl, btn_const)
+                self._interruptible_sleep(action.duration_ms / 1000.0)
+                if not self._stop_event.is_set():
+                    self._manager.release_button(ctrl, btn_const)
 
         elif t == "button_hold":
-            btn_const = BUTTON_NAME_TO_CONST[action.button]
-            self._manager.press_button(ctrl, btn_const)
+            trig_side = self._trigger_side_for_button(action.button)
+            if trig_side:
+                self._manager.set_trigger(ctrl, trig_side, 255)
+            else:
+                btn_const = BUTTON_NAME_TO_CONST[action.button]
+                self._manager.press_button(ctrl, btn_const)
 
         elif t == "button_release":
-            btn_const = BUTTON_NAME_TO_CONST[action.button]
-            self._manager.release_button(ctrl, btn_const)
+            trig_side = self._trigger_side_for_button(action.button)
+            if trig_side:
+                self._manager.set_trigger(ctrl, trig_side, 0)
+            else:
+                btn_const = BUTTON_NAME_TO_CONST[action.button]
+                self._manager.release_button(ctrl, btn_const)
 
         elif t == "joystick":
             self._manager.joystick_move(ctrl, action.x, action.y, action.stick)
@@ -386,19 +421,10 @@ class MacroEngine:
                 self._manager.joystick_move(ctrl, 0.0, 0.0, action.stick)
 
         elif t == "trigger":
-            gamepad = self._manager._get_gamepad(ctrl)
-            if action.stick == "right":
-                gamepad.right_trigger(value=action.value)
-            else:
-                gamepad.left_trigger(value=action.value)
-            gamepad.update()
+            self._manager.set_trigger(ctrl, action.stick, action.value)
             self._interruptible_sleep(action.duration_ms / 1000.0)
             if not self._stop_event.is_set():
-                if action.stick == "right":
-                    gamepad.right_trigger(value=0)
-                else:
-                    gamepad.left_trigger(value=0)
-                gamepad.update()
+                self._manager.set_trigger(ctrl, action.stick, 0)
 
         elif t == "wait":
             self._interruptible_sleep(action.duration_ms / 1000.0)

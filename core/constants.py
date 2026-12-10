@@ -47,6 +47,17 @@ STICK_NAMES: list[str] = list(STICK_NAME_TO_AXIS.keys())
 # 後半段附上搖桿選項，讓使用者可把鍵盤鍵映射到左搖桿
 BUTTON_NAMES: list[str] = list(BUTTON_DISPLAY_NAMES.keys()) + STICK_NAMES
 
+# ── 巨集專用板機按鍵（LT/RT 為類比板機，不加入 BUTTON_NAMES 避免鍵盤映射誤用）──
+TRIGGER_BUTTON_NAMES: dict[str, str] = {"LT": "left", "RT": "right"}
+
+MACRO_BUTTON_NAMES: list[str] = (
+    list(BUTTON_DISPLAY_NAMES.keys()) + list(TRIGGER_BUTTON_NAMES.keys())
+)
+
+MACRO_VALID_BUTTONS: set[str] = (
+    set(BUTTON_NAME_TO_CONST.keys()) | set(TRIGGER_BUTTON_NAMES.keys())
+)
+
 
 # ── 實體手把按鈕常數（Switch Pro Controller 標籤）────────────────────────────
 # XInput 事件代碼 -> 友善顯示名稱
@@ -68,6 +79,9 @@ PHYSICAL_BUTTON_DISPLAY: dict[str, str] = {
     "DPAD_DOWN":  "D-PAD ↓",
     "DPAD_LEFT":  "D-PAD ←",
     "DPAD_RIGHT": "D-PAD →",
+    # SDL paddle1/paddle2（部分 HID 手把；XInput 模式通常無獨立背鍵訊號）
+    "BTN_PADDLE_L": "L4 背鍵（左）",
+    "BTN_PADDLE_R": "R4 背鍵（右）",
 }
 
 # 實體按鍵代碼清單（供 CTkComboBox values 使用）

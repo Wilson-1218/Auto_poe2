@@ -14,30 +14,26 @@ ui/follow_slot_panel.py
 from __future__ import annotations
 
 import tkinter as tk
-from datetime import datetime
-from tkinter import filedialog, messagebox
+from pathlib import Path
+from tkinter import messagebox
 from typing import Callable, Optional
 
-import cv2
 import customtkinter as ctk
-import keyboard
 import numpy as np
 
 from automation.follow_controller import FollowController, FollowState, STATUS_TEXT, STATUS_COLOR
-from core.constants import PHYSICAL_BUTTON_DISPLAY, PHYSICAL_DISPLAY_TO_CODE
 from core.gamepad_manager import GamepadManager
+from core.feedback_sound import play_follow_off, play_follow_on
 from core.hotkey_spec import (
-    PAD_COMBO_NONE_LABEL,
     format_hotkey_display,
-    hotkeys_equivalent,
-    is_pad_hotkey,
     normalize_hotkey_spec,
-    parse_pad_code,
 )
+from core.hotkey_capture import KeyboardCaptureSession
 from core.hotkey_manager import HotkeyManager
-from core.physical_gamepad import XINPUT_AVAILABLE
-from core.profile_manager import ProfileManager, CONTROLLER_COUNT, FOLLOW_SLOT_COUNT
-from ui.capture_region_picker import grab_virtual_desktop_bgr, open_capture_region_picker
+from core.controller_gate import ControllerGate
+from core.profile_manager import ProfileManager, CONTROLLER_COUNT
+from ui.follow_debug_window import FollowDebugWindowMixin
+from ui.follow_hotkey_row import FollowHotkeyRowMixin
 from ui.follow_preview import follow_preview_needs_decoded_bgr
 from ui.follow_ui_constants import (
     FOLLOW_CANVAS_W,
@@ -46,30 +42,27 @@ from ui.follow_ui_constants import (
     FOLLOW_DEBUG_H,
     PREVIEW_FRAME_STRIDE,
 )
-from vision.hsv_from_roi import grab_region_bgr, hsv_bounds_from_bgr_roi
+from ui.follow_vision_settings import FollowVisionSettingsMixin
+from ui.theme import (
+    FONT_BODY,
+    FONT_H2,
+    FONT_MONO,
+    FONT_SM,
+    FONT_TITLE,
+    HINT_GRAY,
+)
+from vision.shared_minimap_analysis import SharedMinimapAnalysis
 from vision.shared_minimap_grab import SharedMinimapGrabber
 
-# 最小化後等待使用者切回遊戲再擷取全桌面（毫秒）
-_SCREEN_PICK_DELAY_MS = 600
-
-# 框選 HSV 套用目標：顯示字串 → _hsv_vars 鍵
-_HSV_ROI_GROUP_CHOICES: dict[str, str] = {
-    "自身（綠）": "self",
-    "目標（洋紅）": "target",
-    "牆壁（黃）": "wall",
-}
-
-# 字體常數（與 app_window.py 保持一致）
-FONT_H1 = ("Microsoft JhengHei", 24, "bold")
-FONT_H2 = ("Microsoft JhengHei", 18, "bold")
-FONT_BODY = ("Microsoft JhengHei", 14)
-FONT_SM = ("Microsoft JhengHei", 12)
-FONT_MONO = ("Consolas", 13)
-FONT_TITLE = FONT_H2
-HINT_GRAY = "#A0A0A0"
+_BLINK_BUTTON_CHOICES: tuple[str, ...] = ("A", "B", "X", "Y")
 
 
-class FollowSlotPanel(ctk.CTkFrame):
+class FollowSlotPanel(
+    FollowHotkeyRowMixin,
+    FollowVisionSettingsMixin,
+    FollowDebugWindowMixin,
+    ctk.CTkFrame,
+):
     """
     單個跟隨槽 UI 面板。
 
@@ -89,11 +82,22 @@ class FollowSlotPanel(ctk.CTkFrame):
     """
 
     _FOLLOW_CANVAS_W = FOLLOW_CANVAS_W
+
+
     _FOLLOW_CANVAS_H = FOLLOW_CANVAS_H
+
+
     _DBG_W = FOLLOW_DEBUG_W
+
+
     _DBG_H = FOLLOW_DEBUG_H
+
+
     _PREVIEW_FRAME_STRIDE = PREVIEW_FRAME_STRIDE
+
+
     _SAVE_DEBOUNCE_MS = 400
+
 
     def __init__(
         self,
@@ -104,7 +108,10 @@ class FollowSlotPanel(ctk.CTkFrame):
         hotkey_manager: HotkeyManager,
         *,
         shared_grabber: SharedMinimapGrabber | None = None,
+        shared_analysis: SharedMinimapAnalysis | None = None,
         is_tab_visible: Callable[[], bool] | None = None,
+        is_dual_sync_active: Callable[[], bool] | None = None,
+        controller_gate: ControllerGate | None = None,
     ) -> None:
         super().__init__(parent, fg_color="transparent")
 
@@ -112,10 +119,16 @@ class FollowSlotPanel(ctk.CTkFrame):
         self._profiles     = profile_manager
         self._get_manager  = get_manager
         self._hotkey_manager = hotkey_manager
+        self._controller_gate = controller_gate
         self._shared_grabber: SharedMinimapGrabber | None = shared_grabber
+        self._shared_analysis: SharedMinimapAnalysis | None = shared_analysis
         self._is_tab_visible = (
             is_tab_visible if is_tab_visible is not None else (lambda: True)
         )
+        self._is_dual_sync_active = (
+            is_dual_sync_active if is_dual_sync_active is not None else (lambda: False)
+        )
+        self._paused_by_dual_sync: bool = False
         self._save_debounce_after: Optional[str] = None
         self._preview_frame_counter = 0
         self._last_follow_status: str = "stopped"
@@ -128,10 +141,12 @@ class FollowSlotPanel(ctk.CTkFrame):
         self._follow_debug_win: ctk.CTkToplevel | None = None
         self._follow_debug_canvas: tk.Canvas | None = None
         self._follow_debug_photo: tk.PhotoImage | None = None
+        self._follow_reporter: object | None = None
+        self._pending_follow_state: FollowState | None = None
+        self._follow_update_scheduled: bool = False
 
         # 熱鍵捕獲狀態
-        self._follow_hk_hook: Callable | None = None
-        self._follow_hk_hook_fired: list[bool] = [False]
+        self._hk_capture_session: KeyboardCaptureSession | None = None
         self._follow_pad_combo_suppress: bool = False
 
         self._build_ui()
@@ -142,15 +157,43 @@ class FollowSlotPanel(ctk.CTkFrame):
     def slot_index(self) -> int:
         return self._slot_index
 
+    @property
+    def controller_index(self) -> int:
+        if hasattr(self, "_ctrl_var"):
+            return int(self._ctrl_var.get())
+        return int(
+            self._profiles.get_follow_settings(self._slot_index).get("controller", 0)
+        )
+
+    @property
+    def is_follow_running(self) -> bool:
+        return self._ctrl is not None and self._ctrl.is_running
+
+    def pause_for_controller_gate(self) -> None:
+        """被巨集搶佔同控制器時停止跟隨。"""
+        if self._ctrl is not None and self._ctrl.is_running:
+            self._ctrl.stop(join=True)
+            self._refresh_start_btn()
+
+
     def set_shared_grabber(self, grabber: SharedMinimapGrabber | None) -> None:
         self._shared_grabber = grabber
         if self._ctrl is not None:
             self._ctrl.shared_minimap_grabber = grabber
 
+    def set_shared_analysis(self, analysis: SharedMinimapAnalysis | None) -> None:
+        self._shared_analysis = analysis
+        if self._ctrl is not None:
+            self._ctrl.shared_minimap_analysis = analysis
+            if analysis is not None:
+                self._ctrl.shared_minimap_grabber = None
+
+
     def flush_pending_save(self) -> None:
         self._cancel_save_debounce()
         if hasattr(self, "_ctrl_var"):
             self._persist_settings()
+
 
     def reregister_follow_hotkey_if_active(self) -> None:
         """模擬執行中、全局熱鍵曾 unregister_all 後，依設定檔重新登記本槽跟隨熱鍵。"""
@@ -165,6 +208,7 @@ class FollowSlotPanel(ctk.CTkFrame):
             self._hotkey_manager.register(hk, lambda: self.after(0, self._toggle_follow))
         except Exception:
             pass
+
 
     def reload_ui_from_profile(self) -> None:
         """從 ProfileManager（已與磁碟同步）重新套用本槽 UI；不觸發 debounce 寫檔。"""
@@ -184,42 +228,83 @@ class FollowSlotPanel(ctk.CTkFrame):
         self._mag_lbl.configure(text=f"{self._mag_var.get():.2f}")
 
         self._invert_var.set(bool(fs.get("invert_y", False)))
-        self._pick_far_var.set(bool(fs.get("follow_pick_farthest_target", True)))
+        self._pick_far_var.set(bool(fs.get("follow_pick_farthest_target", False)))
         self._pick_self_center_var.set(
             bool(fs.get("follow_pick_closest_self_center", True))
         )
 
-        self._margin_var.set(int(fs.get("wall_margin_px", 5)))
-        self._margin_lbl.configure(text=f"{self._margin_var.get()} px")
+        if hasattr(self, "_blink_enabled_var"):
+            self._blink_enabled_var.set(bool(fs.get("follow_blink_enabled", False)))
+            _bb = str(fs.get("follow_blink_button", "B"))
+            if _bb not in _BLINK_BUTTON_CHOICES:
+                _bb = "B"
+            self._blink_button_var.set(_bb)
+            _bd = max(40.0, min(150.0, float(fs.get("follow_blink_min_distance_px", 80.0))))
+            self._blink_dist_var.set(_bd)
+            if hasattr(self, "_blink_dist_lbl"):
+                self._blink_dist_lbl.configure(text=f"{int(_bd)} px")
+            _bc = max(1.0, min(10.0, float(fs.get("follow_blink_cooldown_sec", 3.0))))
+            self._blink_cd_var.set(_bc)
+            if hasattr(self, "_blink_cd_lbl"):
+                self._blink_cd_lbl.configure(text=f"{_bc:.1f} 秒")
 
-        _fps = max(1, min(20, int(round(float(fs.get("follow_update_fps", 5.0))))))
+        self._margin_var.set(int(fs.get("wall_margin_px", 8)))
+        if hasattr(self, "_margin_lbl"):
+            self._margin_lbl.configure(text=f"{self._margin_var.get()} px")
+
+        _fps = max(1, min(20, int(round(float(fs.get("follow_update_fps", 8.0))))))
         self._follow_fps_var.set(_fps)
-        self._follow_fps_lbl.configure(text=f"{_fps} Hz")
+        if hasattr(self, "_follow_fps_lbl"):
+            self._follow_fps_lbl.configure(text=f"{_fps} Hz")
 
-        _coast = max(0.0, min(1.0, float(fs.get("coast_stick_sec", 0.35))))
+        _coast = max(0.0, min(2.0, float(fs.get("coast_stick_sec", 1.0))))
         self._coast_var.set(_coast)
-        self._coast_lbl.configure(
-            text="關閉" if _coast < 0.001 else f"{_coast:.2f} 秒",
-        )
+        if hasattr(self, "_coast_lbl"):
+            self._coast_lbl.configure(
+                text="關閉" if _coast < 0.001 else f"{_coast:.2f} 秒",
+            )
 
         _lt = max(0, min(120, int(round(float(fs.get("lost_timeout_sec", 30))))))
         self._lost_timeout_var.set(_lt)
-        self._lost_timeout_lbl.configure(
-            text="關閉" if _lt == 0 else f"{_lt} 秒",
-        )
+        if hasattr(self, "_lost_timeout_lbl"):
+            self._lost_timeout_lbl.configure(
+                text="關閉" if _lt == 0 else f"{_lt} 秒",
+            )
 
         self._debug_var.set(bool(fs.get("debug_mode", False)))
+
+        if hasattr(self, "_report_enabled_var"):
+            self._report_enabled_var.set(bool(fs.get("follow_report_enabled", False)))
+            _riv = max(2.0, min(30.0, float(fs.get("follow_report_interval_sec", 5.0))))
+            self._report_interval_var.set(_riv)
+            if hasattr(self, "_report_interval_lbl"):
+                self._report_interval_lbl.configure(text=f"{_riv:.0f} 秒")
+            self._report_events_var.set(
+                bool(fs.get("follow_report_events_enabled", True))
+            )
+            self._report_output_var.set(
+                str(fs.get("follow_report_output_dir", "reports"))
+            )
+            self._report_save_raw_var.set(
+                bool(fs.get("follow_report_save_raw", False))
+            )
+            self._report_save_mask_var.set(
+                bool(fs.get("follow_report_save_wall_mask", False))
+            )
+            self._report_max_frames_var.set(
+                max(50, min(2000, int(fs.get("follow_report_max_frames", 500))))
+            )
 
         _def_hk = "f9" if self._slot_index == 0 else "f10"
         hk_saved = normalize_hotkey_spec(str(fs.get("follow_hotkey", _def_hk))) or _def_hk
         self._hotkey_var.set(hk_saved)
         fd = format_hotkey_display(hk_saved)
-        self._hk_btn.configure(
-            text=f"[{fd}]",
-            fg_color=("gray75", "gray25"),
-            hover_color=("gray65", "gray32"),
-        )
-        self._hk_badge.configure(text=f"[{fd}]")
+        if hasattr(self, "_hk_btn"):
+            self._hk_btn.configure(
+                text=f"[{fd}]",
+                fg_color=("gray75", "gray25"),
+                hover_color=("gray65", "gray32"),
+            )
         self._sync_follow_pad_combo()
 
         cr = fs.get(
@@ -248,15 +333,18 @@ class FollowSlotPanel(ctk.CTkFrame):
                     g[f"{ch}_l"].set(str(int(lv[i])))
                     g[f"{ch}_u"].set(str(int(uv[i])))
 
+
     def on_simulation_start(self) -> None:
         """模擬啟動後呼叫：建立 FollowController 並啟用按鈕。"""
         manager = self._get_manager()
         if manager is None:
             return
         self._ctrl = FollowController(manager)
-        if self._shared_grabber is not None:
+        if self._shared_analysis is not None:
+            self._ctrl.shared_minimap_analysis = self._shared_analysis
+        elif self._shared_grabber is not None:
             self._ctrl.shared_minimap_grabber = self._shared_grabber
-        self._ctrl.on_update   = lambda s: self.after(0, lambda st=s: self._on_follow_update(st))
+        self._ctrl.on_update = self._schedule_follow_update
         self._ctrl.on_finished = lambda: self.after(0, self._on_follow_finished)
         self._ctrl.on_error    = lambda e: self.after(0, lambda err=e: self._on_follow_error(err))
         self._refresh_start_btn()
@@ -273,17 +361,38 @@ class FollowSlotPanel(ctk.CTkFrame):
             except Exception:
                 pass
 
+
     def on_simulation_stop(self) -> None:
         """模擬停止前呼叫：停止並釋放 FollowController，解除熱鍵。"""
+        self._paused_by_dual_sync = False
+        self._follow_reporter = None
+        self._pending_follow_state = None
+        self._follow_update_scheduled = False
         if self._ctrl:
+            self._ctrl.reporter = None
             self._ctrl.close()
             self._ctrl = None
         self._close_debug_win_only()
         self._refresh_start_btn()
 
-        # 解除此槽的跟隨熱鍵（由 HotkeyManager.unregister_all() 統一清除，此處可略）
 
-    # ── UI 建構 ───────────────────────────────────────────────────────────
+    def pause_for_dual_sync(self) -> None:
+        """雙槽同步開啟時暫停跟隨（若正在運行）。"""
+        if self._ctrl is None or not self._ctrl.is_running:
+            return
+        self._paused_by_dual_sync = True
+        self._ctrl.stop(join=True)
+        self._close_debug_win()
+        self._refresh_start_btn()
+
+
+    def resume_after_dual_sync(self) -> None:
+        """雙槽同步關閉後恢復先前因同步而暫停的跟隨。"""
+        if not self._paused_by_dual_sync or self._ctrl is None:
+            return
+        self._paused_by_dual_sync = False
+        self._start_follow()
+
 
     def _build_ui(self) -> None:
         try:
@@ -295,29 +404,19 @@ class FollowSlotPanel(ctk.CTkFrame):
             ).pack(expand=True)
             return
 
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-
-        scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        scroll.grid(row=0, column=0, sticky="nsew")
-        scroll.grid_columnconfigure(0, weight=1)
-        scroll.grid_rowconfigure(0, weight=1)
-
-        main_tabs = ctk.CTkTabview(scroll, corner_radius=8)
-        main_tabs.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
-        main_tabs.add("跟隨")
-        main_tabs.add("截圖與顏色")
-        tab_follow = main_tabs.tab("跟隨")
-        tab_vision = main_tabs.tab("截圖與顏色")
-        tab_follow.grid_columnconfigure(0, weight=0)
-        tab_follow.grid_columnconfigure(1, weight=1)
-        tab_vision.grid_columnconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=0)
+        self.grid_columnconfigure(1, weight=1)
 
         # ── 讀取設定 ──────────────────────────────────────────────────
         _fs = self._profiles.get_follow_settings(self._slot_index)
+        self._init_extended_setting_vars(_fs)
+        _def_hk = "f9" if self._slot_index == 0 else "f10"
+        _hk_raw = _fs.get("follow_hotkey", _def_hk)
+        _hk_saved = normalize_hotkey_spec(str(_hk_raw)) or _def_hk
+        self._hotkey_var = tk.StringVar(value=_hk_saved)
 
         # ── 小地圖預覽卡片（左欄）──────────────────────────────────────
-        map_card = ctk.CTkFrame(tab_follow, corner_radius=10)
+        map_card = ctk.CTkFrame(self, corner_radius=10)
         map_card.grid(row=0, column=0, sticky="nw", padx=(8, 4), pady=(8, 4))
         map_card.grid_columnconfigure(0, weight=1)
 
@@ -355,7 +454,7 @@ class FollowSlotPanel(ctk.CTkFrame):
         )
 
         # ── 右欄：狀態 + 按鈕 ─────────────────────────────────────────
-        right_col = ctk.CTkFrame(tab_follow, fg_color="transparent")
+        right_col = ctk.CTkFrame(self, fg_color="transparent")
         right_col.grid(row=0, column=1, sticky="new", padx=(4, 8), pady=(8, 4))
 
         # ── 狀態卡片 ───────────────────────────────────────────────────
@@ -414,32 +513,13 @@ class FollowSlotPanel(ctk.CTkFrame):
 
         ctk.CTkLabel(
             btn_card,
-            text="需先啟動模擬  ·  小地圖可見且兩標記可偵測",
+            text="需先啟動模擬",
             font=FONT_SM,
             text_color=HINT_GRAY,
         ).pack(side="left", padx=(10, 0))
 
-        _def_hk = "f9" if self._slot_index == 0 else "f10"
-        _hk_raw = _fs.get("follow_hotkey", _def_hk)
-        _hk_saved = normalize_hotkey_spec(str(_hk_raw)) or _def_hk
-
-        self._hk_badge = ctk.CTkLabel(
-            btn_card,
-            text=f"[{format_hotkey_display(_hk_saved)}]",
-            font=FONT_MONO,
-            fg_color=("gray75", "gray25"),
-            corner_radius=4,
-        )
-        self._hk_badge.pack(side="right", padx=(0, 12))
-        ctk.CTkLabel(
-            btn_card,
-            text="熱鍵",
-            font=FONT_SM,
-            text_color=HINT_GRAY,
-        ).pack(side="right", padx=(0, 4))
-
         # ── 設定卡片（全寬）──────────────────────────────────────────
-        cfg_card = ctk.CTkFrame(tab_follow, corner_radius=10)
+        cfg_card = ctk.CTkFrame(self, corner_radius=10)
         cfg_card.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=4)
         cfg_card.grid_columnconfigure(1, weight=1)
 
@@ -523,43 +603,219 @@ class FollowSlotPanel(ctk.CTkFrame):
             command=self._schedule_save_settings,
         ).grid(row=2, column=3, sticky="w", padx=(0, 14), pady=8)
 
-        self._pick_far_var = ctk.BooleanVar(
-            value=bool(_fs.get("follow_pick_farthest_target", True))
-        )
+        tools_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
+        tools_row.grid(row=3, column=0, columnspan=4, sticky="ew", padx=14, pady=(4, 10))
+
+        ctk.CTkButton(
+            tools_row, text="進階設定…", width=100, height=28,
+            fg_color="transparent", border_width=1,
+            command=self._open_advanced_settings,
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            tools_row, text="截圖與顏色…", width=110, height=28,
+            fg_color="transparent", border_width=1,
+            command=self._open_vision_settings,
+        ).pack(side="left", padx=(0, 8))
+
         ctk.CTkCheckBox(
-            cfg_card,
-            text="雙明顯目標時跟隨較遠者（小地圖上離自身較遠；依目標色 HSV 多塊）",
+            tools_row, text="偵錯視窗",
+            variable=self._debug_var,
+            font=FONT_BODY,
+            command=lambda: (
+                self._on_debug_toggled(),
+                self._schedule_save_settings(),
+            ),
+        ).pack(side="left")
+
+
+    def _init_extended_setting_vars(self, fs: dict) -> None:
+        """進階／視覺設定變數（主畫面僅保留基本項，其餘在彈窗）。"""
+        self._pick_far_var = ctk.BooleanVar(
+            value=bool(fs.get("follow_pick_farthest_target", False))
+        )
+        self._pick_self_center_var = ctk.BooleanVar(
+            value=bool(fs.get("follow_pick_closest_self_center", True))
+        )
+        self._blink_enabled_var = ctk.BooleanVar(
+            value=bool(fs.get("follow_blink_enabled", False))
+        )
+        _blink_btn = str(fs.get("follow_blink_button", "B"))
+        if _blink_btn not in _BLINK_BUTTON_CHOICES:
+            _blink_btn = "B"
+        self._blink_button_var = tk.StringVar(value=_blink_btn)
+        _blink_dist = max(40.0, min(150.0, float(fs.get("follow_blink_min_distance_px", 80.0))))
+        self._blink_dist_var = ctk.DoubleVar(value=_blink_dist)
+        _blink_cd = max(1.0, min(10.0, float(fs.get("follow_blink_cooldown_sec", 3.0))))
+        self._blink_cd_var = ctk.DoubleVar(value=_blink_cd)
+        self._margin_var = ctk.IntVar(value=int(fs.get("wall_margin_px", 8)))
+        _fps_default = max(1, min(20, int(round(float(fs.get("follow_update_fps", 8.0))))))
+        self._follow_fps_var = ctk.IntVar(value=_fps_default)
+        _coast_default = max(0.0, min(2.0, float(fs.get("coast_stick_sec", 1.0))))
+        self._coast_var = tk.DoubleVar(value=_coast_default)
+        _lt_default = max(0, min(120, int(round(float(fs.get("lost_timeout_sec", 30))))))
+        self._lost_timeout_var = ctk.IntVar(value=_lt_default)
+        self._debug_var = ctk.BooleanVar(value=bool(fs.get("debug_mode", False)))
+
+        self._report_enabled_var = ctk.BooleanVar(
+            value=bool(fs.get("follow_report_enabled", False))
+        )
+        _report_iv = max(2.0, min(30.0, float(fs.get("follow_report_interval_sec", 5.0))))
+        self._report_interval_var = ctk.DoubleVar(value=_report_iv)
+        self._report_events_var = ctk.BooleanVar(
+            value=bool(fs.get("follow_report_events_enabled", True))
+        )
+        self._report_output_var = tk.StringVar(
+            value=str(fs.get("follow_report_output_dir", "reports"))
+        )
+        self._report_save_raw_var = ctk.BooleanVar(
+            value=bool(fs.get("follow_report_save_raw", False))
+        )
+        self._report_save_mask_var = ctk.BooleanVar(
+            value=bool(fs.get("follow_report_save_wall_mask", False))
+        )
+        _max_f = max(50, min(2000, int(fs.get("follow_report_max_frames", 500))))
+        self._report_max_frames_var = ctk.IntVar(value=_max_f)
+
+        _cr = fs.get("capture_region", {"top": 10, "left": 1562, "width": 344, "height": 251})
+        self._cap_vars = {
+            key: ctk.StringVar(value=str(_cr.get(key, default)))
+            for key, default in (
+                ("left", 1562), ("top", 10), ("width", 344), ("height", 251)
+            )
+        }
+
+        self._hsv_vars = {}
+        _hsv_groups = [
+            ("self", "self_hsv_lower", "self_hsv_upper"),
+            ("target", "target_hsv_lower", "target_hsv_upper"),
+            ("wall", "wall_hsv_lower", "wall_hsv_upper"),
+        ]
+        for grp_key, lower_key, upper_key in _hsv_groups:
+            lower_vals = fs.get(lower_key, [0, 0, 0])
+            upper_vals = fs.get(upper_key, [179, 255, 255])
+            self._hsv_vars[grp_key] = {}
+            for i, ch in enumerate(["h", "s", "v"]):
+                self._hsv_vars[grp_key][f"{ch}_l"] = ctk.StringVar(
+                    value=str(int(lower_vals[i]))
+                )
+                self._hsv_vars[grp_key][f"{ch}_u"] = ctk.StringVar(
+                    value=str(int(upper_vals[i]))
+                )
+
+
+    def _open_advanced_settings(self) -> None:
+        from ui.settings_window import open_settings_window
+
+        fs = self._profiles.get_follow_settings(self._slot_index)
+        win, body = open_settings_window(
+            self,
+            title=f"跟隨 {self._slot_index + 1} · 進階設定",
+            width=580,
+            height=720,
+            scrollable=False,
+        )
+        self._build_advanced_settings_ui(body, fs)
+        win.protocol("WM_DELETE_WINDOW", lambda: (win.grab_release(), win.destroy()))
+
+
+    def _build_advanced_settings_ui(self, parent: ctk.CTkFrame, fs: dict) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkCheckBox(
+            parent,
+            text="雙目標時跟隨較遠者",
             variable=self._pick_far_var,
             font=FONT_BODY,
             command=self._schedule_save_settings,
-        ).grid(row=3, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(2, 4))
+        ).grid(row=0, column=0, sticky="w", pady=(0, 4))
 
-        self._pick_self_center_var = ctk.BooleanVar(
-            value=bool(_fs.get("follow_pick_closest_self_center", True))
-        )
         ctk.CTkCheckBox(
-            cfg_card,
-            text="雙明顯自身標記時選接近畫面中心者（依自身色 HSV 多塊；小地圖中心）",
+            parent,
+            text="雙自身標記時選接近畫面中心者",
             variable=self._pick_self_center_var,
             font=FONT_BODY,
             command=self._schedule_save_settings,
-        ).grid(row=4, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(2, 4))
+        ).grid(row=1, column=0, sticky="w", pady=(0, 8))
 
-        # 牆壁距離
-        ctk.CTkLabel(cfg_card, text="牆壁距離", font=FONT_BODY).grid(
-            row=5, column=0, sticky="w", padx=(14, 6), pady=8,
-        )
-        self._margin_var = ctk.IntVar(value=_fs["wall_margin_px"])
-        margin_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        margin_row.grid(row=5, column=1, sticky="w", padx=(0, 20), pady=8)
+        ctk.CTkCheckBox(
+            parent,
+            text="啟用遠距閃現",
+            variable=self._blink_enabled_var,
+            font=FONT_BODY,
+            command=self._schedule_save_settings,
+        ).grid(row=2, column=0, sticky="w", pady=(0, 4))
+
+        blink_row = ctk.CTkFrame(parent, fg_color="transparent")
+        blink_row.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        ctk.CTkLabel(blink_row, text="閃現鍵", font=FONT_BODY).pack(side="left", padx=(0, 6))
+        ctk.CTkComboBox(
+            blink_row,
+            values=list(_BLINK_BUTTON_CHOICES),
+            variable=self._blink_button_var,
+            width=70,
+            height=26,
+            command=lambda _v: self._schedule_save_settings(),
+        ).pack(side="left", padx=(0, 16))
+        ctk.CTkLabel(blink_row, text="距離", font=FONT_BODY).pack(side="left", padx=(0, 6))
+        blink_dist_row = ctk.CTkFrame(blink_row, fg_color="transparent")
+        blink_dist_row.pack(side="left", padx=(0, 16))
         ctk.CTkSlider(
-            margin_row, from_=0, to=20, number_of_steps=20, width=130,
+            blink_dist_row, from_=40, to=150, number_of_steps=110, width=100,
+            variable=self._blink_dist_var,
+        ).pack(side="left")
+        self._blink_dist_lbl = ctk.CTkLabel(
+            blink_dist_row,
+            text=f"{int(self._blink_dist_var.get())} px",
+            font=FONT_BODY, width=44,
+        )
+        self._blink_dist_lbl.pack(side="left", padx=(4, 0))
+        self._blink_dist_var.trace_add(
+            "write",
+            lambda *_: (
+                self._blink_dist_lbl.configure(
+                    text=f"{int(self._blink_dist_var.get())} px"
+                ),
+                self._schedule_save_settings(),
+            ),
+        )
+        ctk.CTkLabel(blink_row, text="冷卻", font=FONT_BODY).pack(side="left", padx=(0, 6))
+        blink_cd_row = ctk.CTkFrame(blink_row, fg_color="transparent")
+        blink_cd_row.pack(side="left")
+        ctk.CTkSlider(
+            blink_cd_row, from_=1.0, to=10.0, number_of_steps=18, width=100,
+            variable=self._blink_cd_var,
+        ).pack(side="left")
+        self._blink_cd_lbl = ctk.CTkLabel(
+            blink_cd_row,
+            text=f"{self._blink_cd_var.get():.1f} 秒",
+            font=FONT_BODY, width=52,
+        )
+        self._blink_cd_lbl.pack(side="left", padx=(4, 0))
+        self._blink_cd_var.trace_add(
+            "write",
+            lambda *_: (
+                self._blink_cd_lbl.configure(
+                    text=f"{self._blink_cd_var.get():.1f} 秒"
+                ),
+                self._schedule_save_settings(),
+            ),
+        )
+
+        r = 4
+        ctk.CTkLabel(parent, text="牆壁距離", font=FONT_BODY).grid(
+            row=r, column=0, sticky="w", pady=(8, 0),
+        )
+        margin_row = ctk.CTkFrame(parent, fg_color="transparent")
+        margin_row.grid(row=r + 1, column=0, sticky="w", pady=(0, 2))
+        ctk.CTkSlider(
+            margin_row, from_=0, to=20, number_of_steps=20, width=200,
             variable=self._margin_var,
         ).pack(side="left")
         self._margin_lbl = ctk.CTkLabel(
-            margin_row, text=f"{_fs['wall_margin_px']} px", font=FONT_BODY, width=36,
+            margin_row, text=f"{self._margin_var.get()} px", font=FONT_BODY, width=56,
         )
-        self._margin_lbl.pack(side="left", padx=(4, 0))
+        self._margin_lbl.pack(side="left", padx=(6, 0))
         self._margin_var.trace_add(
             "write",
             lambda *_: (
@@ -568,116 +824,84 @@ class FollowSlotPanel(ctk.CTkFrame):
             ),
         )
         ctk.CTkLabel(
-            cfg_card,
-            text="與牆最小距離（px），0＝貼牆",
-            font=FONT_SM, text_color=HINT_GRAY,
-            wraplength=280,
-        ).grid(row=5, column=2, columnspan=2, sticky="w", padx=(0, 14), pady=(8, 8))
+            parent, text="與牆最小距離；0＝貼牆", font=FONT_SM, text_color=HINT_GRAY,
+        ).grid(row=r + 2, column=0, sticky="w", pady=(0, 8))
 
-        # 跟隨主迴圈刷新率（對應 FollowController.update_fps）
-        _fps_default = int(round(float(_fs.get("follow_update_fps", 5.0))))
-        _fps_default = max(1, min(20, _fps_default))
-        ctk.CTkLabel(cfg_card, text="跟隨刷新率", font=FONT_BODY).grid(
-            row=6, column=0, sticky="w", padx=(14, 6), pady=8,
+        r = 7
+        ctk.CTkLabel(parent, text="跟隨刷新率", font=FONT_BODY).grid(
+            row=r, column=0, sticky="w", pady=(4, 0),
         )
-        self._follow_fps_var = ctk.IntVar(value=_fps_default)
-        fps_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        fps_row.grid(row=6, column=1, sticky="w", padx=(0, 20), pady=8)
+        fps_row = ctk.CTkFrame(parent, fg_color="transparent")
+        fps_row.grid(row=r + 1, column=0, sticky="w", pady=(0, 2))
         ctk.CTkSlider(
-            fps_row, from_=1, to=20, number_of_steps=19, width=130,
+            fps_row, from_=1, to=20, number_of_steps=19, width=200,
             variable=self._follow_fps_var,
         ).pack(side="left")
         self._follow_fps_lbl = ctk.CTkLabel(
-            fps_row,
-            text=f"{_fps_default} Hz",
-            font=FONT_BODY,
-            width=44,
+            fps_row, text=f"{self._follow_fps_var.get()} Hz", font=FONT_BODY, width=56,
         )
-        self._follow_fps_lbl.pack(side="left", padx=(4, 0))
-
-        def _sync_follow_fps_lbl(*_a: object) -> None:
-            self._follow_fps_lbl.configure(
-                text=f"{int(self._follow_fps_var.get())} Hz",
-            )
-
+        self._follow_fps_lbl.pack(side="left", padx=(6, 0))
         self._follow_fps_var.trace_add(
             "write",
-            lambda *_: (_sync_follow_fps_lbl(), self._schedule_save_settings()),
-        )
-
-        ctk.CTkLabel(
-            cfg_card,
-            text=(
-                "主迴圈每秒更新次數；越高越順、CPU 越高。"
-                "已跟隨時請停止後再開始才套用。"
+            lambda *_: (
+                self._follow_fps_lbl.configure(
+                    text=f"{int(self._follow_fps_var.get())} Hz"
+                ),
+                self._schedule_save_settings(),
             ),
-            font=FONT_SM, text_color=HINT_GRAY,
-            wraplength=280,
-        ).grid(row=6, column=2, columnspan=2, sticky="w", padx=(0, 14), pady=8)
-
-        # 短暫失明時維持搖桿方向
-        _coast_default = float(_fs.get("coast_stick_sec", 0.35))
-        _coast_default = max(0.0, min(1.0, _coast_default))
-        ctk.CTkLabel(cfg_card, text="失明維持", font=FONT_BODY).grid(
-            row=7, column=0, sticky="w", padx=(14, 6), pady=8,
         )
-        self._coast_var = tk.DoubleVar(value=_coast_default)
-        coast_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        coast_row.grid(row=7, column=1, sticky="w", padx=(0, 20), pady=8)
-        ctk.CTkSlider(
-            coast_row, from_=0.0, to=1.0, number_of_steps=40, width=130,
-            variable=self._coast_var,
-        ).pack(side="left")
+        ctk.CTkLabel(
+            parent, text="越高越順、CPU 越高；跟隨中需重啟才套用",
+            font=FONT_SM, text_color=HINT_GRAY,
+        ).grid(row=r + 2, column=0, sticky="w", pady=(0, 8))
+
+        r = 10
 
         def _coast_lbl_text(v: float) -> str:
             return "關閉" if v < 0.001 else f"{v:.2f} 秒"
 
-        self._coast_lbl = ctk.CTkLabel(
-            coast_row,
-            text=_coast_lbl_text(_coast_default),
-            font=FONT_BODY,
-            width=52,
+        ctk.CTkLabel(parent, text="失明維持", font=FONT_BODY).grid(
+            row=r, column=0, sticky="w", pady=(4, 0),
         )
-        self._coast_lbl.pack(side="left", padx=(4, 0))
-
-        def _sync_coast_lbl(*_a: object) -> None:
-            self._coast_lbl.configure(text=_coast_lbl_text(self._coast_var.get()))
-
+        coast_row = ctk.CTkFrame(parent, fg_color="transparent")
+        coast_row.grid(row=r + 1, column=0, sticky="w", pady=(0, 2))
+        ctk.CTkSlider(
+            coast_row, from_=0.0, to=1.0, number_of_steps=40, width=200,
+            variable=self._coast_var,
+        ).pack(side="left")
+        self._coast_lbl = ctk.CTkLabel(
+            coast_row, text=_coast_lbl_text(self._coast_var.get()),
+            font=FONT_BODY, width=56,
+        )
+        self._coast_lbl.pack(side="left", padx=(6, 0))
         self._coast_var.trace_add(
             "write",
-            lambda *_: (_sync_coast_lbl(), self._schedule_save_settings()),
-        )
-
-        ctk.CTkLabel(
-            cfg_card,
-            text=(
-                "偵測閃斷時維持上一左搖桿方向；維持期內不計偵測逾時。"
-                "已跟隨時請停止後再開始才套用。"
+            lambda *_: (
+                self._coast_lbl.configure(text=_coast_lbl_text(self._coast_var.get())),
+                self._schedule_save_settings(),
             ),
-            font=FONT_SM, text_color=HINT_GRAY,
-            wraplength=280,
-        ).grid(row=7, column=2, columnspan=2, sticky="w", padx=(0, 14), pady=8)
-
-        # 偵測逾時（連續找不到自身或目標則自動停止跟隨）
-        _lt_default = int(round(float(_fs.get("lost_timeout_sec", 30))))
-        _lt_default = max(0, min(120, _lt_default))
-        ctk.CTkLabel(cfg_card, text="偵測逾時", font=FONT_BODY).grid(
-            row=8, column=0, sticky="w", padx=(14, 6), pady=8,
         )
-        self._lost_timeout_var = ctk.IntVar(value=_lt_default)
-        lost_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        lost_row.grid(row=8, column=1, sticky="w", padx=(0, 20), pady=8)
+
+        r = 13
+        ctk.CTkLabel(parent, text="偵測逾時", font=FONT_BODY).grid(
+            row=r, column=0, sticky="w", pady=(8, 0),
+        )
+        lost_row = ctk.CTkFrame(parent, fg_color="transparent")
+        lost_row.grid(row=r + 1, column=0, sticky="w", pady=(0, 2))
         ctk.CTkSlider(
-            lost_row, from_=0, to=120, number_of_steps=120, width=130,
+            lost_row, from_=0, to=120, number_of_steps=120, width=200,
             variable=self._lost_timeout_var,
         ).pack(side="left")
         self._lost_timeout_lbl = ctk.CTkLabel(
             lost_row,
-            text=("關閉" if _lt_default == 0 else f"{_lt_default} 秒"),
-            font=FONT_BODY,
-            width=52,
+            text=(
+                "關閉"
+                if self._lost_timeout_var.get() == 0
+                else f"{self._lost_timeout_var.get()} 秒"
+            ),
+            font=FONT_BODY, width=56,
         )
-        self._lost_timeout_lbl.pack(side="left", padx=(4, 0))
+        self._lost_timeout_lbl.pack(side="left", padx=(6, 0))
 
         def _sync_lost_lbl(*_a: object) -> None:
             v = int(self._lost_timeout_var.get())
@@ -689,281 +913,118 @@ class FollowSlotPanel(ctk.CTkFrame):
             "write",
             lambda *_: (_sync_lost_lbl(), self._schedule_save_settings()),
         )
-
         ctk.CTkLabel(
-            cfg_card,
-            text="連續無法偵測自身或目標達此時間後自動停止；0＝關閉",
+            parent, text="連續無法偵測時自動停止；0＝關閉",
             font=FONT_SM, text_color=HINT_GRAY,
-            wraplength=280,
-        ).grid(row=8, column=2, columnspan=2, sticky="w", padx=(0, 14), pady=8)
+        ).grid(row=r + 2, column=0, sticky="w", pady=(0, 4))
 
-        # 偵錯模式
-        ctk.CTkFrame(cfg_card, height=1, fg_color=("gray75", "gray30")).grid(
-            row=9, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 2),
+        r = 16
+        ctk.CTkFrame(parent, height=1, fg_color=("gray75", "gray30")).grid(
+            row=r, column=0, sticky="ew", pady=(8, 6),
         )
-        ctk.CTkLabel(cfg_card, text="偵錯模式", font=FONT_BODY).grid(
-            row=10, column=0, sticky="w", padx=(14, 6), pady=(8, 10),
+        r = 17
+        ctk.CTkLabel(parent, text="回報模式", font=FONT_H2, anchor="w").grid(
+            row=r, column=0, sticky="w", pady=(0, 4),
         )
-        self._debug_var = ctk.BooleanVar(value=_fs["debug_mode"])
+        r = 18
         ctk.CTkCheckBox(
-            cfg_card, text="開啟偵錯視窗（顯示即時路徑預覽）",
-            variable=self._debug_var,
+            parent,
+            text="啟用（定時儲存小地圖 + 路徑 overlay 至 reports/）",
+            variable=self._report_enabled_var,
             font=FONT_BODY,
-            command=lambda: (
-                self._on_debug_toggled(),
+            command=self._schedule_save_settings,
+        ).grid(row=r, column=0, sticky="w", pady=(0, 4))
+
+        r = 19
+        interval_row = ctk.CTkFrame(parent, fg_color="transparent")
+        interval_row.grid(row=r, column=0, sticky="w", pady=(0, 4))
+        ctk.CTkLabel(interval_row, text="定時間隔", font=FONT_BODY).pack(
+            side="left", padx=(0, 8),
+        )
+        ctk.CTkSlider(
+            interval_row, from_=2, to=30, number_of_steps=28, width=160,
+            variable=self._report_interval_var,
+        ).pack(side="left")
+        self._report_interval_lbl = ctk.CTkLabel(
+            interval_row,
+            text=f"{self._report_interval_var.get():.0f} 秒",
+            font=FONT_BODY, width=48,
+        )
+        self._report_interval_lbl.pack(side="left", padx=(6, 0))
+        self._report_interval_var.trace_add(
+            "write",
+            lambda *_: (
+                self._report_interval_lbl.configure(
+                    text=f"{self._report_interval_var.get():.0f} 秒"
+                ),
                 self._schedule_save_settings(),
             ),
-        ).grid(row=10, column=1, columnspan=3, sticky="w", padx=(0, 14), pady=(8, 10))
-
-        # 跟隨熱鍵
-        ctk.CTkFrame(cfg_card, height=1, fg_color=("gray75", "gray30")).grid(
-            row=11, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 2),
         )
-        ctk.CTkLabel(cfg_card, text="跟隨熱鍵（可自訂）", font=FONT_BODY).grid(
-            row=12, column=0, sticky="nw", padx=(14, 6), pady=(8, 8),
-        )
-        _def_hk = "f9" if self._slot_index == 0 else "f10"
-        _hk_raw = _fs.get("follow_hotkey", _def_hk)
-        _hk_saved = normalize_hotkey_spec(str(_hk_raw)) or _def_hk
-        self._hotkey_var = ctk.StringVar(value=_hk_saved)
 
-        hk_btn_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        hk_btn_row.grid(row=12, column=1, columnspan=3, sticky="w", pady=(8, 8))
-        self._hk_btn = ctk.CTkButton(
-            hk_btn_row,
-            text=f"[{format_hotkey_display(_hk_saved)}]",
-            width=90, height=28,
+        r = 20
+        ctk.CTkCheckBox(
+            parent,
+            text="異常事件觸發（NO PATH、status 變化等）",
+            variable=self._report_events_var,
+            font=FONT_BODY,
+            command=self._schedule_save_settings,
+        ).grid(row=r, column=0, sticky="w", pady=(0, 4))
+
+        r = 21
+        out_row = ctk.CTkFrame(parent, fg_color="transparent")
+        out_row.grid(row=r, column=0, sticky="ew", pady=(0, 4))
+        ctk.CTkLabel(out_row, text="輸出目錄", font=FONT_BODY).pack(side="left", padx=(0, 8))
+        ctk.CTkEntry(
+            out_row, textvariable=self._report_output_var, width=220, height=28,
             font=FONT_MONO,
-            fg_color=("gray75", "gray25"),
-            text_color=("gray20", "gray85"),
-            hover_color=("gray65", "gray32"),
-            command=self._start_hotkey_capture,
-        )
-        self._hk_btn.pack(side="left", padx=(0, 8))
-        ctk.CTkButton(
-            hk_btn_row,
-            text="還原預設",
-            width=88,
-            height=28,
-            font=FONT_BODY,
-            fg_color="transparent",
-            border_width=1,
-            border_color=("gray60", "gray45"),
-            text_color=("gray30", "gray75"),
-            hover_color=("gray85", "gray25"),
-            command=lambda k=_def_hk: self._finalize_hotkey(k),
-        ).pack(side="left", padx=(0, 0))
-
-        pad_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        pad_row.grid(row=13, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(2, 8))
+        ).pack(side="left")
         ctk.CTkLabel(
-            pad_row,
-            text="手把（XInput，與鍵盤擇一）：",
-            font=FONT_SM,
-            text_color=HINT_GRAY,
-        ).pack(side="left", padx=(0, 8))
-        _fpad_vals = [PAD_COMBO_NONE_LABEL] + list(PHYSICAL_BUTTON_DISPLAY.values())
-        self._follow_pad_combo = ctk.CTkComboBox(
-            pad_row,
-            values=_fpad_vals,
-            width=300,
-            height=28,
-            font=FONT_BODY,
-            state="readonly" if XINPUT_AVAILABLE else "disabled",
-            command=self._on_follow_pad_combo_change,
-        )
-        self._follow_pad_combo.pack(side="left", padx=(0, 0))
-        self._sync_follow_pad_combo()
-
-        ctk.CTkLabel(
-            cfg_card,
-            text=(
-                "點「目前按鍵」後按鍵盤，或選手把按鍵；模擬啟動時立即生效。"
-                "手把熱鍵與映射分開，同鍵可能雙觸發。"
-            ),
-            font=FONT_SM,
-            text_color=HINT_GRAY,
-            wraplength=720,
-            justify="left",
-            anchor="w",
-        ).grid(row=14, column=0, columnspan=4, sticky="w", padx=(14, 14), pady=(0, 8))
-
-        _vi_row = 0
-
-        # ── 截圖區域卡片 ───────────────────────────────────────────────
-        cap_card = ctk.CTkFrame(tab_vision, corner_radius=10)
-        cap_card.grid(row=_vi_row, column=0, sticky="ew", padx=8, pady=4)
-        _vi_row += 1
-        cap_card.grid_columnconfigure((1, 3, 5, 7), weight=0)
-
-        ctk.CTkLabel(cap_card, text="小地圖截圖區域", font=FONT_H2, anchor="w").grid(
-            row=0, column=0, columnspan=8, sticky="w", padx=14, pady=(8, 4),
-        )
-        ctk.CTkLabel(
-            cap_card,
-            text="調整後需重新啟動跟隨才會生效",
+            parent, text="相對專案根目錄；已加入 .gitignore",
             font=FONT_SM, text_color=HINT_GRAY,
-        ).grid(row=1, column=0, columnspan=8, sticky="w", padx=14, pady=(0, 4))
+        ).grid(row=r + 1, column=0, sticky="w", pady=(0, 4))
 
-        _cr = _fs.get("capture_region", {"top": 10, "left": 1562, "width": 344, "height": 251})
-        _cap_fields = [
-            ("Left",   "left",   _cr.get("left",   1562)),
-            ("Top",    "top",    _cr.get("top",    10)),
-            ("Width",  "width",  _cr.get("width",  344)),
-            ("Height", "height", _cr.get("height", 251)),
-        ]
-        self._cap_vars: dict[str, ctk.StringVar] = {}
-        for col_idx, (label, key, default) in enumerate(_cap_fields):
-            ctk.CTkLabel(cap_card, text=label, font=FONT_BODY).grid(
-                row=2, column=col_idx * 2,
-                padx=(14 if col_idx == 0 else 8, 4), pady=(4, 8), sticky="w"
-            )
-            var = ctk.StringVar(value=str(default))
-            self._cap_vars[key] = var
-            ctk.CTkEntry(cap_card, textvariable=var, width=70, height=28, font=FONT_MONO).grid(
-                row=2, column=col_idx * 2 + 1, padx=(0, 4), pady=(4, 8), sticky="w"
-            )
+        r = 23
+        ctk.CTkCheckBox(
+            parent, text="另存原始小地圖", variable=self._report_save_raw_var,
+            font=FONT_BODY, command=self._schedule_save_settings,
+        ).grid(row=r, column=0, sticky="w", pady=(0, 2))
+        ctk.CTkCheckBox(
+            parent, text="另存 wall mask", variable=self._report_save_mask_var,
+            font=FONT_BODY, command=self._schedule_save_settings,
+        ).grid(row=r + 1, column=0, sticky="w", pady=(0, 4))
 
-        cap_btn_row = ctk.CTkFrame(cap_card, fg_color="transparent")
-        cap_btn_row.grid(row=3, column=0, columnspan=8, sticky="w", padx=10, pady=(0, 8))
-        ctk.CTkButton(
-            cap_btn_row, text="儲存", width=70, height=28,
-            command=self._save_capture_region,
-        ).pack(side="left", padx=4)
-        ctk.CTkButton(
-            cap_btn_row, text="從螢幕框選…", width=120, height=28,
-            fg_color="transparent", border_width=1,
-            border_color=("gray60", "gray45"),
-            text_color=("gray30", "gray75"),
-            hover_color=("gray85", "gray25"),
-            command=self._open_capture_region_from_screen,
-        ).pack(side="left", padx=4)
-        ctk.CTkButton(
-            cap_btn_row, text="預覽截圖", width=90, height=28,
-            fg_color="transparent", border_width=1,
-            border_color=("gray60", "gray45"),
-            text_color=("gray30", "gray75"),
-            hover_color=("gray85", "gray25"),
-            command=self._preview_capture_region,
-        ).pack(side="left", padx=4)
-        ctk.CTkButton(
-            cap_btn_row, text="匯出 PNG…", width=100, height=28,
-            fg_color="transparent", border_width=1,
-            border_color=("gray60", "gray45"),
-            text_color=("gray30", "gray75"),
-            hover_color=("gray85", "gray25"),
-            command=self._export_minimap_png,
-        ).pack(side="left", padx=4)
 
-        # ── HSV 顏色設定卡片 ───────────────────────────────────────────
-        hsv_card = ctk.CTkFrame(tab_vision, corner_radius=10)
-        hsv_card.grid(row=_vi_row, column=0, sticky="ew", padx=8, pady=4)
-        _vi_row += 1
-        hsv_card.grid_columnconfigure(0, weight=1)
+    def _resolve_report_output_dir(self) -> Path:
+        raw = self._report_output_var.get().strip() or "reports"
+        p = Path(raw)
+        if not p.is_absolute():
+            p = Path(__file__).resolve().parent.parent / p
+        return p
 
-        ctk.CTkLabel(hsv_card, text="HSV 顏色閾值", font=FONT_H2, anchor="w").grid(
-            row=0, column=0, sticky="w", padx=14, pady=(8, 2),
+
+    def _setup_follow_reporter(self, fs: dict) -> None:
+        from automation.follow_reporter import FollowReporter
+
+        self._follow_reporter = None
+        self._ctrl.reporter = None
+        if not bool(fs.get("follow_report_enabled", False)):
+            return
+
+        reporter = FollowReporter(
+            self._slot_index,
+            self._resolve_report_output_dir(),
+            interval_sec=float(fs.get("follow_report_interval_sec", 5.0)),
+            events_enabled=bool(fs.get("follow_report_events_enabled", True)),
+            max_frames=int(fs.get("follow_report_max_frames", 500)),
+            save_raw=bool(fs.get("follow_report_save_raw", False)),
+            save_wall_mask=bool(fs.get("follow_report_save_wall_mask", False)),
         )
-        ctk.CTkLabel(
-            hsv_card,
-            text="H ∈ [0,179]　S/V ∈ [0,255]　調整後需重新啟動跟隨才會生效",
-            font=FONT_SM, text_color=HINT_GRAY,
-        ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 2))
-        ctk.CTkLabel(
-            hsv_card,
-            text=(
-                "可「匯出 PNG」交給 AI 建議範圍，或使用下方「從截圖框選顏色」自動填入；"
-                "完成後請按「儲存 HSV」寫入設定檔。"
-            ),
-            font=FONT_SM,
-            text_color=HINT_GRAY,
-            wraplength=720,
-            justify="left",
-            anchor="w",
-        ).grid(row=2, column=0, sticky="w", padx=14, pady=(0, 6))
+        snapshot = dict(fs)
+        session = reporter.start_session(snapshot)
+        self._follow_reporter = reporter
+        self._ctrl.reporter = reporter
+        print(f"[FollowReporter] slot {self._slot_index + 1} → {session}")
 
-        hsv_tool = ctk.CTkFrame(hsv_card, fg_color="transparent")
-        hsv_tool.grid(row=3, column=0, sticky="w", padx=14, pady=(0, 8))
-        ctk.CTkLabel(hsv_tool, text="框選套用至：", font=FONT_BODY).pack(side="left", padx=(0, 8))
-        self._hsv_apply_combo = ctk.CTkComboBox(
-            hsv_tool,
-            values=list(_HSV_ROI_GROUP_CHOICES.keys()),
-            width=140,
-            height=28,
-            font=FONT_BODY,
-            state="readonly",
-        )
-        self._hsv_apply_combo.set("自身（綠）")
-        self._hsv_apply_combo.pack(side="left", padx=(0, 10))
-        ctk.CTkButton(
-            hsv_tool,
-            text="從截圖框選顏色…",
-            width=150,
-            height=28,
-            font=FONT_BODY,
-            command=self._open_hsv_roi_picker,
-        ).pack(side="left", padx=(0, 0))
-
-        self._hsv_vars: dict[str, dict[str, ctk.StringVar]] = {}
-        _hsv_groups = [
-            ("自身", "自身（綠）", "self", "self_hsv_lower", "self_hsv_upper"),
-            ("目標", "目標（洋紅）", "target", "target_hsv_lower", "target_hsv_upper"),
-            ("牆壁", "牆壁（黃）", "wall", "wall_hsv_lower", "wall_hsv_upper"),
-        ]
-        _field_labels = ["H", "S", "V"]
-
-        hsv_subtabs = ctk.CTkTabview(hsv_card, corner_radius=8)
-        hsv_subtabs.grid(row=4, column=0, sticky="ew", padx=8, pady=(0, 4))
-        hsv_subtabs.grid_columnconfigure(0, weight=1)
-
-        for tab_name, grp_label, grp_key, lower_key, upper_key in _hsv_groups:
-            hsv_subtabs.add(tab_name)
-            sub_tab = hsv_subtabs.tab(tab_name)
-            sub_tab.grid_columnconfigure(0, weight=1)
-
-            lower_vals = _fs.get(lower_key, [0, 0, 0])
-            upper_vals = _fs.get(upper_key, [179, 255, 255])
-
-            grp_frame = ctk.CTkFrame(
-                sub_tab, corner_radius=8, fg_color=("gray92", "gray15"),
-            )
-            grp_frame.grid(row=0, column=0, sticky="ew", padx=2, pady=4)
-
-            ctk.CTkLabel(grp_frame, text=grp_label, font=FONT_BODY).grid(
-                row=0, column=0, sticky="w", padx=(12, 20), pady=(6, 2),
-            )
-            ctk.CTkLabel(grp_frame, text="Min:", font=FONT_BODY, text_color=HINT_GRAY).grid(
-                row=0, column=1, sticky="w", padx=(0, 4), pady=(6, 2),
-            )
-            ctk.CTkLabel(grp_frame, text="Max:", font=FONT_BODY, text_color=HINT_GRAY).grid(
-                row=1, column=1, sticky="w", padx=(0, 4), pady=(2, 6),
-            )
-
-            self._hsv_vars[grp_key] = {}
-            for ch_idx, ch in enumerate(_field_labels):
-                ctk.CTkLabel(grp_frame, text=ch, font=FONT_BODY, width=16).grid(
-                    row=0, column=ch_idx * 2 + 2, padx=(4, 2), pady=(6, 2),
-                )
-                var_l = ctk.StringVar(value=str(lower_vals[ch_idx]))
-                self._hsv_vars[grp_key][f"{ch.lower()}_l"] = var_l
-                ctk.CTkEntry(grp_frame, textvariable=var_l, width=52, height=26, font=FONT_MONO).grid(
-                    row=0, column=ch_idx * 2 + 3, padx=(0, 4), pady=(6, 2),
-                )
-                ctk.CTkLabel(grp_frame, text=ch, font=FONT_BODY, width=16).grid(
-                    row=1, column=ch_idx * 2 + 2, padx=(4, 2), pady=(2, 6),
-                )
-                var_u = ctk.StringVar(value=str(upper_vals[ch_idx]))
-                self._hsv_vars[grp_key][f"{ch.lower()}_u"] = var_u
-                ctk.CTkEntry(grp_frame, textvariable=var_u, width=52, height=26, font=FONT_MONO).grid(
-                    row=1, column=ch_idx * 2 + 3, padx=(0, 4), pady=(2, 6),
-                )
-
-        ctk.CTkButton(
-            hsv_card, text="儲存 HSV", width=90, height=28,
-            command=self._save_hsv_settings,
-        ).grid(row=5, column=0, sticky="w", padx=14, pady=(4, 10))
-
-    # ── 設定存取 ──────────────────────────────────────────────────────────
 
     def _cancel_save_debounce(self) -> None:
         if self._save_debounce_after is not None:
@@ -973,6 +1034,7 @@ class FollowSlotPanel(ctk.CTkFrame):
                 pass
             self._save_debounce_after = None
 
+
     def _schedule_save_settings(self) -> None:
         # 先更新記憶體中的 profile data，不立即落盤。
         self._apply_settings_to_profile(persist=False)
@@ -981,10 +1043,12 @@ class FollowSlotPanel(ctk.CTkFrame):
             self._SAVE_DEBOUNCE_MS, self._debounced_persist
         )
 
+
     def _debounced_persist(self) -> None:
         self._save_debounce_after = None
         # debounce 結束後才實際寫一次檔案，降低頻繁 JSON 重寫。
         self._profiles.save()
+
 
     def _collect_settings_dict(self) -> dict:
         settings: dict = {
@@ -1006,6 +1070,36 @@ class FollowSlotPanel(ctk.CTkFrame):
             "follow_pick_farthest_target": bool(self._pick_far_var.get()),
             "follow_pick_closest_self_center": bool(
                 self._pick_self_center_var.get()
+            ),
+            "follow_blink_enabled": bool(self._blink_enabled_var.get()),
+            "follow_blink_button": (
+                self._blink_button_var.get()
+                if self._blink_button_var.get() in _BLINK_BUTTON_CHOICES
+                else "B"
+            ),
+            "follow_blink_min_distance_px": round(
+                max(40.0, min(150.0, float(self._blink_dist_var.get()))), 1
+            ),
+            "follow_blink_cooldown_sec": round(
+                max(1.0, min(10.0, float(self._blink_cd_var.get()))), 1
+            ),
+            "follow_report_enabled": bool(self._report_enabled_var.get()),
+            "follow_report_interval_sec": round(
+                max(2.0, min(30.0, float(self._report_interval_var.get()))), 1
+            ),
+            "follow_report_events_enabled": bool(self._report_events_var.get()),
+            "follow_report_output_dir": (
+                self._report_output_var.get().strip() or "reports"
+            ),
+            "follow_report_save_raw": bool(self._report_save_raw_var.get()),
+            "follow_report_save_wall_mask": bool(self._report_save_mask_var.get()),
+            "follow_report_max_frames": max(
+                50, min(2000, int(self._report_max_frames_var.get()))
+            ),
+            "lookahead_px": int(
+                self._profiles.get_follow_settings(self._slot_index).get(
+                    "lookahead_px", 20
+                )
             ),
             "follow_hotkey":   normalize_hotkey_spec(
                 self._hotkey_var.get() or (
@@ -1041,6 +1135,7 @@ class FollowSlotPanel(ctk.CTkFrame):
                 pass
         return settings
 
+
     def _apply_settings_to_profile(self, persist: bool) -> None:
         if not hasattr(self, "_ctrl_var"):
             return
@@ -1049,650 +1144,160 @@ class FollowSlotPanel(ctk.CTkFrame):
             settings, slot=self._slot_index, persist=persist
         )
 
+
     def _persist_settings(self) -> None:
         self._apply_settings_to_profile(persist=True)
+
 
     def _save_settings(self) -> None:
         self._cancel_save_debounce()
         self._persist_settings()
 
-    def _parse_capture_region_dict(self) -> dict | None:
-        """由 UI 欄位解析截圖區域；失敗時顯示錯誤並回傳 None。"""
-        try:
-            left   = int(self._cap_vars["left"].get())
-            top    = int(self._cap_vars["top"].get())
-            width  = int(self._cap_vars["width"].get())
-            height = int(self._cap_vars["height"].get())
-        except (ValueError, AttributeError, KeyError):
-            messagebox.showerror(
-                "格式錯誤", "截圖區域數值必須是整數。",
-                parent=self.winfo_toplevel(),
-            )
-            return None
-        if width <= 0 or height <= 0:
-            messagebox.showerror(
-                "數值錯誤", "Width 與 Height 必須大於 0。",
-                parent=self.winfo_toplevel(),
-            )
-            return None
-        return {"top": top, "left": left, "width": width, "height": height}
-
-    def _save_capture_region(self) -> None:
-        """儲存截圖區域設定並提示使用者。"""
-        region = self._parse_capture_region_dict()
-        if region is None:
-            return
-        left, top = region["left"], region["top"]
-        width, height = region["width"], region["height"]
-        self._cancel_save_debounce()
-        self._save_settings()
-        messagebox.showinfo(
-            "已儲存",
-            f"截圖區域已儲存：\nLeft={left}  Top={top}  Width={width}  Height={height}"
-            "\n\n重新啟動跟隨後生效。",
-            parent=self.winfo_toplevel(),
-        )
-
-    def _open_capture_region_from_screen(self) -> None:
-        """最小化主視窗、延遲後擷取虛擬桌面，開啟矩形框選並填入截圖區域欄位。"""
-        topw = self.winfo_toplevel()
-        if not messagebox.askokcancel(
-            "從螢幕框選",
-            "程式將先最小化；請在接下來約半秒內 Alt+Tab 切到遊戲，讓小地圖出現在畫面上，"
-            "以便擷取正確的桌面畫面。\n\n"
-            "擷取完成後會開啟框選視窗（顯示剛才的靜態截圖），請拖曳矩形圈選小地圖。\n\n"
-            "按「確定」繼續，「取消」放棄。",
-            parent=topw,
-        ):
-            return
-
-        def restore_main() -> None:
-            try:
-                topw.deiconify()
-                topw.lift()
-                topw.focus_force()
-                topw.attributes("-topmost", True)
-                topw.after(250, lambda: topw.attributes("-topmost", False))
-            except tk.TclError:
-                pass
-
-        try:
-            topw.iconify()
-        except tk.TclError:
-            pass
-
-        def after_delay_grab() -> None:
-            try:
-                bgr, mon_left, mon_top, _ow, _oh = grab_virtual_desktop_bgr()
-            except Exception as e:
-                restore_main()
-                messagebox.showerror(
-                    "擷取失敗",
-                    f"無法擷取螢幕：{e}",
-                    parent=topw,
-                )
-                return
-
-            restore_main()
-
-            def on_done(region: dict[str, int] | None) -> None:
-                if region is None:
-                    return
-                if not hasattr(self, "_cap_vars"):
-                    return
-                self._cap_vars["left"].set(str(region["left"]))
-                self._cap_vars["top"].set(str(region["top"]))
-                self._cap_vars["width"].set(str(region["width"]))
-                self._cap_vars["height"].set(str(region["height"]))
-                messagebox.showinfo(
-                    "已填入",
-                    "截圖區域已填入欄位。\n請按「儲存」寫入設定檔，並重新啟動跟隨後生效。",
-                    parent=topw,
-                )
-
-            open_capture_region_picker(
-                topw,
-                bgr,
-                mon_left,
-                mon_top,
-                title=f"框選小地圖區域（跟隨 {self._slot_index + 1}）",
-                font_body=FONT_BODY,
-                on_done=on_done,
-            )
-
-        self.after(_SCREEN_PICK_DELAY_MS, after_delay_grab)
-
-    def _export_minimap_png(self) -> None:
-        """將目前截圖區域存成 PNG（方便交給 AI 建議 HSV）。"""
-        region = self._parse_capture_region_dict()
-        if region is None:
-            return
-        try:
-            from PIL import Image
-        except ImportError:
-            messagebox.showerror(
-                "缺少套件", "需要 Pillow 才能匯出 PNG。",
-                parent=self.winfo_toplevel(),
-            )
-            return
-        try:
-            bgr = grab_region_bgr(region)
-        except Exception as e:
-            messagebox.showerror(
-                "截圖失敗", f"無法擷取螢幕：{e}",
-                parent=self.winfo_toplevel(),
-            )
-            return
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        default = f"minimap_slot{self._slot_index + 1}_{ts}.png"
-        path = filedialog.asksaveasfilename(
-            parent=self.winfo_toplevel(),
-            defaultextension=".png",
-            filetypes=[("PNG", "*.png"), ("所有檔案", "*.*")],
-            initialfile=default,
-            title="匯出小地圖截圖",
-        )
-        if not path:
-            return
-        try:
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            Image.fromarray(rgb).save(path, format="PNG")
-        except Exception as e:
-            messagebox.showerror("匯出失敗", str(e), parent=self.winfo_toplevel())
-            return
-        messagebox.showinfo("已匯出", f"已儲存：\n{path}", parent=self.winfo_toplevel())
-
-    def _open_hsv_roi_picker(self) -> None:
-        """開啟框選視窗：依目前截圖區域擷取一幀，拖曳矩形後套用 HSV。"""
-        region = self._parse_capture_region_dict()
-        if region is None:
-            return
-        try:
-            from PIL import Image, ImageTk
-        except ImportError:
-            messagebox.showerror(
-                "缺少套件", "需要 Pillow 與 opencv-python 才能框選取色。",
-                parent=self.winfo_toplevel(),
-            )
-            return
-        try:
-            bgr_full = grab_region_bgr(region)
-        except Exception as e:
-            messagebox.showerror(
-                "截圖失敗", f"無法擷取螢幕：{e}",
-                parent=self.winfo_toplevel(),
-            )
-            return
-
-        h0, w0 = bgr_full.shape[:2]
-
-        topw = self.winfo_toplevel()
-        win = ctk.CTkToplevel(topw)
-        win.title(f"框選顏色（跟隨 {self._slot_index + 1}）— 拖曳滑鼠畫矩形")
-        win.transient(topw)
-        win.wm_attributes("-topmost", True)
-        win.resizable(True, True)
-        win.minsize(560, 420)
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        init_gw = min(1680, max(720, int(sw * 0.9)))
-        init_gh = min(1050, max(520, int(sh * 0.82)))
-        win.geometry(f"{init_gw}x{init_gh}")
-
-        hint = ctk.CTkLabel(
-            win,
-            text=(
-                "拖曳畫出要取樣的圖示區域，再按「套用至 HSV」。"
-                " 可拖曳視窗邊緣放大，方便框選小圖示。"
-            ),
-            font=FONT_BODY,
-            wraplength=init_gw - 24,
-        )
-        hint.pack(padx=8, pady=(8, 4))
-
-        frm = tk.Frame(win)
-        frm.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
-
-        canvas = tk.Canvas(frm, bg="#222", highlightthickness=0)
-        # 置中於可用區域，縮放後尺寸由 layout 更新
-        canvas.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
-
-        disp_dims: dict[str, int] = {"dw": 0, "dh": 0}
-
-        state: dict = {
-            "x0": 0,
-            "y0": 0,
-            "x1": 0,
-            "y1": 0,
-            "drag": False,
-            "rect": None,
-        }
-
-        def canvas_to_orig(
-            ax: int,
-            ay: int,
-            bx: int,
-            by: int,
-            dw_i: int | None = None,
-            dh_i: int | None = None,
-        ) -> tuple[int, int, int, int]:
-            dw = disp_dims["dw"] if dw_i is None else dw_i
-            dh = disp_dims["dh"] if dh_i is None else dh_i
-            dw = max(1, dw)
-            dh = max(1, dh)
-            ax = max(0, min(int(ax), dw - 1))
-            bx = max(0, min(int(bx), dw - 1))
-            ay = max(0, min(int(ay), dh - 1))
-            by = max(0, min(int(by), dh - 1))
-            x0c, x1c = min(ax, bx), max(ax, bx)
-            y0c, y1c = min(ay, by), max(ay, by)
-            ox0 = int(x0c * w0 / dw)
-            ox1 = int((x1c + 1) * w0 / dw)
-            oy0 = int(y0c * h0 / dh)
-            oy1 = int((y1c + 1) * h0 / dh)
-            ox0 = max(0, min(ox0, w0 - 1))
-            oy0 = max(0, min(oy0, h0 - 1))
-            ox1 = max(ox0 + 1, min(ox1, w0))
-            oy1 = max(oy0 + 1, min(oy1, h0))
-            return ox0, oy0, ox1, oy1
-
-        _layout_job: dict[str, int | None] = {"id": None}
-
-        def layout_image() -> None:
-            win.update_idletasks()
-            frm.update_idletasks()
-            fw = max(200, frm.winfo_width() - 8)
-            fh = max(150, frm.winfo_height() - 8)
-            # 首次對應前 frm 可能仍為 1×1，改用視窗幾何估算內容區
-            if frm.winfo_width() <= 16 or frm.winfo_height() <= 16:
-                fw = max(fw, min(1400, int(sw * 0.85) - 48))
-                fh = max(fh, min(900, int(sh * 0.72) - 120))
-            # 允許放大（小地圖裁切時可拉滿視窗），上限避免單次縮放過大
-            max_up = 8.0
-            scale = min(fw / max(w0, 1), fh / max(h0, 1), max_up)
-            scale = max(scale, 0.05)
-            ndw = max(1, int(round(w0 * scale)))
-            ndh = max(1, int(round(h0 * scale)))
-
-            old_dw, old_dh = disp_dims["dw"], disp_dims["dh"]
-            preserved: tuple[int, int, int, int] | None = None
-            if (
-                old_dw > 0
-                and old_dh > 0
-                and state.get("rect") is not None
-                and not state.get("drag")
-            ):
-                preserved = canvas_to_orig(
-                    state["x0"], state["y0"], state["x1"], state["y1"], old_dw, old_dh
-                )
-
-            disp_dims["dw"], disp_dims["dh"] = ndw, ndh
-            interp = cv2.INTER_LINEAR if scale > 1.0 else cv2.INTER_AREA
-            bgr_disp = cv2.resize(bgr_full, (ndw, ndh), interpolation=interp)
-            rgb_disp = cv2.cvtColor(bgr_disp, cv2.COLOR_BGR2RGB)
-            pil_disp = Image.fromarray(rgb_disp)
-            photo = ImageTk.PhotoImage(pil_disp)
-
-            canvas.delete("all")
-            canvas.config(width=ndw, height=ndh)
-            canvas.create_image(0, 0, anchor=tk.NW, image=photo)
-            win._hsv_roi_photo = photo  # noqa: SLF001 — 防止回收
-
-            state["rect"] = None
-            if preserved is not None:
-                ox0, oy0, ox1, oy1 = preserved
-                xa = max(0, min(int(ox0 * ndw / w0), ndw - 1))
-                ya = max(0, min(int(oy0 * ndh / h0), ndh - 1))
-                xb = max(0, min((ox1 * ndw + w0 - 1) // w0 - 1, ndw - 1))
-                yb = max(0, min((oy1 * ndh + h0 - 1) // h0 - 1, ndh - 1))
-                if xb < xa:
-                    xa, xb = xb, xa
-                if yb < ya:
-                    ya, yb = yb, ya
-                state["x0"], state["y0"], state["x1"], state["y1"] = xa, ya, xb, yb
-                state["rect"] = canvas.create_rectangle(
-                    xa, ya, xb, yb, outline="#00FF88", width=2,
-                )
-
-        def schedule_layout(_event: tk.Event | None = None) -> None:
-            if _layout_job["id"] is not None:
-                win.after_cancel(_layout_job["id"])
-            _layout_job["id"] = win.after(80, _run_layout)
-
-        def _run_layout() -> None:
-            _layout_job["id"] = None
-            layout_image()
-
-        frm.bind("<Configure>", schedule_layout)
-
-        def on_press(e: tk.Event) -> None:
-            state["drag"] = True
-            state["x0"] = state["x1"] = e.x
-            state["y0"] = state["y1"] = e.y
-            if state["rect"] is not None:
-                canvas.delete(state["rect"])
-                state["rect"] = None
-
-        def on_motion(e: tk.Event) -> None:
-            if not state["drag"]:
-                return
-            state["x1"], state["y1"] = e.x, e.y
-            if state["rect"] is not None:
-                canvas.delete(state["rect"])
-            state["rect"] = canvas.create_rectangle(
-                state["x0"], state["y0"], e.x, e.y,
-                outline="#00FF88", width=2,
-            )
-
-        def on_release(e: tk.Event) -> None:
-            state["drag"] = False
-            state["x1"], state["y1"] = e.x, e.y
-            if state["rect"] is not None:
-                canvas.delete(state["rect"])
-            state["rect"] = canvas.create_rectangle(
-                state["x0"], state["y0"], state["x1"], state["y1"],
-                outline="#00FF88", width=2,
-            )
-
-        canvas.bind("<ButtonPress-1>", on_press)
-        canvas.bind("<B1-Motion>", on_motion)
-        canvas.bind("<ButtonRelease-1>", on_release)
-
-        def apply_roi() -> None:
-            ox0, oy0, ox1, oy1 = canvas_to_orig(
-                state["x0"], state["y0"], state["x1"], state["y1"],
-            )
-            if (ox1 - ox0) < 3 or (oy1 - oy0) < 3:
-                messagebox.showwarning(
-                    "範圍太小",
-                    "請拖曳稍大的矩形（至少約 3×3 像素）再套用。",
-                    parent=win,
-                )
-                return
-            roi = bgr_full[oy0:oy1, ox0:ox1]
-            try:
-                lo, hi = hsv_bounds_from_bgr_roi(roi)
-            except Exception as ex:
-                messagebox.showerror("計算失敗", str(ex), parent=win)
-                return
-            label = self._hsv_apply_combo.get()
-            grp = _HSV_ROI_GROUP_CHOICES.get(label, "self")
-            hv = self._hsv_vars.get(grp)
-            if not hv:
-                return
-            hv["h_l"].set(str(int(lo[0])))
-            hv["s_l"].set(str(int(lo[1])))
-            hv["v_l"].set(str(int(lo[2])))
-            hv["h_u"].set(str(int(hi[0])))
-            hv["s_u"].set(str(int(hi[1])))
-            hv["v_u"].set(str(int(hi[2])))
-            messagebox.showinfo(
-                "已填入",
-                f"已將 HSV 填入「{label}」。\n請按主畫面的「儲存 HSV」寫入設定檔。",
-                parent=win,
-            )
-            win.destroy()
-
-        btn_row = ctk.CTkFrame(win, fg_color="transparent")
-        btn_row.pack(pady=(4, 10))
-        ctk.CTkButton(btn_row, text="套用至 HSV", width=120, command=apply_roi).pack(
-            side="left", padx=4
-        )
-        ctk.CTkButton(btn_row, text="關閉", width=80, command=win.destroy).pack(
-            side="left", padx=4
-        )
-
-        win.after(100, layout_image)
-
-    def _preview_capture_region(self) -> None:
-        """截圖預覽。"""
-        try:
-            import mss
-            from PIL import Image, ImageTk
-        except ImportError:
-            messagebox.showerror("缺少套件", "需要 mss 和 Pillow 才能預覽截圖。",
-                                 parent=self.winfo_toplevel())
-            return
-        region = self._parse_capture_region_dict()
-        if region is None:
-            return
-        left, top, width, height = (
-            region["left"], region["top"], region["width"], region["height"],
-        )
-        try:
-            with mss.mss() as sct:
-                raw = sct.grab(region)
-                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-        except Exception as e:
-            messagebox.showerror("截圖失敗", f"無法截圖：{e}",
-                                 parent=self.winfo_toplevel())
-            return
-
-        win = ctk.CTkToplevel(self.winfo_toplevel())
-        win.title(f"截圖預覽（跟隨 {self._slot_index + 1}）  [{left},{top}  {width}×{height}]")
-        win.wm_attributes("-topmost", True)
-        win.resizable(False, False)
-        photo = ImageTk.PhotoImage(img)
-        lbl = tk.Label(win, image=photo, bd=0)
-        lbl.image = photo
-        lbl.pack(padx=4, pady=4)
-
-    def _save_hsv_settings(self) -> None:
-        """驗證並儲存 HSV 設定。"""
-        errors = []
-        for grp_key, grp_label in [("self", "自身"), ("target", "目標"), ("wall", "牆壁")]:
-            v = self._hsv_vars.get(grp_key, {})
-            for ch, max_val in [("h", 179), ("s", 255), ("v", 255)]:
-                for bound, bnd_label in [("l", "Min"), ("u", "Max")]:
-                    key = f"{ch}_{bound}"
-                    try:
-                        val = int(v[key].get())
-                        if not (0 <= val <= max_val):
-                            errors.append(
-                                f"{grp_label} {ch.upper()} {bnd_label}: {val} 超出範圍 [0,{max_val}]"
-                            )
-                    except (ValueError, KeyError):
-                        errors.append(f"{grp_label} {ch.upper()} {bnd_label}: 不是有效整數")
-        if errors:
-            messagebox.showerror("HSV 數值錯誤", "\n".join(errors),
-                                 parent=self.winfo_toplevel())
-            return
-        self._cancel_save_debounce()
-        self._save_settings()
-        messagebox.showinfo("已儲存", "HSV 顏色閾值已儲存。\n\n重新啟動跟隨後生效。",
-                            parent=self.winfo_toplevel())
-
-    # ── 熱鍵捕獲 ──────────────────────────────────────────────────────────
-
-    def _sync_follow_pad_combo(self) -> None:
-        if not hasattr(self, "_follow_pad_combo"):
-            return
-        self._follow_pad_combo_suppress = True
-        try:
-            k = self._hotkey_var.get()
-            if k and is_pad_hotkey(k):
-                code = parse_pad_code(k)
-                disp = PHYSICAL_BUTTON_DISPLAY.get(code or "", PAD_COMBO_NONE_LABEL)
-                self._follow_pad_combo.set(disp)
-            else:
-                self._follow_pad_combo.set(PAD_COMBO_NONE_LABEL)
-        finally:
-            self._follow_pad_combo_suppress = False
-
-    def _on_follow_pad_combo_change(self, choice: str) -> None:
-        if self._follow_pad_combo_suppress:
-            return
-        if choice == PAD_COMBO_NONE_LABEL:
-            cur = self._hotkey_var.get()
-            if cur and is_pad_hotkey(cur):
-                _def = "f9" if self._slot_index == 0 else "f10"
-                self._finalize_hotkey(_def)
-            return
-        code = PHYSICAL_DISPLAY_TO_CODE.get(choice)
-        if not code:
-            return
-        spec = normalize_hotkey_spec(f"pad:{code}")
-        self._finalize_hotkey(spec)
-
-    def _start_hotkey_capture(self) -> None:
-        self._follow_hk_hook_fired[0] = False
-        self._hk_btn.configure(
-            text="請按任意鍵…",
-            fg_color=("#C87020", "#7A4400"),
-            hover_color=("#A85E10", "#5A3200"),
-        )
-        if self._follow_hk_hook is not None:
-            try:
-                keyboard.unhook(self._follow_hk_hook)
-            except Exception:
-                pass
-
-        def _one_shot(event: keyboard.KeyboardEvent) -> None:
-            if event.event_type == keyboard.KEY_DOWN and not self._follow_hk_hook_fired[0]:
-                self._follow_hk_hook_fired[0] = True
-                captured = event.name
-                self.after(0, lambda k=captured: self._finalize_hotkey(k))
-
-        self._follow_hk_hook = keyboard.hook(_one_shot, suppress=False)
-
-    def _other_slot_follow_hotkey(self) -> str | None:
-        for s in range(FOLLOW_SLOT_COUNT):
-            if s == self._slot_index:
-                continue
-            hk = self._profiles.get_follow_settings(s).get("follow_hotkey")
-            if hk:
-                n = normalize_hotkey_spec(str(hk))
-                if n:
-                    return n
-        return None
-
-    def _finalize_hotkey(self, key: str) -> None:
-        if self._follow_hk_hook is not None:
-            try:
-                keyboard.unhook(self._follow_hk_hook)
-            except Exception:
-                pass
-            self._follow_hk_hook = None
-
-        key = normalize_hotkey_spec(key.strip())
-        if not key:
-            return
-        old_key = self._hotkey_var.get()
-        other = self._other_slot_follow_hotkey()
-        if other and hotkeys_equivalent(key, other):
-            messagebox.showerror(
-                "熱鍵衝突",
-                "此熱鍵已用於另一個「跟隨」分頁，請選其他按鍵。",
-                parent=self.winfo_toplevel(),
-            )
-            _def_hk = "f9" if self._slot_index == 0 else "f10"
-            disp = format_hotkey_display(old_key or _def_hk)
-            self._hk_btn.configure(
-                text=f"[{disp}]",
-                fg_color=("gray75", "gray25"),
-                hover_color=("gray65", "gray32"),
-            )
-            return
-
-        if old_key:
-            try:
-                self._hotkey_manager.unregister(old_key)
-            except Exception:
-                pass
-        self._hotkey_var.set(key)
-        self._cancel_save_debounce()
-        self._save_settings()
-
-        if self._ctrl is not None:
-            try:
-                self._hotkey_manager.register(key, lambda: self.after(0, self._toggle_follow))
-            except Exception:
-                pass
-
-        fd = format_hotkey_display(key)
-        self._hk_btn.configure(
-            text=f"[{fd}]",
-            fg_color=("gray75", "gray25"),
-            hover_color=("gray65", "gray32"),
-        )
-        self._hk_badge.configure(text=f"[{fd}]")
-        self._sync_follow_pad_combo()
-
-    # ── 跟隨控制 ──────────────────────────────────────────────────────────
 
     def _refresh_start_btn(self) -> None:
         if not hasattr(self, "_start_btn"):
             return
         if self._ctrl is None:
             self._start_btn.configure(state="disabled", text="▶  開始跟隨")
+        elif self._paused_by_dual_sync:
+            self._start_btn.configure(state="disabled", text="⏸  同步中暫停")
         elif self._ctrl.is_running:
             self._start_btn.configure(state="normal", text="⏹  停止跟隨")
         else:
             self._start_btn.configure(state="normal", text="▶  開始跟隨")
 
+
+    def _start_follow(self, *, play_sound: bool = False) -> None:
+        """套用 UI 設定並啟動跟隨（不含 toggle 停止分支）。"""
+        if self._ctrl is None:
+            return
+        ctrl_idx = int(self._ctrl_var.get())
+        if self._controller_gate is not None:
+            self._controller_gate.claim(
+                ctrl_idx,
+                "follow",
+                f"follow_{self._slot_index}",
+                on_evict=lambda: self.after(0, self.pause_for_controller_gate),
+            )
+        self._ctrl.controller = ctrl_idx
+        self._ctrl.stop_distance = self._stopdist_var.get()
+        self._ctrl.stick_magnitude = self._mag_var.get()
+        self._ctrl.invert_y = bool(self._invert_var.get())
+        self._ctrl.target_pick_farthest_when_pair = bool(self._pick_far_var.get())
+        self._ctrl.self_pick_closest_to_center_when_pair = bool(
+            self._pick_self_center_var.get()
+        )
+        self._ctrl.wall_margin_px = int(self._margin_var.get())
+
+        fs = self._profiles.get_follow_settings(self._slot_index)
+        self._ctrl.lookahead_px = int(fs.get("lookahead_px", 20))
+        self._ctrl.blink_enabled = bool(fs.get("follow_blink_enabled", False))
+        _bb = str(fs.get("follow_blink_button", "B"))
+        self._ctrl.blink_button = _bb if _bb in _BLINK_BUTTON_CHOICES else "B"
+        self._ctrl.blink_min_distance_px = float(
+            fs.get("follow_blink_min_distance_px", 80.0)
+        )
+        self._ctrl.blink_cooldown_sec = float(
+            fs.get("follow_blink_cooldown_sec", 3.0)
+        )
+        self._ctrl.resume_hysteresis_px = float(
+            fs.get("follow_resume_hysteresis_px", 8.0)
+        )
+        self._ctrl.blink_distance_hysteresis_px = float(
+            fs.get("follow_blink_distance_hysteresis_px", 10.0)
+        )
+        self._ctrl.stick_smoothing_alpha = float(
+            fs.get("follow_stick_smoothing_alpha", 0.25)
+        )
+        self._ctrl.self_max_jump_px = float(
+            fs.get("follow_self_max_jump_px", 70.0)
+        )
+        self._ctrl.self_jump_dist_delta_px = float(
+            fs.get("follow_self_jump_dist_delta_px", 35.0)
+        )
+        self._ctrl.self_tracker_max_jump_px = float(
+            fs.get("follow_self_tracker_max_jump_px", 50.0)
+        )
+        self._ctrl.self_tracker_jump_confirm = int(
+            fs.get("follow_self_tracker_jump_confirm", 6)
+        )
+        self._ctrl.capture_region = fs.get("capture_region")
+
+        def _arr(k: str):
+            v = fs.get(k)
+            return np.array(v, dtype=np.uint8) if v is not None else None
+
+        self._ctrl.self_hsv_lower = _arr("self_hsv_lower")
+        self._ctrl.self_hsv_upper = _arr("self_hsv_upper")
+        self._ctrl.target_hsv_lower = _arr("target_hsv_lower")
+        self._ctrl.target_hsv_upper = _arr("target_hsv_upper")
+        self._ctrl.wall_hsv_lower = _arr("wall_hsv_lower")
+        self._ctrl.wall_hsv_upper = _arr("wall_hsv_upper")
+
+        try:
+            lt = float(self._lost_timeout_var.get())
+            self._ctrl.lost_timeout_sec = lt if lt > 0 else 0.0
+        except (ValueError, TypeError, tk.TclError):
+            self._ctrl.lost_timeout_sec = 30.0
+
+        try:
+            cs = float(self._coast_var.get())
+            self._ctrl.coast_stick_sec = max(0.0, min(2.0, cs))
+        except (ValueError, TypeError, tk.TclError):
+            self._ctrl.coast_stick_sec = float(fs.get("coast_stick_sec", 1.0))
+
+        try:
+            uf = float(self._follow_fps_var.get())
+            self._ctrl.update_fps = max(1.0, min(20.0, uf))
+        except (ValueError, TypeError, tk.TclError):
+            self._ctrl.update_fps = max(
+                1.0,
+                min(20.0, float(fs.get("follow_update_fps", 8.0))),
+            )
+
+        self._ctrl.include_preview_frame = bool(
+            self._debug_var.get() or self._is_tab_visible()
+        )
+        self._apply_settings_to_profile(persist=False)
+        fs = self._profiles.get_follow_settings(self._slot_index)
+        self._setup_follow_reporter(fs)
+        self._ctrl.start()
+        self._refresh_start_btn()
+        if self._debug_var.get():
+            self._open_debug_win()
+        if play_sound:
+            play_follow_on()
+
+
+    def _release_controller_gate(self) -> None:
+        if self._controller_gate is None:
+            return
+        try:
+            ctrl = int(self._ctrl_var.get()) if hasattr(self, "_ctrl_var") else 0
+        except Exception:
+            ctrl = 0
+        self._controller_gate.release(ctrl, "follow", f"follow_{self._slot_index}")
+
+
     def _toggle_follow(self) -> None:
         if self._ctrl is None:
             return
         if self._ctrl.is_running:
+            self._paused_by_dual_sync = False
             self._ctrl.stop()
-            self._close_debug_win()
+            self._release_controller_gate()
+            self._close_debug_win_only()
             self._refresh_start_btn()
         else:
-            # 套用 UI 設定
-            self._ctrl.controller      = self._ctrl_var.get()
-            self._ctrl.stop_distance   = self._stopdist_var.get()
-            self._ctrl.stick_magnitude = self._mag_var.get()
-            self._ctrl.invert_y        = bool(self._invert_var.get())
-            self._ctrl.target_pick_farthest_when_pair = bool(self._pick_far_var.get())
-            self._ctrl.self_pick_closest_to_center_when_pair = bool(
-                self._pick_self_center_var.get()
-            )
-            self._ctrl.wall_margin_px  = int(self._margin_var.get())
-
-            # 通用化設定
-            fs = self._profiles.get_follow_settings(self._slot_index)
-            self._ctrl.capture_region = fs.get("capture_region")
-
-            def _arr(k: str):
-                v = fs.get(k)
-                return np.array(v, dtype=np.uint8) if v is not None else None
-
-            self._ctrl.self_hsv_lower   = _arr("self_hsv_lower")
-            self._ctrl.self_hsv_upper   = _arr("self_hsv_upper")
-            self._ctrl.target_hsv_lower = _arr("target_hsv_lower")
-            self._ctrl.target_hsv_upper = _arr("target_hsv_upper")
-            self._ctrl.wall_hsv_lower   = _arr("wall_hsv_lower")
-            self._ctrl.wall_hsv_upper   = _arr("wall_hsv_upper")
-
-            try:
-                lt = float(self._lost_timeout_var.get())
-                self._ctrl.lost_timeout_sec = lt if lt > 0 else 0.0
-            except (ValueError, TypeError, tk.TclError):
-                self._ctrl.lost_timeout_sec = 30.0
-
-            try:
-                cs = float(self._coast_var.get())
-                self._ctrl.coast_stick_sec = max(0.0, min(1.0, cs))
-            except (ValueError, TypeError, tk.TclError):
-                self._ctrl.coast_stick_sec = float(
-                    fs.get("coast_stick_sec", 0.35)
+            if self._is_dual_sync_active():
+                messagebox.showinfo(
+                    "無法開始跟隨",
+                    "實體手把雙槽同步進行中，請先關閉同步後再開始跟隨。",
+                    parent=self.winfo_toplevel(),
                 )
+                return
+            self._start_follow(play_sound=True)
 
-            try:
-                uf = float(self._follow_fps_var.get())
-                self._ctrl.update_fps = max(1.0, min(20.0, uf))
-            except (ValueError, TypeError, tk.TclError):
-                self._ctrl.update_fps = max(
-                    1.0,
-                    min(20.0, float(fs.get("follow_update_fps", 5.0))),
-                )
-
-            self._ctrl.include_preview_frame = bool(
-                self._debug_var.get() or self._is_tab_visible()
-            )
-            self._ctrl.start()
-            self._refresh_start_btn()
-            if self._debug_var.get():
-                self._open_debug_win()
 
     def _on_debug_toggled(self) -> None:
         if self._debug_var.get():
@@ -1701,7 +1306,23 @@ class FollowSlotPanel(ctk.CTkFrame):
         else:
             self._close_debug_win_only()
 
-    # ── 狀態更新回呼 ──────────────────────────────────────────────────────
+
+    def _schedule_follow_update(self, state: FollowState) -> None:
+        """背景執行緒呼叫：只保留最新狀態，避免 after(0) 堆積。"""
+        self._pending_follow_state = state
+        if self._follow_update_scheduled:
+            return
+        self._follow_update_scheduled = True
+        self.after(0, self._drain_follow_update)
+
+
+    def _drain_follow_update(self) -> None:
+        self._follow_update_scheduled = False
+        state = self._pending_follow_state
+        self._pending_follow_state = None
+        if state is not None:
+            self._on_follow_update(state)
+
 
     def _on_follow_update(self, state: FollowState) -> None:
         if self._ctrl is not None:
@@ -1816,8 +1437,13 @@ class FollowSlotPanel(ctk.CTkFrame):
         except Exception:
             pass
 
+
     def _on_follow_finished(self) -> None:
+        self._release_controller_gate()
         self._refresh_start_btn()
+        if self._paused_by_dual_sync:
+            return
+        play_follow_off()
         if self._last_follow_status == "lost_timeout":
             self._status_lbl.configure(
                 text="  偵測逾時已停止  ",
@@ -1833,6 +1459,7 @@ class FollowSlotPanel(ctk.CTkFrame):
                 text_color="#FF5555",
             )
         self._close_debug_win()
+
 
     def _on_follow_error(self, message: str) -> None:
         self._status_lbl.configure(
@@ -1852,115 +1479,4 @@ class FollowSlotPanel(ctk.CTkFrame):
             except tk.TclError:
                 pass
 
-    # ── 偵錯視窗 ──────────────────────────────────────────────────────────
 
-    def _open_debug_win(self) -> None:
-        if self._follow_debug_win is not None:
-            try:
-                self._follow_debug_win.lift()
-                self._follow_debug_win.focus_force()
-                return
-            except tk.TclError:
-                self._follow_debug_win = None
-
-        hk_display = self._hotkey_var.get().upper() if hasattr(self, "_hotkey_var") else "?"
-        slot_label = f"跟隨 {self._slot_index + 1}"
-
-        win = ctk.CTkToplevel(self.winfo_toplevel())
-        win.title(f"自動跟隨（{slot_label}）— 路徑預覽")
-        win.resizable(False, False)
-        win.wm_attributes("-topmost", True)
-        win.protocol("WM_DELETE_WINDOW", self._close_debug_win)
-
-        top_bar = ctk.CTkFrame(win, height=36, corner_radius=0, fg_color=("gray80", "gray18"))
-        top_bar.pack(fill="x")
-        top_bar.pack_propagate(False)
-
-        self._dbg_status_lbl = ctk.CTkLabel(
-            top_bar, text="  跟隨中  ",
-            font=FONT_TITLE,
-            fg_color=STATUS_COLOR["following"][1],
-            corner_radius=4, width=80,
-        )
-        self._dbg_status_lbl.pack(side="left", padx=(8, 8), pady=6)
-
-        for attr, init_text in [
-            ("_dbg_fps_lbl",  "FPS: —"),
-            ("_dbg_dist_lbl", "距離: — px"),
-            ("_dbg_path_lbl", "路徑: — 步"),
-        ]:
-            lbl = ctk.CTkLabel(top_bar, text=init_text, font=FONT_MONO)
-            lbl.pack(side="left", padx=(0, 12))
-            setattr(self, attr, lbl)
-
-        ctk.CTkLabel(
-            top_bar, text=f"[{hk_display} 開關]",
-            font=FONT_MONO,
-            fg_color=("gray70", "gray28"),
-            corner_radius=4, width=72,
-        ).pack(side="right", padx=(0, 8))
-
-        canvas_wrap = tk.Frame(win, bg="#0a0a0a",
-                               width=self._DBG_W, height=self._DBG_H)
-        canvas_wrap.pack()
-        canvas_wrap.pack_propagate(False)
-
-        self._follow_debug_canvas = tk.Canvas(
-            canvas_wrap,
-            width=self._DBG_W, height=self._DBG_H,
-            bg="#0a0a0a", highlightthickness=0,
-        )
-        self._follow_debug_canvas.pack(fill="both", expand=True)
-        self._follow_debug_canvas.create_text(
-            self._DBG_W // 2, self._DBG_H // 2,
-            text="等待第一幀畫面…",
-            fill="#444444", font=("Helvetica", 11),
-        )
-
-        bot_bar = ctk.CTkFrame(win, height=34, corner_radius=0, fg_color=("gray80", "gray18"))
-        bot_bar.pack(fill="x")
-        bot_bar.pack_propagate(False)
-
-        self._dbg_self_lbl = ctk.CTkLabel(
-            bot_bar, text="自身：—", font=FONT_MONO, text_color=HINT_GRAY,
-        )
-        self._dbg_self_lbl.pack(side="left", padx=(10, 0))
-
-        self._dbg_target_lbl = ctk.CTkLabel(
-            bot_bar, text="目標：—", font=FONT_MONO, text_color=HINT_GRAY,
-        )
-        self._dbg_target_lbl.pack(side="left", padx=(16, 0))
-
-        ctk.CTkButton(
-            bot_bar, text="⏹ 停止跟隨", width=90, height=26,
-            fg_color=("gray65", "gray30"),
-            hover_color=("gray55", "gray22"),
-            command=self._close_debug_win,
-        ).pack(side="right", padx=8, pady=4)
-
-        self._follow_debug_win = win
-
-        win.update_idletasks()
-        sw = win.winfo_screenwidth()
-        ww = win.winfo_reqwidth()
-        # slot 1 的視窗偏移一點，避免完全重疊
-        x_offset = self._slot_index * 30
-        win.geometry(f"+{(sw - ww) // 2 + x_offset}+{40 + self._slot_index * 30}")
-
-    def _close_debug_win_only(self) -> None:
-        """僅關閉偵錯視窗，不停止跟隨。"""
-        self._follow_debug_canvas = None
-        self._follow_debug_photo  = None
-        if self._follow_debug_win is not None:
-            try:
-                self._follow_debug_win.destroy()
-            except tk.TclError:
-                pass
-            self._follow_debug_win = None
-
-    def _close_debug_win(self) -> None:
-        """關閉偵錯視窗並停止跟隨（WM_DELETE_WINDOW / 停止按鈕 回呼）。"""
-        self._close_debug_win_only()
-        if self._ctrl and self._ctrl.is_running:
-            self._ctrl.stop()
-            self._refresh_start_btn()

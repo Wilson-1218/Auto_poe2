@@ -16,3 +16,22 @@ venv/
 .vscode/
 Thumbs.db
 Desktop.ini
+
+# 第三方 GGPK 工具二進位（勿納入版控）
+ggpk/
+
+# 使用者本地資產（可選）
+assets/controller_mapping_reference.png
+
+# 跟隨回報 session（含小地圖截圖）
+reports/
+
+# 一次性維護腳本／本機補丁（勿當執行時依賴）
+_patch_panel.py
+scripts/_*.py
+debug1.png
+
+# 使用者自訂巨集（僅保留範例檔於版控）
+macros/*.json
+!macros/sample_macro.json
+!macros/1.json

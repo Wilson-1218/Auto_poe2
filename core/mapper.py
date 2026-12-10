@@ -12,16 +12,21 @@ Phase 2 & 4 - 鍵盤攔截與映射 + 實體手把整合
 
 from __future__ import annotations
 
+import logging
+import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import keyboard
 import vgamepad as vg
 
-from core.physical_gamepad import AnalogState, PhysicalEvent, PhysicalGamepadListener
+from core.physical_gamepad import AnalogState, PhysicalEvent
 
 if TYPE_CHECKING:
     from core.gamepad_manager import GamepadManager
+    from core.physical_gamepad_factory import PhysicalListener
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -106,7 +111,7 @@ class InputMapper:
         # 實體手把：獨立的映射表與按壓追蹤
         self._physical_bindings: dict[str, ButtonBinding] = {}
         self._held_physical: set[str] = set()
-        self._physical_listener: PhysicalGamepadListener | None = None
+        self._physical_listener: PhysicalListener | None = None
         # 類比軸直通目標（預設 Controller 1，index=0）
         self._physical_analog_target: int = 0
         # 實體手把輸出強制導向虛擬槽（None=依綁定；1=強制虛擬控制器 2）
@@ -114,39 +119,49 @@ class InputMapper:
         # 實體手把雙槽同步：True 時數位與類比同時寫入所有虛擬手把
         self._physical_dual_sync: bool = False
 
+        self._lock = threading.RLock()
+        self._keyboard_hook: Callable | None = None
+
     # ------------------------------------------------------------------
     # 公開 API
     # ------------------------------------------------------------------
 
     @property
     def physical_output_override(self) -> int | None:
-        return self._physical_output_override
+        with self._lock:
+            return self._physical_output_override
 
     @property
     def physical_dual_sync(self) -> bool:
-        return self._physical_dual_sync
+        with self._lock:
+            return self._physical_dual_sync
 
     def set_physical_output_override(self, index: int | None) -> None:
         """執行期覆寫實體手把的虛擬目標槽。僅允許 None 或 1（虛擬控制器 2）。"""
         if index is not None and index != 1:
             raise ValueError("physical_output_override 僅能為 None 或 1")
-        self._physical_output_override = index
+        with self._lock:
+            self._physical_output_override = index
 
     def set_physical_dual_sync(self, enabled: bool) -> None:
         """執行期開關實體手把雙槽同步（同時映射至所有虛擬手把）。"""
-        self._physical_dual_sync = enabled
+        with self._lock:
+            self._physical_dual_sync = enabled
 
     def flush_physical_held_state(self) -> None:
         """
         釋放所有實體側仍視為按住的按鈕（在兩支虛擬手把上各 release 一次），
         並將兩槽類比歸零；避免切換導向槽後殘留輸入。
         """
-        if self._manager is None:
+        with self._lock:
+            held = list(self._held_physical)
+            bindings = dict(self._physical_bindings)
             self._held_physical.clear()
+            n = self._manager.count if self._manager is not None else 0
+        if self._manager is None:
             return
-        n = self._manager.count
-        for code in list(self._held_physical):
-            binding = self._physical_bindings.get(code)
+        for code in held:
+            binding = bindings.get(code)
             if binding is None:
                 continue
             for ci in range(n):
@@ -154,7 +169,6 @@ class InputMapper:
                     self._manager.release_button(ci, binding.button)
                 except Exception:
                     pass
-        self._held_physical.clear()
         for ci in range(n):
             try:
                 self._manager.set_analog_state(ci, 0, 0, 0, 0, 0, 0)
@@ -162,24 +176,39 @@ class InputMapper:
                 pass
 
     def _effective_physical_digital_target(self, binding: ButtonBinding) -> int:
-        if self._physical_output_override is not None:
-            return self._physical_output_override
-        return binding.controller_index
+        with self._lock:
+            if self._physical_output_override is not None:
+                return self._physical_output_override
+            return binding.controller_index
 
     def _effective_physical_analog_target(self) -> int:
-        if self._physical_output_override is not None:
-            return self._physical_output_override
-        return self._physical_analog_target
+        with self._lock:
+            if self._physical_output_override is not None:
+                return self._physical_output_override
+            return self._physical_analog_target
 
     def _physical_digital_targets(self, binding: ButtonBinding) -> list[int]:
-        if self._physical_dual_sync and self._manager is not None:
-            return list(range(self._manager.count))
-        return [self._effective_physical_digital_target(binding)]
+        with self._lock:
+            dual = self._physical_dual_sync
+            n = self._manager.count if self._manager is not None else 0
+            override = self._physical_output_override
+        if dual and n:
+            return list(range(n))
+        if override is not None:
+            return [override]
+        return [binding.controller_index]
 
     def _physical_analog_targets(self) -> list[int]:
-        if self._physical_dual_sync and self._manager is not None:
-            return list(range(self._manager.count))
-        return [self._effective_physical_analog_target()]
+        with self._lock:
+            dual = self._physical_dual_sync
+            n = self._manager.count if self._manager is not None else 0
+            override = self._physical_output_override
+            analog = self._physical_analog_target
+        if dual and n:
+            return list(range(n))
+        if override is not None:
+            return [override]
+        return [analog]
 
     def add_binding(self, key: str, binding: ButtonBinding) -> None:
         """
@@ -189,8 +218,9 @@ class InputMapper:
             key: 鍵盤按鍵名稱（小寫），例如 "a", "space", "left shift"。
             binding: 對應的 ButtonBinding。
         """
-        self._bindings[key.lower()] = binding
-        print(f"[InputMapper] 綁定已更新：'{key}' -> Controller {binding.controller_index + 1} 按鈕 {binding.button}")
+        with self._lock:
+            self._bindings[key.lower()] = binding
+        logger.info(f"[InputMapper] 綁定已更新：'{key}' -> Controller {binding.controller_index + 1} 按鈕 {binding.button}")
 
     def remove_binding(self, key: str) -> None:
         """
@@ -199,37 +229,48 @@ class InputMapper:
         Args:
             key: 要移除的鍵盤按鍵名稱。
         """
-        removed = self._bindings.pop(key.lower(), None)
+        with self._lock:
+            removed = self._bindings.pop(key.lower(), None)
         if removed:
-            print(f"[InputMapper] 已移除綁定：'{key}'")
+            logger.info(f"[InputMapper] 已移除綁定：'{key}'")
 
-    def start(self) -> None:
+    def start(self) -> bool:
         """
         開始全域監聽鍵盤事件，並（若已設定）啟動實體手把監聽。
 
-        使用 keyboard.hook() 以非阻塞方式掛載事件回呼，
-        呼叫後立即返回，程式需另行阻塞（例如 GUI mainloop）。
+        Returns:
+            True 若鍵盤 hook 已成功掛載；False 若已在監聽中。
+        Raises:
+            RuntimeError: keyboard hook 掛載失敗。
         """
         if self._listening:
-            print("[InputMapper] 已在監聽中，忽略重複呼叫。")
-            return
+            logger.warning("已在監聽中，忽略重複呼叫")
+            return False
 
-        keyboard.hook(self._on_keyboard_event)
+        try:
+            self._keyboard_hook = keyboard.hook(self._on_keyboard_event)
+        except Exception as e:
+            self._keyboard_hook = None
+            self._listening = False
+            raise RuntimeError(
+                f"鍵盤 hook 啟動失敗：{e}\n"
+                "請以系統管理員身分執行程式後再試。"
+            ) from e
+
         self._listening = True
 
-        # 啟動實體手把監聽（若已設定）
+        phys_ok = True
         if self._physical_listener is not None:
-            self._physical_listener.start()
+            phys_ok = self._physical_listener.start()
+            if not phys_ok:
+                logger.warning("實體手把監聽啟動失敗（無可用 XInput 裝置）")
 
-        print("[InputMapper] 鍵盤監聽已啟動。")
-        print("[InputMapper] 目前映射規則：")
-        for key, binding in self._bindings.items():
-            print(f"  '{key}' -> Controller {binding.controller_index + 1} | 按鈕代碼 {binding.button}")
-        if self._physical_bindings:
-            print("[InputMapper] 實體手把映射規則：")
-            for code, binding in self._physical_bindings.items():
-                print(f"  [{code}] -> Controller {binding.controller_index + 1} | 按鈕代碼 {binding.button}")
-        print()
+        logger.info(
+            "鍵盤監聽已啟動（映射 %d 條，實體 %d 條）",
+            len(self._bindings),
+            len(self._physical_bindings),
+        )
+        return True
 
     def stop(self) -> None:
         """
@@ -238,7 +279,12 @@ class InputMapper:
         if not self._listening:
             return
 
-        keyboard.unhook_all()
+        if self._keyboard_hook is not None:
+            try:
+                keyboard.unhook(self._keyboard_hook)
+            except Exception:
+                pass
+            self._keyboard_hook = None
         self._listening = False
 
         # 停止實體手把監聽
@@ -263,7 +309,15 @@ class InputMapper:
         self._physical_output_override = None
         self._physical_dual_sync = False
 
-        print("[InputMapper] 鍵盤監聽已停止。")
+        logger.info("[InputMapper] 鍵盤監聽已停止。")
+
+    def on_physical_analog(self, state: AnalogState) -> None:
+        """公開 API：實體手把類比直通（供 PhysicalGamepadListener callback）。"""
+        self._on_physical_analog(state)
+
+    def on_physical_event(self, event: PhysicalEvent) -> None:
+        """公開 API：實體手把數位按鍵映射（供 PhysicalGamepadListener callback）。"""
+        self._on_physical_event(event)
 
     def reload_bindings(self, bindings: dict[str, ButtonBinding]) -> None:
         """
@@ -275,8 +329,9 @@ class InputMapper:
         for key in list(self._held_keys):
             self._do_release(key)
         self._held_keys.clear()
-        self._bindings = dict(bindings)
-        print(f"[InputMapper] 鍵盤映射已更新（共 {len(self._bindings)} 條）。")
+        with self._lock:
+            self._bindings = dict(bindings)
+        logger.info("鍵盤映射已更新（共 %d 條）", len(bindings))
 
     def reload_stick_bindings(self, bindings: dict[str, "StickBinding"]) -> None:
         """
@@ -288,10 +343,11 @@ class InputMapper:
         # 歸零受影響的控制器
         affected = {sb.controller_index for sb in self._stick_bindings.values()}
         self._held_stick.clear()
-        self._stick_bindings = dict(bindings)
+        with self._lock:
+            self._stick_bindings = dict(bindings)
         for ci in affected:
             self._apply_stick(ci)
-        print(f"[InputMapper] 搖桿方向映射已更新（共 {len(self._stick_bindings)} 條）。")
+        logger.info("搖桿方向映射已更新（共 %d 條）", len(bindings))
 
     def reload_physical_bindings(
         self, bindings: dict[str, ButtonBinding]
@@ -303,11 +359,12 @@ class InputMapper:
         for code in list(self._held_physical):
             self._do_physical_release(code)
         self._held_physical.clear()
-        self._physical_bindings = dict(bindings)
-        print(f"[InputMapper] 實體映射已更新（共 {len(self._physical_bindings)} 條）。")
+        with self._lock:
+            self._physical_bindings = dict(bindings)
+        logger.info("實體映射已更新（共 %d 條）", len(bindings))
 
     def set_physical_listener(
-        self, listener: PhysicalGamepadListener | None
+        self, listener: PhysicalListener | None
     ) -> None:
         """
         設定實體手把監聽器。
@@ -324,7 +381,8 @@ class InputMapper:
     @property
     def paused(self) -> bool:
         """是否處於暫停狀態（暫停時忽略所有鍵盤事件）。"""
-        return self._paused
+        with self._lock:
+            return self._paused
 
     @paused.setter
     def paused(self, value: bool) -> None:
@@ -334,17 +392,23 @@ class InputMapper:
         暫停時若有按鍵正在被按住，會先釋放所有手把輸入，
         避免在 GUI 按鍵捕獲期間遺留輸入訊號。
         """
-        if value and not self._paused:
-            # 進入暫停：釋放所有已按下的虛擬按鈕
-            for key in list(self._held_keys):
+        with self._lock:
+            entering = value and not self._paused
+            held_keys = list(self._held_keys) if entering else []
+            stick_bindings = (
+                dict(self._stick_bindings) if entering else {}
+            )
+            if entering:
+                self._held_keys.clear()
+                self._held_stick.clear()
+            self._paused = value
+
+        if entering:
+            for key in held_keys:
                 self._do_release(key)
-            self._held_keys.clear()
-            # 搖桿方向鍵也全部歸零
-            affected = {sb.controller_index for sb in self._stick_bindings.values()}
-            self._held_stick.clear()
+            affected = {sb.controller_index for sb in stick_bindings.values()}
             for ci in affected:
                 self._apply_stick(ci)
-        self._paused = value
 
     # ------------------------------------------------------------------
     # 內部事件處理
@@ -358,13 +422,16 @@ class InputMapper:
             event: keyboard 庫提供的 KeyboardEvent 物件。
         """
         # 暫停模式（如 GUI 按鍵捕獲期間）：忽略所有事件
-        if self._paused:
-            return
+        with self._lock:
+            if self._paused:
+                return
 
         key = event.name.lower() if event.name else ""
 
-        # 只處理已有綁定的按鍵（按鈕或搖桿）
-        if key not in self._bindings and key not in self._stick_bindings:
+        with self._lock:
+            has_btn = key in self._bindings
+            has_stick = key in self._stick_bindings
+        if not has_btn and not has_stick:
             return
 
         if event.event_type == keyboard.KEY_DOWN:
@@ -380,36 +447,52 @@ class InputMapper:
         直接忽略，避免重複向手把發送 press 訊號。
         搖桿方向鍵同理：已按住則不重複觸發。
         """
-        # 一般按鈕綁定
-        if key in self._bindings:
-            if key not in self._held_keys:
+        with self._lock:
+            in_bindings = key in self._bindings
+            in_stick = key in self._stick_bindings
+            stick_ci = (
+                self._stick_bindings[key].controller_index if in_stick else None
+            )
+            if in_bindings:
+                if key in self._held_keys:
+                    return
                 self._held_keys.add(key)
-                self._do_press(key)
-            return
-
-        # 搖桿方向鍵綁定
-        if key in self._stick_bindings:
-            if key not in self._held_stick:
+            elif in_stick and stick_ci is not None:
+                if key in self._held_stick:
+                    return
                 self._held_stick.add(key)
-                self._apply_stick(self._stick_bindings[key].controller_index)
+            else:
+                return
+
+        if in_bindings:
+            self._do_press(key)
+        elif stick_ci is not None:
+            self._apply_stick(stick_ci)
 
     def _handle_key_up(self, key: str) -> None:
         """
         處理 Key Up 事件：從 held set 中移除，並通知手把釋放按鈕。
         搖桿方向鍵釋放後重算軸值。
         """
-        if key in self._bindings:
-            self._held_keys.discard(key)
-            self._do_release(key)
-            return
+        with self._lock:
+            in_bindings = key in self._bindings
+            in_stick = key in self._stick_bindings
+            stick_ci = (
+                self._stick_bindings[key].controller_index if in_stick else None
+            )
+            if in_bindings:
+                self._held_keys.discard(key)
+            elif in_stick:
+                self._held_stick.discard(key)
 
-        if key in self._stick_bindings:
-            self._held_stick.discard(key)
-            self._apply_stick(self._stick_bindings[key].controller_index)
+        if in_bindings:
+            self._do_release(key)
+        elif in_stick and stick_ci is not None:
+            self._apply_stick(stick_ci)
 
     def _do_press(self, key: str) -> None:
-        """實際呼叫 GamepadManager 執行 press 動作。"""
-        binding = self._bindings.get(key)
+        with self._lock:
+            binding = self._bindings.get(key)
         if binding is None:
             return
         try:
@@ -418,11 +501,11 @@ class InputMapper:
                 button=binding.button,
             )
         except Exception as e:
-            print(f"[InputMapper] press 失敗 (key='{key}')：{e}")
+            logger.warning(f"[InputMapper] press 失敗 (key='{key}')：{e}")
 
     def _do_release(self, key: str) -> None:
-        """實際呼叫 GamepadManager 執行 release 動作。"""
-        binding = self._bindings.get(key)
+        with self._lock:
+            binding = self._bindings.get(key)
         if binding is None:
             return
         try:
@@ -431,7 +514,7 @@ class InputMapper:
                 button=binding.button,
             )
         except Exception as e:
-            print(f"[InputMapper] release 失敗 (key='{key}')：{e}")
+            logger.warning(f"[InputMapper] release 失敗 (key='{key}')：{e}")
 
     # ------------------------------------------------------------------
     # 搖桿方向鍵輔助
@@ -445,10 +528,13 @@ class InputMapper:
         相反方向互相抵消（上+下 → y=0）。
         """
         x = y = 0.0
-        for key, sb in self._stick_bindings.items():
+        with self._lock:
+            stick_items = list(self._stick_bindings.items())
+            held = set(self._held_stick)
+        for key, sb in stick_items:
             if sb.controller_index != controller_index:
                 continue
-            if key not in self._held_stick:
+            if key not in held:
                 continue
             if sb.axis == "LS_X":
                 x += sb.direction
@@ -464,7 +550,7 @@ class InputMapper:
         try:
             self._manager.joystick_move(controller_index, x=x, y=y, stick="left")
         except Exception as e:
-            print(f"[InputMapper] 搖桿更新失敗 (ctrl={controller_index})：{e}")
+            logger.warning(f"[InputMapper] 搖桿更新失敗 (ctrl={controller_index})：{e}")
 
     # ------------------------------------------------------------------
     # 實體手把事件處理
@@ -479,24 +565,34 @@ class InputMapper:
           - value=0          -> 移除記錄 + release
         暫停模式下靜默忽略。
         """
-        if self._paused:
-            return
-
         code = event.code
-        if code not in self._physical_bindings:
-            return
-
-        if event.value == 1:
-            if code not in self._held_physical:
+        with self._lock:
+            if self._paused:
+                return
+            in_phys = code in self._physical_bindings
+            if not in_phys:
+                return
+            if event.value == 1:
+                if code in self._held_physical:
+                    return
                 self._held_physical.add(code)
-                self._do_physical_press(code)
-        elif event.value == 0:
-            self._held_physical.discard(code)
+                do_press = True
+                do_release = False
+            elif event.value == 0:
+                self._held_physical.discard(code)
+                do_press = False
+                do_release = True
+            else:
+                return
+
+        if do_press:
+            self._do_physical_press(code)
+        elif do_release:
             self._do_physical_release(code)
 
     def _do_physical_press(self, code: str) -> None:
-        """透過 GamepadManager 按下實體手把映射的虛擬按鈕。"""
-        binding = self._physical_bindings.get(code)
+        with self._lock:
+            binding = self._physical_bindings.get(code)
         if binding is None:
             return
         for ci in self._physical_digital_targets(binding):
@@ -506,11 +602,11 @@ class InputMapper:
                     button=binding.button,
                 )
             except Exception as e:
-                print(f"[InputMapper] 實體 press 失敗 (code='{code}', ctrl={ci})：{e}")
+                logger.warning(f"[InputMapper] 實體 press 失敗 (code='{code}', ctrl={ci})：{e}")
 
     def _do_physical_release(self, code: str) -> None:
-        """透過 GamepadManager 釋放實體手把映射的虛擬按鈕。"""
-        binding = self._physical_bindings.get(code)
+        with self._lock:
+            binding = self._physical_bindings.get(code)
         if binding is None:
             return
         for ci in self._physical_digital_targets(binding):
@@ -520,7 +616,7 @@ class InputMapper:
                     button=binding.button,
                 )
             except Exception as e:
-                print(f"[InputMapper] 實體 release 失敗 (code='{code}', ctrl={ci})：{e}")
+                logger.warning(f"[InputMapper] 實體 release 失敗 (code='{code}', ctrl={ci})：{e}")
 
     def _on_physical_analog(self, state: AnalogState) -> None:
         """
@@ -546,4 +642,4 @@ class InputMapper:
                     right_trigger=state.right_trigger,
                 )
             except Exception as e:
-                print(f"[InputMapper] analog passthrough 失敗 (ctrl={ci})：{e}")
+                logger.warning(f"[InputMapper] analog passthrough 失敗 (ctrl={ci})：{e}")

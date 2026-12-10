@@ -17,6 +17,7 @@ automation/follow_controller.py
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -26,9 +27,13 @@ from typing import Callable, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from core.constants import BUTTON_NAME_TO_CONST
 from core.gamepad_manager import GamepadManager
 from vision.minimap_analyzer import MinimapAnalyzer, MinimapState
+from vision.shared_minimap_analysis import SharedMinimapAnalysis
 from vision.shared_minimap_grab import SharedMinimapGrabber
+
+logger = logging.getLogger(__name__)
 
 
 # ── 資料結構 ──────────────────────────────────────────────────────────
@@ -79,6 +84,13 @@ class FollowState:
     fps:          float                      = 0.0
     path_margin:  int                        = 0     # 本次 A* 實際使用的 margin（0=已降級）
     frame_bgr:    Optional[np.ndarray]       = None
+    blink_enabled: bool                      = False
+    blink_cooldown_remaining: float          = 0.0   # 秒；0 = 可觸發
+    stick_x:      Optional[float]            = None
+    stick_y:      Optional[float]            = None
+    analyze_ms:   float                      = 0.0
+    find_path_ms: float                      = 0.0
+    self_jump_rejected: bool                  = False
 
 
 # ── 控制器 ───────────────────────────────────────────────────────────
@@ -108,28 +120,51 @@ class FollowController:
         self._thread: threading.Thread | None = None
 
         # ── 可調參數（可在 start() 前修改）────────────────────────────
-        self.stop_distance:   float = 25.0
-        self.update_fps:      float = 5.0
+        self.stop_distance:   float = 15.0
+        self.resume_hysteresis_px: float = 8.0
+        self.update_fps:      float = 8.0
         self.stick_magnitude: float = 1.0
+        self.stick_smoothing_alpha: float = 0.25
         self.grid_scale:      int   = 3
         self.lookahead_px:    int   = 20
-        self.wall_margin_px:  int   = 5      # A* 前對牆壁 mask 膨脹的像素數（遠離牆身）
+        self.wall_margin_px:  int   = 8      # A* 前對牆壁 mask 膨脹的像素數（遠離牆身）
         self.invert_y:        bool  = False
         self.controller:      int   = 1      # 預設控制器 2（0-indexed）
         # <= 0 表示關閉：連續 no_self / no_target 達此秒數則自動結束跟隨
         self.lost_timeout_sec: float = 30.0
         # <= 0 關閉：單幀缺自身/目標時，在秒數內維持上一有效跟隨的左搖桿向量
-        self.coast_stick_sec: float = 0.35
+        self.coast_stick_sec: float = 1.0
         # 小地圖目標色 HSV 若偵測到兩塊以上明顯分離區域，改跟隨離自身較遠者
         self.target_pick_farthest_when_pair: bool = True
         # 自身色 HSV 多塊時，選重心最接近擷取區域中心者
         self.self_pick_closest_to_center_when_pair: bool = True
         # 主執行緒依「跟隨分頁可見或偵錯開啟」設為 True，才每幀產生 frame_bgr
         self.include_preview_frame: bool = False
+        # 遠距閃現（可選）：距離 > blink_min_distance_px 時按 blink_button
+        self.blink_enabled: bool = False
+        self.blink_button: str = "B"
+        self.blink_min_distance_px: float = 55.0
+        self.blink_distance_hysteresis_px: float = 10.0
+        self.blink_cooldown_sec: float = 2.0
+        # 跟隨層：自身單幀跳變過濾（補強 MinimapAnalyzer 追蹤器）
+        self.self_max_jump_px: float = 70.0
+        self.self_jump_dist_delta_px: float = 35.0
+        self.self_tracker_max_jump_px: float = 50.0
+        self.self_tracker_jump_confirm: int = 6
+        self.blink_press_ms: int = 80
+        # 閃現前先朝目標推左搖桿的時間（讓角色轉向）
+        self.blink_face_sec: float = 0.2
 
         # 跟隨迴圈內使用（每輪 _loop 開頭重置）
         self._last_stick_xy: Tuple[float, float] | None = None
         self._coast_started_at: float | None = None
+        self._last_blink_at: float | None = None
+        self._blink_release_at: float | None = None
+        self._blink_aim_started_at: float | None = None
+        self._holding_at_target: bool = False
+        self._blink_distance_armed: bool = True
+        self._smoothed_stick_xy: Tuple[float, float] | None = None
+        self._last_valid_self_pos: Tuple[int, int] | None = None
 
         # ── 通用化設定：截圖區域與 HSV 閾值（None = 使用 MinimapAnalyzer 預設）──
         self.capture_region:    dict | None        = None
@@ -140,8 +175,15 @@ class FollowController:
         self.wall_hsv_lower:    np.ndarray | None  = None
         self.wall_hsv_upper:    np.ndarray | None  = None
 
-        # 與另一跟隨槽共用螢幕擷取時設定（單一 mss 執行緒）
+        # 與另一跟隨槽共用螢幕擷取／分析時設定
         self.shared_minimap_grabber: SharedMinimapGrabber | None = None
+        self.shared_minimap_analysis: SharedMinimapAnalysis | None = None
+
+        # A* 可走矩陣列快取（供 find_path_on_minimap 跨幀重用）
+        self._astar_walk_cache: dict = {}
+
+        # 跟隨回報（FollowReporter；由 UI 在 start 前設定）
+        self.reporter: object | None = None
 
         # ── Callbacks ─────────────────────────────────────────────────
         self.on_update:   Callable[[FollowState], None] | None = None
@@ -180,12 +222,20 @@ class FollowController:
         )
         self._thread.start()
 
-    def stop(self) -> None:
-        """發出停止訊號並立即歸桿。"""
+    def stop(self, *, join: bool = False, join_timeout: float = 1.0) -> None:
+        """發出停止訊號並立即歸桿。join=True 時等待背景執行緒結束（供暫停後立即重啟）。"""
         self._stop_evt.set()
         self._last_stick_xy = None
+        self._smoothed_stick_xy = None
         self._coast_started_at = None
         self._reset_stick()
+        self._release_blink_immediate()
+        self._blink_aim_started_at = None
+        self._holding_at_target = False
+        self._smoothed_stick_xy = None
+        self._last_valid_self_pos = None
+        if join and self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=join_timeout)
 
     def close(self) -> None:
         """停止跟隨循環（mss 資源由 _loop 的 finally 區塊自行釋放）。"""
@@ -198,48 +248,74 @@ class FollowController:
         fps_alpha = 0.3
         smoothed  = self.update_fps
 
-        shared = self.shared_minimap_grabber
-        if shared is not None:
+        shared_analysis = self.shared_minimap_analysis
+        shared = self.shared_minimap_grabber if shared_analysis is None else None
+        if shared_analysis is not None:
+            shared_analysis.attach()
+        elif shared is not None:
             shared.attach()
 
         # mss 使用 thread-local 內部狀態，必須在使用它的執行緒中建立
-        # 將通用化設定（capture_region / HSV 閾值）傳入；None 表示使用類別預設
-        analyzer = MinimapAnalyzer(
-            capture_region   = self.capture_region,
-            self_hsv_lower   = self.self_hsv_lower,
-            self_hsv_upper   = self.self_hsv_upper,
-            target_hsv_lower = self.target_hsv_lower,
-            target_hsv_upper = self.target_hsv_upper,
-            wall_hsv_lower   = self.wall_hsv_lower,
-            wall_hsv_upper   = self.wall_hsv_upper,
-            target_pick_farthest_when_pair=self.target_pick_farthest_when_pair,
-            self_pick_closest_to_center_when_pair=(
-                self.self_pick_closest_to_center_when_pair
-            ),
-        )
+        # 共用分析時不建立本機 analyzer
+        analyzer: MinimapAnalyzer | None = None
+        if shared_analysis is None:
+            analyzer = MinimapAnalyzer(
+                capture_region   = self.capture_region,
+                self_hsv_lower   = self.self_hsv_lower,
+                self_hsv_upper   = self.self_hsv_upper,
+                target_hsv_lower = self.target_hsv_lower,
+                target_hsv_upper = self.target_hsv_upper,
+                wall_hsv_lower   = self.wall_hsv_lower,
+                wall_hsv_upper   = self.wall_hsv_upper,
+                target_pick_farthest_when_pair=self.target_pick_farthest_when_pair,
+                self_pick_closest_to_center_when_pair=(
+                    self.self_pick_closest_to_center_when_pair
+                ),
+                self_tracker_max_jump_px=self.self_tracker_max_jump_px,
+                self_tracker_jump_confirm=self.self_tracker_jump_confirm,
+            )
         lost_since: float | None = None
         self._last_stick_xy = None
         self._coast_started_at = None
+        self._last_blink_at = None
+        self._blink_release_at = None
+        self._blink_aim_started_at = None
+        self._holding_at_target = False
+        self._blink_distance_armed = True
+        self._smoothed_stick_xy = None
+        self._last_valid_self_pos = None
         prof_env = os.environ.get("AUTO_POE2_PROFILE_FOLLOW", "").strip().lower()
         profile_follow = prof_env in ("1", "true", "yes")
+        report_active = self.reporter is not None and getattr(
+            self.reporter, "active", False
+        )
         prof_acc = {"analyze": 0.0, "find_path": 0.0, "frames": 0, "fp_calls": 0}
         prof_last_print = time.perf_counter()
         try:
             while not self._stop_evt.is_set():
                 t0 = time.perf_counter()
+                analyze_ms = 0.0
                 try:
-                    if shared is not None:
-                        frame = shared.get_frame_bgr()
+                    ta0 = time.perf_counter()
+                    if shared_analysis is not None:
+                        frame, mstate = shared_analysis.get_frame_and_state(
+                            path_wall_downsample=max(1, int(self.grid_scale))
+                        )
                     else:
-                        frame = analyzer.capture()
-                    analyzer.path_wall_downsample = max(1, int(self.grid_scale))
+                        assert analyzer is not None
+                        if shared is not None:
+                            frame = shared.get_frame_bgr()
+                        else:
+                            frame = analyzer.capture()
+                        analyzer.path_wall_downsample = max(1, int(self.grid_scale))
+                        mstate = analyzer.analyze(frame)
+                    analyze_ms = (time.perf_counter() - ta0) * 1000.0
                     if profile_follow:
-                        ta0 = time.perf_counter()
-                    mstate = analyzer.analyze(frame)
-                    if profile_follow:
-                        prof_acc["analyze"] += time.perf_counter() - ta0
+                        prof_acc["analyze"] += analyze_ms / 1000.0
                         prof_acc["frames"] += 1
                     fstate = self._process(mstate, profile_follow, prof_acc)
+                    fstate.analyze_ms = round(analyze_ms, 2)
+                    self._attach_stick_to_state(fstate)
 
                     now = time.perf_counter()
                     lim = float(self.lost_timeout_sec)
@@ -261,11 +337,26 @@ class FollowController:
                                 status="lost_timeout",
                                 fps=round(smoothed, 1),
                                 path_margin=0,
+                                analyze_ms=fstate.analyze_ms,
+                                find_path_ms=fstate.find_path_ms,
                             )
-                            if self.include_preview_frame:
+                            self._attach_stick_to_state(lost_state)
+                            if self.include_preview_frame or report_active:
                                 lost_state.frame_bgr = self._draw_overlay(
                                     frame.copy(), lost_state
                                 )
+                            if report_active:
+                                try:
+                                    self.reporter.on_frame(
+                                        self,
+                                        frame,
+                                        mstate.wall_mask,
+                                        lost_state,
+                                        analyze_ms=lost_state.analyze_ms,
+                                        find_path_ms=lost_state.find_path_ms,
+                                    )
+                                except Exception:
+                                    pass
                             if self.on_update:
                                 self.on_update(lost_state)
                             self._stop_evt.set()
@@ -277,12 +368,25 @@ class FollowController:
                     smoothed = fps_alpha / max(elapsed, 1e-3) + (1.0 - fps_alpha) * smoothed
                     fstate.fps = round(smoothed, 1)
 
-                    if self.include_preview_frame:
+                    if self.include_preview_frame or report_active:
                         fstate.frame_bgr = self._draw_overlay(
                             frame.copy(), fstate
                         )
                     else:
                         fstate.frame_bgr = None
+
+                    if report_active:
+                        try:
+                            self.reporter.on_frame(
+                                self,
+                                frame,
+                                mstate.wall_mask,
+                                fstate,
+                                analyze_ms=fstate.analyze_ms,
+                                find_path_ms=fstate.find_path_ms,
+                            )
+                        except Exception:
+                            pass
 
                     if self.on_update:
                         self.on_update(fstate)
@@ -298,12 +402,11 @@ class FollowController:
                                 if nfp
                                 else "find_path=n/a (0 calls)"
                             )
-                            print(
+                            logger.info(
                                 "[AUTO_POE2_PROFILE_FOLLOW] "
                                 f"frames={prof_acc['frames']} "
                                 f"avg_analyze_ms={prof_acc['analyze']/n*1000:.2f} "
                                 f"{fp_part}",
-                                flush=True,
                             )
                             prof_acc["analyze"] = 0.0
                             prof_acc["find_path"] = 0.0
@@ -319,17 +422,64 @@ class FollowController:
                 if sleep_t > 0:
                     self._stop_evt.wait(sleep_t)
         finally:
-            analyzer.close()
-            if shared is not None:
+            if analyzer is not None:
+                analyzer.close()
+            if shared_analysis is not None:
+                shared_analysis.detach()
+            elif shared is not None:
                 shared.detach()
+
+        if self.reporter is not None and getattr(self.reporter, "active", False):
+            try:
+                self.reporter.finish_session("stopped")
+            except Exception:
+                pass
 
         self._last_stick_xy = None
         self._coast_started_at = None
         self._reset_stick()
+        self._release_blink_immediate()
         if self.on_finished:
             self.on_finished()
 
     # ── 核心處理 ─────────────────────────────────────────────────────
+
+    def _effective_self_pos(
+        self, mstate: MinimapState
+    ) -> tuple[Optional[Tuple[int, int]], bool]:
+        """
+        回傳跟隨用自身座標；若原始偵測瞬移但與目標距離劇變，沿用上一有效點。
+        """
+        pos = mstate.self_pos
+        if pos is None:
+            self._last_valid_self_pos = None
+            return None, False
+
+        raw = mstate.self_pos_raw
+        last = self._last_valid_self_pos
+        rejected = bool(mstate.self_jump_rejected)
+
+        if (
+            not rejected
+            and last is not None
+            and raw is not None
+            and mstate.target_pos is not None
+        ):
+            jump = float(np.hypot(raw[0] - last[0], raw[1] - last[1]))
+            if jump > float(self.self_max_jump_px):
+                tgt = mstate.target_pos
+                d_raw = float(np.hypot(raw[0] - tgt[0], raw[1] - tgt[1]))
+                d_last = float(np.hypot(last[0] - tgt[0], last[1] - tgt[1]))
+                if abs(d_raw - d_last) > float(self.self_jump_dist_delta_px):
+                    rejected = True
+                    pos = last
+
+        if rejected and last is not None:
+            pos = last
+        elif pos is not None:
+            self._last_valid_self_pos = pos
+
+        return pos, rejected
 
     def _process(
         self,
@@ -338,49 +488,92 @@ class FollowController:
         prof_acc: dict | None = None,
     ) -> FollowState:
         now = time.perf_counter()
+        self_pos, self_rejected = self._effective_self_pos(mstate)
         fs = FollowState(
-            self_pos=mstate.self_pos,
+            self_pos=self_pos,
             target_pos=mstate.target_pos,
+            self_jump_rejected=self_rejected,
         )
 
-        if mstate.self_pos is None:
+        if self_pos is None:
             return self._handle_blind(fs, "no_self", now)
 
         if mstate.target_pos is None:
             return self._handle_blind(fs, "no_target", now)
 
-        sx, sy = mstate.self_pos
+        # tracker 記憶座標：不全速尋路，改 coast／降速以免朝過期點推桿
+        if getattr(mstate, "self_method", "") == "memory":
+            return self._handle_blind(fs, "no_self", now)
+
+        sx, sy = self_pos
         tx, ty = mstate.target_pos
         dist = float(np.hypot(tx - sx, ty - sy))
         fs.distance = round(dist, 1)
 
+        resume_dist = self.stop_distance + float(self.resume_hysteresis_px)
+
+        if self._holding_at_target:
+            if dist > resume_dist:
+                self._holding_at_target = False
+            else:
+                fs.status = "at_target"
+                self._last_stick_xy = None
+                self._smoothed_stick_xy = None
+                self._coast_started_at = None
+                self._blink_aim_started_at = None
+                self._reset_stick()
+                fs.blink_enabled = self.blink_enabled
+                fs.blink_cooldown_remaining = self._blink_cooldown_remaining(now)
+                return fs
+
         if dist <= self.stop_distance:
+            self._holding_at_target = True
             fs.status = "at_target"
             self._last_stick_xy = None
+            self._smoothed_stick_xy = None
             self._coast_started_at = None
+            self._blink_aim_started_at = None
             self._reset_stick()
+            fs.blink_enabled = self.blink_enabled
+            fs.blink_cooldown_remaining = self._blink_cooldown_remaining(now)
             return fs
 
+        self._poll_blink_release(now)
+        blink_controls_stick = self._handle_blink(
+            now, dist, self_pos, mstate.target_pos
+        )
+
+        fs.blink_enabled = self.blink_enabled
+        fs.blink_cooldown_remaining = self._blink_cooldown_remaining(now)
+
         wp_step = int(getattr(mstate, "wall_path_pixel_step", 1) or 1)
-        if profile_find_path and prof_acc is not None:
+        time_fp = profile_find_path or (
+            self.reporter is not None and getattr(self.reporter, "active", False)
+        )
+        if time_fp:
             tfp0 = time.perf_counter()
         path, used_margin = self._find_path(
             mstate.wall_mask,
-            mstate.self_pos,
+            self_pos,
             mstate.target_pos,
             wall_path_pixel_step=wp_step,
         )
+        if time_fp:
+            fs.find_path_ms = round((time.perf_counter() - tfp0) * 1000.0, 2)
         if profile_find_path and prof_acc is not None:
-            prof_acc["find_path"] += time.perf_counter() - tfp0
+            prof_acc["find_path"] += fs.find_path_ms / 1000.0
             prof_acc["fp_calls"] += 1
         fs.path        = path
         fs.path_margin = used_margin
 
-        next_wp = self._next_waypoint(path, mstate.self_pos)
+        next_wp = self._next_waypoint(path, self_pos)
         if next_wp is None:
             next_wp = mstate.target_pos
 
-        sticks = self._move_towards(mstate.self_pos, next_wp)
+        if blink_controls_stick:
+            sticks = self._last_stick_xy
+        else:
+            sticks = self._move_towards(self_pos, next_wp)
         if sticks is not None:
             self._last_stick_xy = sticks
         else:
@@ -388,6 +581,13 @@ class FollowController:
         self._coast_started_at = None
         fs.status = "following"
         return fs
+
+    def _attach_stick_to_state(self, fs: FollowState) -> None:
+        if self._last_stick_xy is not None:
+            fs.stick_x, fs.stick_y = self._last_stick_xy
+        else:
+            fs.stick_x = 0.0
+            fs.stick_y = 0.0
 
     def _handle_blind(self, fs: FollowState, kind: str, now: float) -> FollowState:
         """缺自身或目標時：可選在 coast_stick_sec 內維持上一搖桿向量。"""
@@ -420,21 +620,6 @@ class FollowController:
 
     # ── A* 尋路 ──────────────────────────────────────────────────────
 
-    def _walkable_rows_cached(
-        self, wgrid: np.ndarray, cache_tag: str
-    ) -> list[list[int]]:
-        """將 (wgrid==0) 轉成可走矩陣列；牆未變時重用 tolist 結果。"""
-        if not hasattr(self, "_astar_walk_cache"):
-            self._astar_walk_cache = {}
-        key = (cache_tag, wgrid.shape, wgrid.tobytes())
-        c = self._astar_walk_cache
-        hit = c.get(cache_tag)
-        if hit is not None and hit[0] == key:
-            return hit[1]
-        mat = ((wgrid == 0).astype(np.int8)).tolist()
-        c[cache_tag] = (key, mat)
-        return mat
-
     def _find_path(
         self,
         wall_mask: np.ndarray,
@@ -443,83 +628,17 @@ class FollowController:
         *,
         wall_path_pixel_step: int = 1,
     ) -> tuple[list[tuple[int, int]], int]:
-        """
-        在 wall_mask 上執行 A*，回傳路徑點列表（原始像素座標）。
+        from ai.pathfinder import find_path_on_minimap
 
-        執行順序（避免 margin 過大封死走廊）：
-          1. 先下採樣 wall_mask（grid_scale），或与 MinimapAnalyzer 預下採樣對齊
-          2. 在格子空間施加 wall_margin 膨脹（margin_cells = margin_px / scale）
-          3. 強制清空起終點附近 clear_r 格範圍，確保 A* 能出發
-          4. 若帶 margin 的 A* 失敗，自動 retry（無 margin）
-          5. 若仍失敗，回傳直線 fallback [start, end]
-        """
-        try:
-            from pathfinding.core.diagonal_movement import DiagonalMovement
-            from pathfinding.core.grid import Grid
-            from pathfinding.finder.a_star import AStarFinder
-        except ImportError:
-            return [start, end], 0
-
-        scale = max(1, int(self.grid_scale))
-        step = max(1, int(wall_path_pixel_step))
-
-        # ── 1. 下採樣：與 analyze 端 path_wall_downsample 對齊時略過重採樣 ──
-        if step == scale:
-            wall_ds = np.ascontiguousarray(wall_mask).astype(np.uint8, copy=False)
-            h_new, w_new = wall_ds.shape
-        elif scale > 1:
-            H, W = wall_mask.shape
-            h_new = H // scale
-            w_new = W // scale
-            cropped = wall_mask[: h_new * scale, : w_new * scale]
-            wall_ds = cropped.reshape(h_new, scale, w_new, scale).max(axis=(1, 3))
-            wall_ds = wall_ds.astype(np.uint8)
-        else:
-            wall_ds = wall_mask.copy()
-
-        # 起終點格子座標（每格 = scale 像素）
-        sx_g = min(int(start[0]) // scale, w_new - 1)
-        sy_g = min(int(start[1]) // scale, h_new - 1)
-        ex_g = min(int(end[0]) // scale, w_new - 1)
-        ey_g = min(int(end[1]) // scale, h_new - 1)
-
-        # ── 2. 格子空間 margin 膨脹 ──────────────────────────────────
-        margin_cells = int(round(self.wall_margin_px / scale))
-        if margin_cells > 0:
-            mk = margin_cells * 2 + 1
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
-            wall_margined = cv2.dilate(wall_ds, kernel)
-        else:
-            wall_margined = wall_ds
-
-        # ── 內部輔助：可走矩陣列快取 + 端點清空 + A* ─────────────────
-        def _astar(wgrid: np.ndarray, clear_r: int, cache_tag: str) -> list:
-            base = self._walkable_rows_cached(wgrid, cache_tag)
-            mat = [row[:] for row in base]
-            for (gx, gy) in [(sx_g, sy_g), (ex_g, ey_g)]:
-                for dy in range(-clear_r, clear_r + 1):
-                    for dx in range(-clear_r, clear_r + 1):
-                        ny, nx = gy + dy, gx + dx
-                        if 0 <= ny < h_new and 0 <= nx < w_new:
-                            mat[ny][nx] = 1
-            g = Grid(matrix=mat)
-            finder = AStarFinder(diagonal_movement=DiagonalMovement.always)
-            nodes, _ = finder.find_path(g.node(sx_g, sy_g), g.node(ex_g, ey_g), g)
-            return nodes
-
-        # ── 3. 嘗試帶 margin 的路徑 ──────────────────────────────────
-        nodes = _astar(wall_margined, max(1, margin_cells), "wm")
-        used_margin = margin_cells
-
-        # ── 4. 若失敗，降級到無 margin 重試 ──────────────────────────
-        if not nodes and margin_cells > 0:
-            nodes = _astar(wall_ds, 1, "wd")
-            used_margin = 0
-
-        if not nodes:
-            return [start, end], 0
-
-        return [(int(n.x) * scale, int(n.y) * scale) for n in nodes], used_margin
+        return find_path_on_minimap(
+            wall_mask,
+            start,
+            end,
+            grid_scale=self.grid_scale,
+            wall_margin_px=self.wall_margin_px,
+            wall_path_pixel_step=wall_path_pixel_step,
+            walkable_cache=self._astar_walk_cache,
+        )
 
     def _next_waypoint(
         self,
@@ -540,20 +659,18 @@ class FollowController:
 
     # ── 搖桿控制 ──────────────────────────────────────────────────────
 
-    def _move_towards(
+    def _stick_vector_towards(
         self,
         self_pos: Tuple[int, int],
-        target:   Tuple[int, int],
+        target: Tuple[int, int],
     ) -> Optional[Tuple[float, float]]:
         dx = target[0] - self_pos[0]
         dy = target[1] - self_pos[1]
         dist = float(np.hypot(dx, dy))
         if dist < 1e-3:
-            self._reset_stick()
             return None
 
         stick_x = (dx / dist) * self.stick_magnitude
-        # 小地圖 Y 向下 → 搖桿 Y 向下為負 → 預設取負號
         stick_y_raw = -(dy / dist)
         if self.invert_y:
             stick_y_raw = -stick_y_raw
@@ -561,15 +678,180 @@ class FollowController:
 
         stick_x = max(-1.0, min(1.0, stick_x))
         stick_y = max(-1.0, min(1.0, stick_y))
+        return (stick_x, stick_y)
 
+    def _apply_stick_smoothing(
+        self, raw: Tuple[float, float]
+    ) -> Tuple[float, float]:
+        """指數移動平均，抑制窄道前瞻切換造成的搖桿抖動。"""
+        alpha = max(0.0, min(1.0, float(self.stick_smoothing_alpha)))
+        if alpha >= 1.0:
+            self._smoothed_stick_xy = raw
+            return raw
+        if self._smoothed_stick_xy is None:
+            self._smoothed_stick_xy = raw
+            return raw
+        px, py = self._smoothed_stick_xy
+        sx = px + alpha * (raw[0] - px)
+        sy = py + alpha * (raw[1] - py)
+        sx = max(-1.0, min(1.0, sx))
+        sy = max(-1.0, min(1.0, sy))
+        smoothed = (sx, sy)
+        self._smoothed_stick_xy = smoothed
+        return smoothed
+
+    def _move_towards(
+        self,
+        self_pos: Tuple[int, int],
+        target:   Tuple[int, int],
+    ) -> Optional[Tuple[float, float]]:
+        sticks = self._stick_vector_towards(self_pos, target)
+        if sticks is None:
+            self._reset_stick()
+            self._smoothed_stick_xy = None
+            return None
+
+        stick_x, stick_y = self._apply_stick_smoothing(sticks)
         self._manager.joystick_move(self.controller, stick_x, stick_y, stick="left")
         return (stick_x, stick_y)
+
+    def _face_towards(
+        self,
+        self_pos: Tuple[int, int],
+        target: Tuple[int, int],
+    ) -> Optional[Tuple[float, float]]:
+        """左搖桿朝向目標（閃現前讓角色面向目標）。"""
+        sticks = self._stick_vector_towards(self_pos, target)
+        if sticks is None:
+            self._reset_stick()
+            return None
+        stick_x, stick_y = sticks
+        try:
+            self._manager.joystick_move(
+                self.controller, stick_x, stick_y, stick="left"
+            )
+        except Exception:
+            return None
+        return sticks
 
     def _reset_stick(self) -> None:
         try:
             self._manager.joystick_move(self.controller, 0.0, 0.0, stick="left")
         except Exception:
             pass
+
+    # ── 遠距閃現 ─────────────────────────────────────────────────────
+
+    def _blink_button_const(self) -> int:
+        name = self.blink_button if self.blink_button in BUTTON_NAME_TO_CONST else "B"
+        return BUTTON_NAME_TO_CONST[name]
+
+    def _blink_cooldown_remaining(self, now: float) -> float:
+        if not self.blink_enabled or self._last_blink_at is None:
+            return 0.0
+        cd = float(self.blink_cooldown_sec)
+        if cd <= 0.0:
+            return 0.0
+        rem = cd - (now - self._last_blink_at)
+        return max(0.0, round(rem, 2))
+
+    def _update_blink_distance_arm(self, dist: float) -> None:
+        """距離門檻遲滯：低於 min 解除武裝，高於 min+hysteresis 才再允許閃現。"""
+        min_d = float(self.blink_min_distance_px)
+        hyst = max(0.0, float(self.blink_distance_hysteresis_px))
+        if dist <= min_d:
+            self._blink_distance_armed = False
+        elif dist >= min_d + hyst:
+            self._blink_distance_armed = True
+
+    def _should_start_blink(self, dist: float, now: float) -> bool:
+        if not self.blink_enabled:
+            return False
+        if self._blink_release_at is not None:
+            return False
+        if self._blink_aim_started_at is not None:
+            return False
+        near_target = self.stop_distance + float(self.resume_hysteresis_px)
+        if dist <= near_target:
+            return False
+        self._update_blink_distance_arm(dist)
+        if not self._blink_distance_armed:
+            return False
+        cd = float(self.blink_cooldown_sec)
+        if cd > 0.0 and self._last_blink_at is not None:
+            if now - self._last_blink_at < cd:
+                return False
+        return True
+
+    def _handle_blink(
+        self,
+        now: float,
+        dist: float,
+        self_pos: Tuple[int, int],
+        target_pos: Tuple[int, int],
+    ) -> bool:
+        """
+        閃現前先朝目標推左搖桿，短暫等待後再按鍵。
+
+        回傳 True 表示本幀由閃現瞄準邏輯掌管左搖桿（不走路徑前瞻）。
+        """
+        self._poll_blink_release(now)
+
+        if self._blink_aim_started_at is not None:
+            sticks = self._face_towards(self_pos, target_pos)
+            if sticks is not None:
+                self._last_stick_xy = sticks
+            face_sec = max(0.0, float(self.blink_face_sec))
+            if now - self._blink_aim_started_at >= face_sec:
+                self._fire_blink(now)
+                self._blink_aim_started_at = None
+            return True
+
+        if not self._should_start_blink(dist, now):
+            return False
+
+        self._blink_aim_started_at = now
+        sticks = self._face_towards(self_pos, target_pos)
+        if sticks is not None:
+            self._last_stick_xy = sticks
+        return True
+
+    def _fire_blink(self, now: float) -> None:
+        btn = self._blink_button_const()
+        try:
+            self._manager.press_button(self.controller, btn)
+        except Exception:
+            return
+        press_sec = max(0.0, float(self.blink_press_ms) / 1000.0)
+        self._blink_release_at = now + press_sec
+        self._last_blink_at = now
+
+    def _poll_blink_release(self, now: float) -> None:
+        if self._blink_release_at is None:
+            return
+        if now >= self._blink_release_at:
+            self._release_blink_if_due(now)
+
+    def _release_blink_if_due(self, now: float) -> None:
+        if self._blink_release_at is None or now < self._blink_release_at:
+            return
+        btn = self._blink_button_const()
+        try:
+            self._manager.release_button(self.controller, btn)
+        except Exception:
+            pass
+        self._blink_release_at = None
+
+    def _release_blink_immediate(self) -> None:
+        self._blink_aim_started_at = None
+        if self._blink_release_at is None:
+            return
+        btn = self._blink_button_const()
+        try:
+            self._manager.release_button(self.controller, btn)
+        except Exception:
+            pass
+        self._blink_release_at = None
 
     # ── 視覺化疊加 ───────────────────────────────────────────────────
 

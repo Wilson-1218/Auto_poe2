@@ -27,7 +27,7 @@ from typing import Callable
 
 import customtkinter as ctk
 
-from core.constants import BUTTON_NAMES
+from core.constants import MACRO_BUTTON_NAMES, MACRO_VALID_BUTTONS
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -112,7 +112,7 @@ class MacroActionRow(ctk.CTkFrame):
         # 按鍵欄位
         self._btn_lbl = ctk.CTkLabel(self._dyn, text="按鍵：",
                                      font=ctk.CTkFont(size=11), text_color="gray60")
-        self._btn_combo = ctk.CTkComboBox(self._dyn, values=BUTTON_NAMES,
+        self._btn_combo = ctk.CTkComboBox(self._dyn, values=MACRO_BUTTON_NAMES,
                                           width=80, height=28, font=ctk.CTkFont(size=11),
                                           state="readonly")
         self._btn_combo.set("A")
@@ -264,7 +264,7 @@ class MacroActionRow(ctk.CTkFrame):
         label = self._TYPE_LABELS.get(action_type, "等待")
         self._type_combo.set(label)
 
-        if "button" in data and data["button"] in BUTTON_NAMES:
+        if "button" in data and data["button"] in MACRO_VALID_BUTTONS:
             self._btn_combo.set(data["button"])
 
         if "stick" in data:

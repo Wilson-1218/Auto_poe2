@@ -16,12 +16,15 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any, Callable
 
 import keyboard
 
 from core.hotkey_spec import is_pad_hotkey, normalize_hotkey_spec, parse_pad_code
+
+logger = logging.getLogger(__name__)
 
 
 class HotkeyManager:
@@ -59,7 +62,7 @@ class HotkeyManager:
         with self._lock:
             if is_pad_hotkey(norm):
                 if parse_pad_code(norm) is None:
-                    print(f"[HotkeyManager] 無效的手把熱鍵規格：{spec!r}")
+                    logger.info(f"[HotkeyManager] 無效的手把熱鍵規格：{spec!r}")
                     return False
                 self._pad.pop(norm, None)
                 self._pad[norm] = callback
@@ -72,7 +75,7 @@ class HotkeyManager:
                 self._keyboard[norm] = (handler, callback)
                 return True
             except Exception as exc:
-                print(f"[HotkeyManager] 熱鍵 '{norm}' 註冊失敗：{exc}")
+                logger.warning(f"[HotkeyManager] 熱鍵 '{norm}' 註冊失敗：{exc}")
                 return False
 
     def unregister(self, spec: str) -> None:

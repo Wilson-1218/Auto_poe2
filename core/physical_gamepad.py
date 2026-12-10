@@ -5,7 +5,6 @@
 `inputs` 庫枚舉方式。此方案：
   - 直接呼叫 xinput1_4.dll / xinput1_3.dll（Windows 原生 API）
   - 使用封包號碼(dwPacketNumber)變更偵測，僅在狀態改變時觸發 callback
-  - 完全相容 HidHide Cloaking（XInput 走核心驅動層，白名單有效）
   - 保留 `inputs` 庫作為非 Windows 平台的後備方案
 
 支援：所有 XInput 相容控制器（Xbox 360、Xbox One、大多數第三方手把）
@@ -16,11 +15,20 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import logging
 import sys
-import time
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable
+
+from core.trigger_passthrough import (
+    ANALOG_TRIGGER_DELTA,
+    normalize_xinput_trigger,
+    should_trigger_heartbeat,
+)
+
+logger = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # XInput 常數與結構體
@@ -34,11 +42,9 @@ _RECONNECT_INTERVAL = 1.0       # 手把拔出後的重試間隔
 # XInput 搖桿死區（Microsoft 建議值）
 _LEFT_DEADZONE  = 7849   # 左搖桿：約 24% 的 32767
 _RIGHT_DEADZONE = 8689   # 右搖桿：約 26% 的 32767
-_TRIGGER_THRESHOLD = 12  # 板機：0-255 範圍內的最小有效值
 
-# 兩幀之間的最小軸向變化量才觸發 callback，過濾無效抖動
-_ANALOG_AXIS_THRESH    = 256   # 搖桿（-32768 ~ 32767 範圍）
-_ANALOG_TRIGGER_THRESH = 4     # 板機（0 ~ 255 範圍）
+# 兩幀之間搖桿最小變化量才觸發 callback，過濾無效抖動
+_ANALOG_AXIS_THRESH = 256   # 搖桿（-32768 ~ 32767 範圍）
 
 # XInput 按鍵位元遮罩 -> 標準化事件代碼（與 Phase 4 physical_bindings 相容）
 _XINPUT_BUTTON_MAP: dict[int, str] = {
@@ -94,7 +100,7 @@ _xinput_dll = _load_xinput()
 XINPUT_AVAILABLE: bool = _xinput_dll is not None
 
 if not XINPUT_AVAILABLE:
-    print(
+    logger.info(
         "[PhysicalGamepadListener] 警告：無法載入 XInput DLL。\n"
         "  實體手把監聽功能不可用。\n"
         "  （需要 Windows Vista+ 且安裝 DirectX Runtime）"
@@ -217,24 +223,23 @@ class PhysicalGamepadListener:
             True = 成功啟動（手把已連接）；False = XInput 不可用或手把未連接。
         """
         if not XINPUT_AVAILABLE:
-            print("[PhysicalGamepadListener] XInput DLL 不可用，無法啟動。")
+            logger.info("[PhysicalGamepadListener] XInput DLL 不可用，無法啟動。")
             return False
 
         # 先掃描所有槽位，給出更有用的診斷訊息
         connected = self.scan_connected_controllers()
         if not connected:
-            print(
+            logger.info(
                 "[PhysicalGamepadListener] 未偵測到任何 XInput 手把（槽位 0-3 均無回應）。\n"
                 "  請確認：\n"
                 "  1. 手把已透過 USB 或 Bluetooth 連接\n"
                 "  2. 手把為 XInput 相容裝置（Xbox 360 / Xbox One / 相容品）\n"
-                "  3. 若已啟用 HidHide，確認目前程式已加入白名單\n"
-                "  4. 嘗試在裝置管理員中確認手把出現在「Xbox 週邊設備」下"
+                "  3. 嘗試在裝置管理員中確認手把出現在「Xbox 週邊設備」下"
             )
             return False
 
         if self._gamepad_index not in connected:
-            print(
+            logger.info(
                 f"[PhysicalGamepadListener] 槽位 {self._gamepad_index} 無手把連接。\n"
                 f"  已連接的槽位：{connected}。將改用槽位 {connected[0]}。"
             )
@@ -247,16 +252,42 @@ class PhysicalGamepadListener:
             name=f"XInputPoll-{self._gamepad_index}",
         )
         self._thread.start()
-        print(
+        logger.info(
             f"[PhysicalGamepadListener] XInput 手把 #{self._gamepad_index} 監聽已啟動"
             f"（已連接槽位：{connected}）。"
         )
         return True
 
     def stop(self) -> None:
-        """停止輪詢執行緒（設旗標後在下一個輪詢週期退出）。"""
+        """停止輪詢執行緒並等待其結束。"""
         self._running = False
-        print("[PhysicalGamepadListener] 監聽已停止。")
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+        self._thread = None
+        logger.info("[PhysicalGamepadListener] 監聽已停止。")
+
+    def reconnect(self) -> bool:
+        """手動重連：重新掃描槽位並更新索引（輪詢執行緒保持運行）。"""
+        if not XINPUT_AVAILABLE:
+            return False
+        connected = self.scan_connected_controllers()
+        if not connected:
+            logger.warning("[PhysicalGamepadListener] 重連失敗：未偵測到 XInput 手把。")
+            return False
+        if self._gamepad_index not in connected:
+            old = self._gamepad_index
+            self._gamepad_index = connected[0]
+            logger.info(
+                f"[PhysicalGamepadListener] 槽位 {old} 無手把，"
+                f"已改為槽位 {self._gamepad_index}（已連接：{connected}）。"
+            )
+        else:
+            logger.info(
+                f"[PhysicalGamepadListener] 手把已重新連接："
+                f"槽位 {self._gamepad_index}（已連接：{connected}）。"
+            )
+        return True
 
     # ── 背景執行緒 ────────────────────────────────────────────────────
 
@@ -280,6 +311,7 @@ class PhysicalGamepadListener:
         prev_ry: int = 0
         prev_lt: int = 0
         prev_rt: int = 0
+        last_analog_at: float = 0.0
 
         while self._running:
             result = _xinput_dll.XInputGetState(
@@ -288,12 +320,14 @@ class PhysicalGamepadListener:
 
             if result == _ERROR_DEVICE_NOT_CONNECTED:
                 if self._running:
-                    print(
+                    logger.info(
                         f"[PhysicalGamepadListener] 槽位 {self._gamepad_index} "
                         "手把已拔出，等待重新連接…"
                     )
                 prev_packet = -1
                 prev_buttons = 0
+                prev_lt = 0
+                prev_rt = 0
                 time.sleep(_RECONNECT_INTERVAL)
                 continue
 
@@ -301,49 +335,60 @@ class PhysicalGamepadListener:
                 time.sleep(_POLL_INTERVAL)
                 continue
 
-            # 封包號碼未改變 → 狀態無變化，直接跳過比對
             packet = state.dwPacketNumber
-            if packet == prev_packet:
-                time.sleep(_POLL_INTERVAL)
-                continue
-
-            prev_packet = packet
             gp = state.Gamepad
+            packet_changed = packet != prev_packet
 
-            # ── 數位按鈕 ────────────────────────────────────────────────
-            current = gp.wButtons
-            if current != prev_buttons:
-                changed = current ^ prev_buttons
-                for mask, code in _XINPUT_BUTTON_MAP.items():
-                    if changed & mask:
-                        value = 1 if (current & mask) else 0
-                        try:
-                            self._callback(PhysicalEvent(code=code, value=value))
-                        except Exception as e:
-                            print(f"[PhysicalGamepadListener] button callback 錯誤：{e}")
-                prev_buttons = current
+            if packet_changed:
+                prev_packet = packet
+                current = gp.wButtons
+                if current != prev_buttons:
+                    changed = current ^ prev_buttons
+                    for mask, code in _XINPUT_BUTTON_MAP.items():
+                        if changed & mask:
+                            value = 1 if (current & mask) else 0
+                            try:
+                                self._callback(
+                                    PhysicalEvent(code=code, value=value)
+                                )
+                            except Exception as e:
+                                logger.warning(
+                                    "[PhysicalGamepadListener] "
+                                    f"button callback 錯誤：{e}"
+                                )
+                    prev_buttons = current
 
-            # ── 類比軸（搖桿 + 板機） ────────────────────────────────────
             if self._analog_callback is not None:
                 lx = _apply_stick_deadzone(gp.sThumbLX, _LEFT_DEADZONE)
                 ly = _apply_stick_deadzone(gp.sThumbLY, _LEFT_DEADZONE)
                 rx = _apply_stick_deadzone(gp.sThumbRX, _RIGHT_DEADZONE)
                 ry = _apply_stick_deadzone(gp.sThumbRY, _RIGHT_DEADZONE)
-                # 板機：低於 threshold 的微小值歸零，避免虛擬手把漂移
-                lt = gp.bLeftTrigger  if gp.bLeftTrigger  >= _TRIGGER_THRESHOLD else 0
-                rt = gp.bRightTrigger if gp.bRightTrigger >= _TRIGGER_THRESHOLD else 0
-
-                if (
+                lt = normalize_xinput_trigger(gp.bLeftTrigger)
+                rt = normalize_xinput_trigger(gp.bRightTrigger)
+                now = time.monotonic()
+                sticks_changed = (
                     abs(lx - prev_lx) > _ANALOG_AXIS_THRESH
                     or abs(ly - prev_ly) > _ANALOG_AXIS_THRESH
                     or abs(rx - prev_rx) > _ANALOG_AXIS_THRESH
                     or abs(ry - prev_ry) > _ANALOG_AXIS_THRESH
-                    or abs(lt - prev_lt) > _ANALOG_TRIGGER_THRESH
-                    or abs(rt - prev_rt) > _ANALOG_TRIGGER_THRESH
+                )
+                triggers_changed = (
+                    abs(lt - prev_lt) >= ANALOG_TRIGGER_DELTA
+                    or abs(rt - prev_rt) >= ANALOG_TRIGGER_DELTA
+                )
+                heartbeat = should_trigger_heartbeat(
+                    lt, rt, last_push_at=last_analog_at, now=now
+                )
+                if (
+                    packet_changed
+                    or sticks_changed
+                    or triggers_changed
+                    or heartbeat
                 ):
                     prev_lx, prev_ly = lx, ly
                     prev_rx, prev_ry = rx, ry
                     prev_lt, prev_rt = lt, rt
+                    last_analog_at = now
                     try:
                         self._analog_callback(
                             AnalogState(
@@ -353,6 +398,9 @@ class PhysicalGamepadListener:
                             )
                         )
                     except Exception as e:
-                        print(f"[PhysicalGamepadListener] analog callback 錯誤：{e}")
+                        logger.warning(
+                            "[PhysicalGamepadListener] "
+                            f"analog callback 錯誤：{e}"
+                        )
 
             time.sleep(_POLL_INTERVAL)

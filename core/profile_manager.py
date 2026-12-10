@@ -8,18 +8,24 @@
 from __future__ import annotations
 
 import json
+import logging
+import shutil
 from pathlib import Path
 
 from core.paths import app_base_dir
+
+logger = logging.getLogger(__name__)
 
 CONFIG_DIR = app_base_dir() / "config"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
 
 CONTROLLER_COUNT = 2
 FOLLOW_SLOT_COUNT = 2
+PROFILE_VERSION = 1
 
 # 程式內建的預設映射（僅在 profiles.json 不存在時使用）
 _DEFAULT_PROFILE: dict = {
+    "version": PROFILE_VERSION,
     "controllers": [
         {
             "id": 0,
@@ -72,6 +78,24 @@ def _deep_copy(obj: dict) -> dict:
     return json.loads(json.dumps(obj))
 
 
+def macro_script_to_relative(path: str | Path) -> str:
+    """將巨集腳本路徑轉為相對於 app_base_dir() 的字串（無法相對時保留原路徑）。"""
+    p = Path(path).resolve()
+    base = app_base_dir().resolve()
+    try:
+        return str(p.relative_to(base)).replace("\\", "/")
+    except ValueError:
+        return str(p).replace("\\", "/")
+
+
+def resolve_macro_script_path(stored: str) -> Path:
+    """從設定檔中的路徑（相對或絕對）解析為絕對 Path。"""
+    p = Path(stored)
+    if p.is_absolute():
+        return p
+    return (app_base_dir() / p).resolve()
+
+
 class ProfileManager:
     """
     管理 profiles.json 的讀寫。
@@ -97,14 +121,27 @@ class ProfileManager:
         if not self.path.exists():
             self._data = _deep_copy(_DEFAULT_PROFILE)
             self.save()
-            print(f"[ProfileManager] 已建立預設設定檔：{self.path}")
+            logger.info("已建立預設設定檔：%s", self.path)
         else:
             try:
                 with open(self.path, encoding="utf-8") as f:
                     self._data = json.load(f)
                 self._validate_and_repair()
             except (json.JSONDecodeError, KeyError, TypeError) as e:
-                print(f"[ProfileManager] 設定檔解析失敗（{e}），使用預設值並覆寫。")
+                bak = self.path.with_suffix(self.path.suffix + ".bak")
+                try:
+                    shutil.copy2(self.path, bak)
+                    logger.warning(
+                        "設定檔解析失敗（%s），已備份至 %s，使用預設值並覆寫。",
+                        e,
+                        bak,
+                    )
+                except OSError as copy_err:
+                    logger.warning(
+                        "設定檔解析失敗（%s），備份失敗（%s），使用預設值並覆寫。",
+                        e,
+                        copy_err,
+                    )
                 self._data = _deep_copy(_DEFAULT_PROFILE)
                 self.save()
 
@@ -165,7 +202,7 @@ class ProfileManager:
         """
         self.data["controllers"][controller_index]["bindings"] = bindings
         self.save()
-        print(
+        logger.info(
             f"[ProfileManager] Controller {controller_index + 1} "
             f"綁定已儲存（共 {len(bindings)} 條）。"
         )
@@ -187,7 +224,7 @@ class ProfileManager:
         """更新實體手把映射清單並立即存檔。"""
         self.data["controllers"][controller_index]["physical_bindings"] = bindings
         self.save()
-        print(
+        logger.info(
             f"[ProfileManager] Controller {controller_index + 1} "
             f"實體映射已儲存（共 {len(bindings)} 條）。"
         )
@@ -215,52 +252,83 @@ class ProfileManager:
 
     def get_macro_scripts(self) -> dict:
         """
-        取得各巨集槽位上次載入的腳本路徑。
+        取得各巨集槽位上次載入的腳本路徑（JSON 內為相對路徑優先）。
 
-        回傳格式：
-            {
-              "slot_0": "/path/to/script.json",
-              "slot_1": "/path/to/other.json",
-              ...
-            }
+        回傳值為**解析後的絕對路徑字串**，供執行期載入使用。
         """
-        return self.data.setdefault("macro_scripts", {})
+        raw = self.data.setdefault("macro_scripts", {})
+        resolved: dict = {}
+        for key, val in raw.items():
+            if val:
+                resolved[key] = str(resolve_macro_script_path(str(val)))
+        return resolved
+
+    def get_macro_scripts_raw(self) -> dict:
+        """取得 macro_scripts 原始儲存值（未 resolve）。"""
+        return dict(self.data.setdefault("macro_scripts", {}))
 
     def set_macro_scripts(self, scripts: dict) -> None:
-        """更新巨集腳本路徑並立即存檔。"""
-        self.data["macro_scripts"] = scripts
+        """更新巨集腳本路徑並立即存檔（路徑正規化為相對路徑）。"""
+        stored: dict = {}
+        for key, val in scripts.items():
+            if val:
+                stored[key] = macro_script_to_relative(val)
+            else:
+                stored[key] = val
+        self.data["macro_scripts"] = stored
         self.save()
 
     # ── 自動跟隨設定 ─────────────────────────────────────────────────────
 
     _FOLLOW_DEFAULTS: dict = {
         "controller":      1,      # 0-based 索引，預設 Controller 2
-        "stop_distance":   25.0,   # px
+        "stop_distance":   15.0,   # px
+        "follow_resume_hysteresis_px": 8.0,  # 已停步後需超出 stop_distance+此值才再跟隨
         "stick_magnitude": 1.0,    # 0.1 ~ 1.0
         "invert_y":        False,
-        "wall_margin_px":  5,      # A* 牆壁緩衝距離
+        "wall_margin_px":  8,      # A* 牆壁緩衝距離
+        "lookahead_px":    20,     # 路徑前瞻距離，減少每幀大轉彎
         "debug_mode":      False,  # 是否開啟偵錯視窗
         "lost_timeout_sec": 30,   # 連續無法偵測自身或目標達此秒數自動停止；0=關閉
-        "coast_stick_sec": 0.35,  # 短暫缺標記時維持上一搖桿向量（秒）；0=關閉
-        "follow_update_fps": 5.0,  # 跟隨主迴圈每秒更新次數；越高越順、越吃 CPU
-        "follow_pick_farthest_target": True,  # 雙明顯目標色塊時跟隨離自身較遠者
+        "coast_stick_sec": 1.0,  # 短暫缺標記時維持上一搖桿向量（秒）；0=關閉
+        "follow_update_fps": 8.0,  # 跟隨主迴圈每秒更新次數；越高越順、越吃 CPU
+        "follow_stick_smoothing_alpha": 0.25,  # 搖桿 EMA；1.0=關閉平滑
+        "follow_self_max_jump_px": 70.0,
+        "follow_self_jump_dist_delta_px": 35.0,
+        "follow_self_tracker_max_jump_px": 50.0,
+        "follow_self_tracker_jump_confirm": 6,
+        "follow_status_report_margin_px": 12.0,
+        "follow_pick_farthest_target": False,  # 雙明顯目標色塊時跟隨離自身較遠者
         "follow_pick_closest_self_center": True,  # 雙明顯自身色塊時選接近畫面中心者
+        "follow_blink_enabled": False,           # 遠距自動閃現
+        "follow_blink_button": "B",              # 閃現虛擬按鍵（A/B/X/Y 等）
+        "follow_blink_min_distance_px": 55.0,    # 小地圖距離超過此值才閃現
+        "follow_blink_distance_hysteresis_px": 10.0,  # 閃現距離遲滯，避免在門檻附近抖動
+        "follow_blink_cooldown_sec": 2.0,        # 閃現冷卻（秒）
+        # ── 回報模式（供 Cursor AI 分析）────────────────────────────
+        "follow_report_enabled": False,
+        "follow_report_interval_sec": 5.0,
+        "follow_report_events_enabled": True,
+        "follow_report_output_dir": "reports",
+        "follow_report_save_raw": False,
+        "follow_report_save_wall_mask": False,
+        "follow_report_max_frames": 500,
         # ── 通用化設定（Phase 6）──────────────────────────────────
-        "follow_hotkey":    "f9",
+        "follow_hotkey":    "f6",
         "capture_region":   {"top": 10, "left": 1562, "width": 344, "height": 251},
-        "self_hsv_lower":   [50,  180, 180],
+        "self_hsv_lower":   [50,  160, 180],
         "self_hsv_upper":   [75,  255, 255],
-        "target_hsv_lower": [138, 210, 180],
-        "target_hsv_upper": [165, 255, 255],
-        "wall_hsv_lower":   [18,  150, 150],
-        "wall_hsv_upper":   [40,  255, 255],
+        "target_hsv_lower": [143, 225, 185],
+        "target_hsv_upper": [158, 255, 255],
+        "wall_hsv_lower":   [24,  175, 175],
+        "wall_hsv_upper":   [36,  255, 255],
     }
 
-    # slot 1 預設：controller=0（虛擬手把 1）、follow_hotkey="f10"
+    # slot 1 預設：controller=0（虛擬手把 1）、follow_hotkey="f11"
     _FOLLOW_DEFAULTS_SLOT_1: dict = {
         **_FOLLOW_DEFAULTS,
         "controller":    0,
-        "follow_hotkey": "f10",
+        "follow_hotkey": "f11",
     }
 
     def get_follow_settings(self, slot: int = 0) -> dict:
@@ -314,6 +382,8 @@ class ProfileManager:
         if "controllers" not in self._data:
             self._data = _deep_copy(_DEFAULT_PROFILE)
             return
+
+        self._data.setdefault("version", PROFILE_VERSION)
 
         controllers: list = self._data["controllers"]
         while len(controllers) < CONTROLLER_COUNT:

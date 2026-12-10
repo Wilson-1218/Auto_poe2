@@ -1,11 +1,11 @@
 {
   "name": "Nintendo Switch Pro Controller",
-  "description": "Switch Pro 透過 BetterJoy 或 Steam XInput 模式連接。注意：Switch 實體按鍵位置與 Xbox 相反（B↔A、A↔B、Y↔X、X↔Y），本預設沒有進行對調，有需要請自行修改。",
+  "description": "僅適用 Switch Pro 經 BetterJoy / Steam 以 XInput 連線時。IINE Avant T1 等 Android HID 手把（系統顯示 STK-7024X）請改載入「IINE Avant T1」預設。映射：底→A、右→B、左→X、頂→Y，其餘直通。",
   "physical_bindings": [
-    {"physical_button": "BTN_SOUTH",  "button": "B"},
-    {"physical_button": "BTN_EAST",   "button": "A"},
-    {"physical_button": "BTN_WEST",   "button": "Y"},
-    {"physical_button": "BTN_NORTH",  "button": "X"},
+    {"physical_button": "BTN_SOUTH",  "button": "A"},
+    {"physical_button": "BTN_EAST",   "button": "B"},
+    {"physical_button": "BTN_WEST",   "button": "X"},
+    {"physical_button": "BTN_NORTH",  "button": "Y"},
     {"physical_button": "BTN_TL",     "button": "LB"},
     {"physical_button": "BTN_TR",     "button": "RB"},
     {"physical_button": "BTN_SELECT", "button": "BACK"},

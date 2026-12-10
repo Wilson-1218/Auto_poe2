@@ -19,11 +19,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
-from typing import Optional
 
 from core.paths import app_base_dir
+
+logger = logging.getLogger(__name__)
 
 # ── 路徑常數 ────────────────────────────────────────────────────────────
 BUILTIN_DIR: Path = app_base_dir() / "presets"
@@ -76,7 +78,7 @@ class GamepadPresetManager:
                     meta["path"] = json_path
                     results.append(meta)
                 except Exception as e:
-                    print(f"[GamepadPresetManager] 無法讀取 {json_path.name}：{e}")
+                    logger.info(f"[GamepadPresetManager] 無法讀取 {json_path.name}：{e}")
 
         return results
 
@@ -160,7 +162,7 @@ class GamepadPresetManager:
         with open(dest, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
 
-        print(f"[GamepadPresetManager] 已儲存自訂預設：{dest.name}")
+        logger.info(f"[GamepadPresetManager] 已儲存自訂預設：{dest.name}")
         return dest
 
     def delete_user(self, path: Path | str) -> None:
@@ -186,7 +188,7 @@ class GamepadPresetManager:
             raise FileNotFoundError(f"預設檔不存在：{path}")
 
         path.unlink()
-        print(f"[GamepadPresetManager] 已刪除使用者預設：{path.name}")
+        logger.info(f"[GamepadPresetManager] 已刪除使用者預設：{path.name}")
 
     # ── 私有 ─────────────────────────────────────────────────────────────
 

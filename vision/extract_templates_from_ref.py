@@ -10,10 +10,10 @@ vision/extract_templates_from_ref.py
   python vision/extract_templates_from_ref.py
 """
 
-from pathlib import Path
+import sys
+
 import cv2
 import numpy as np
-import sys
 
 from core.paths import app_base_dir
 
@@ -83,7 +83,7 @@ def main():
         results.append((name, pos, tmpl, save_path))
 
     if not results:
-        print(f"\n[WARN] No templates saved, check REF_IMAGE_PATH.")
+        print("\n[WARN] No templates saved, check REF_IMAGE_PATH.")
         sys.exit(1)
 
     # ── 輸出驗證圖：在參考圖上標記萃取位置 ──

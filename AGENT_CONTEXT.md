@@ -14,7 +14,7 @@
 - 透過 **JSON 巨集腳本**自動執行複雜按鈕序列（可多槽位，可動態增刪至上限）
 - **自動跟隨**：小地圖視覺分析（模板比對 + HSV 備援）→ A* 路徑 → 左搖桿控制；支援**兩組獨立跟隨槽**、**可持久化的截圖區域與 HSV**、螢幕框選區域
 
-**當前狀態**：主線功能（映射、巨集、雙跟隨槽、主頁教學、HidHide 區塊等）已就緒；細節仍以原始碼為準。  
+**當前狀態**：主線功能（映射、巨集、雙跟隨槽、實體手把雙槽同步、主頁教學）已就緒。細節以原始碼為準。  
 **入口點**：`main.py` → `AppWindow()`  
 **設定儲存**：`config/profiles.json`（JSON，UTF-8）
 
@@ -31,7 +31,6 @@
 ├── release.spec                    # PyInstaller onedir（GitHub Release 建置用）
 ├── .github/workflows/release.yml   # 推送 tag v* 時建置並發佈 Release
 ├── README.md                       # GitHub / 使用者說明
-├── PROJECT_STATE.md                # 人類可讀的歷史進度記錄（若有）
 ├── AGENT_CONTEXT.md                # ← 本文件
 │
 ├── config/
@@ -48,27 +47,53 @@
 │   ├── gamepad_preset_manager.py   # 手把映射預設載入（控制器分頁）
 │   ├── hotkey_manager.py           # 全局熱鍵（keyboard + 實體按鍵分派）封裝
 │   ├── hotkey_spec.py              # 熱鍵字串正規化、手把組合鍵格式等
+│   ├── hotkey_capture.py           # KeyboardCaptureSession（UI 熱鍵捕獲共用）
+│   ├── hotkey_validator.py         # 跨巨集/跟隨/全局熱鍵衝突檢查
+│   ├── logging_config.py           # 日誌設定（main.py 啟動時呼叫）
+│   ├── platform.py                 # is_admin() 等平台工具
 │   ├── mapper.py                   # 鍵盤 + 實體手把 → 虛擬手把映射引擎
 │   ├── physical_gamepad.py         # Windows XInput ctypes 輪詢實體手把
+│   ├── physical_gamepad_sdl.py     # pygame SDL HID 實體手把（背鍵等）
+│   ├── physical_gamepad_factory.py # XInput / SDL 後端選擇
+│   ├── controller_gate.py          # 巨集 ↔ 跟隨 虛擬手把所有權仲裁
+│   ├── trigger_passthrough.py      # 類比板機直通正規化
+│   ├── feedback_sound.py           # 巨集／跟隨開關音效
 │   └── profile_manager.py          # 讀寫 config/profiles.json（含多槽 follow_settings）
 │
 ├── automation/                     # 自動化執行引擎
 │   ├── macro_engine.py             # JSON 巨集腳本解析 + 背景執行緒執行
-│   └── follow_controller.py        # 自動跟隨（分析→路徑→搖桿；可接共用擷取器）
+│   ├── follow_controller.py        # 自動跟隨（分析→路徑→搖桿；可接共用擷取器）
+│   └── follow_reporter.py          # 跟隨回報 session（manifest + overlay）
 │
 ├── ai/
 │   └── pathfinder.py               # A* 路徑計算（pathfinding 庫封裝）
 │
 ├── vision/
-│   ├── minimap_analyzer.py         # 小地圖幀分析（OpenCV；可注入 region / HSV）
+│   ├── minimap_analyzer.py         # 小地圖幀分析（OpenCV；可注入 region / HSV；owns_capture）
+│   ├── minimap_state.py / position_tracker.py / minimap_debug.py
 │   ├── shared_minimap_grab.py      # 兩槽 capture_region 相同時共用單一 mss 執行緒
+│   ├── shared_minimap_analysis.py  # 區域+視覺設定相同時共用 MinimapState／analyze
+│   ├── hsv_live_filter.py          # HSV inRange＋形態學（校準工具）
 │   └── extract_templates_from_ref.py  # 一次性工具：從截圖提取模板圖
+│
+├── tests/                          # pytest 單元測試（CI：.github/workflows/test.yml）
 │
 └── ui/
     ├── app_window.py               # 主視窗（CustomTkinter）：側邊欄 + 分頁
+    ├── simulation_lifecycle.py     # 模擬啟動輔助（共用小地圖 grabber）
+    ├── macro_hotkey_panel.py       # 全局熱鍵設定列（鍵盤捕獲 + 手把）
+    ├── theme.py                    # 共用字體與色彩常數（FONT_*、HINT_GRAY）
     ├── home_tab.py                 # 「主頁」可捲動教學內容（與 README 呼應）
-    ├── follow_slot_panel.py       # 單一跟隨槽 UI（子分頁「跟隨」「截圖與顏色」）
-    ├── capture_region_picker.py   # 全桌面截圖 + Canvas 拖曳框選 → capture_region
+    ├── controller_tab.py           # 單一控制器分頁（鍵盤 + 實體手把映射子分頁）
+    ├── macro_slot_widget.py        # 單一巨集槽 UI
+    ├── follow_slot_panel.py        # 單一跟隨槽 UI（控制／狀態；mixin 見下）
+    ├── follow_hotkey_row.py        # 跟隨熱鍵列 + KeyboardCaptureSession
+    ├── follow_vision_settings.py   # 截圖區域／HSV／模板／即時過濾入口
+    ├── hsv_live_filter_window.py   # HSV 即時過濾視窗（滑桿＋mask）
+    ├── follow_debug_window.py      # 路徑預覽偵錯窗
+    ├── follow_preview.py           # 跟隨預覽幀抽樣邏輯
+    ├── follow_ui_constants.py      # 跟隨 Canvas 尺寸常數
+    ├── capture_region_picker.py    # 全桌面截圖 + Canvas 拖曳框選 → capture_region
     └── macro_editor.py             # 巨集 JSON 視覺化編輯器面板
 ```
 
@@ -88,6 +113,7 @@
 | `Pillow` (`PIL`) | OpenCV numpy array → tkinter PhotoImage | `Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))` |
 | `pathfinding` | A* / BFS 路徑計算 | `AStarFinder`, `Grid`, `DiagonalMovement`；Grid 每次規劃前需重建或 `cleanup()` |
 | `numpy` | 圖像矩陣操作（與 cv2 配合） | 通常隨 cv2 安裝 |
+| `pygame` | SDL2 HID 實體手把（`physical_gamepad_sdl`） | 背鍵／非標準 XInput；見 `docs/physical_gamepad_hid.md` |
 
 ### 3.2 標準庫（關鍵用法）
 
@@ -133,15 +159,21 @@ main.py
 4. **巨集編輯** — `MacroEditorPanel`
 5. **自動跟隨** — 內層 `CTkTabview`：**跟隨 1**、**跟隨 2**（各一個 `FollowSlotPanel`，數量由 `core/profile_manager.FOLLOW_SLOT_COUNT` 決定）
 
-**側邊欄**：啟動/停止模擬、實體手把狀態、**HidHide** 相關開關與管理（細節見 `app_window.py`）。
+**側邊欄**：啟動/停止模擬、實體手把狀態顯示（細節見 `app_window.py`）。
 
 **模擬啟動（「啟動模擬」）**：
 1. `GamepadManager.start()` → 建立 ViGEm 虛擬手把  
 2. `InputMapper.start()` → 啟動 keyboard hook  
 3. `_reload_all_bindings()` → 從 ProfileManager 讀取綁定，載入 InputMapper  
-4. `_register_all_hotkeys()` → 全局停止、實體切槽、各巨集槽熱鍵  
+4. `_register_all_hotkeys()` → 全局停止、實體切槽（`physical_route_toggle`）、雙槽同步（`physical_dual_sync_toggle`）、各巨集槽熱鍵  
 5. **跟隨熱鍵**由各 `FollowSlotPanel.on_simulation_start()` 依 `follow_settings` / `follow_settings_1` 的 `follow_hotkey` 自行向 `HotkeyManager` 註冊  
 6. 若兩槽的 `capture_region` 相同（`vision/shared_minimap_grab.capture_regions_equal`），建立 **`SharedMinimapGrabber`** 並 `panel.set_shared_grabber(...)`，避免雙執行緒重複 `mss.grab` 同一區域
+
+**實體手把雙槽同步**（`physical_dual_sync_toggle`）：
+- `InputMapper.physical_dual_sync` 為 True 時，實體手把數位與類比輸入同時寫入**所有**虛擬手把槽。
+- 開啟同步時 `AppWindow._set_physical_dual_sync(True)` 會對各 `FollowSlotPanel` 呼叫 `pause_for_dual_sync()`（若跟隨正在運行）；關閉時 `resume_after_dual_sync()` 恢復。
+- 同步進行中，`FollowSlotPanel` 禁止手動開始跟隨。
+- 切換 `physical_route_toggle`（實體輸出暫切虛擬控制器 2）前，若 dual sync 已開啟會先關閉 dual sync。
 
 ### 4.2 資料流：鍵盤 → 虛擬手把
 
@@ -184,7 +216,7 @@ UI Thread                     Background Thread (FollowController._loop)
 ### 4.4 設定持久化結構（profiles.json 摘要）
 
 - **控制器**：`controllers[]`，含 `bindings`、`physical_bindings`。  
-- **巨集**：`macro_hotkeys`（`global_stop`、`physical_route_toggle`、`slot_0`…）、`macro_scripts`（`slot_*` 路徑）。  
+- **巨集**：`macro_hotkeys`（`global_stop`、`physical_route_toggle`、`physical_dual_sync_toggle`、`slot_0`…）、`macro_scripts`（`slot_*` 路徑）。  
 - **跟隨槽 0**（向後相容鍵名 `follow_settings`）、**槽 1**（`follow_settings_1`）：由 `ProfileManager.get_follow_settings(slot)` 合併預設欄位。
 
 ```json
@@ -193,6 +225,7 @@ UI Thread                     Background Thread (FollowController._loop)
   "macro_hotkeys": {
     "global_stop": "f9",
     "physical_route_toggle": "f12",
+    "physical_dual_sync_toggle": "divide",
     "slot_0": "f1",
     "slot_1": "f2"
   },
@@ -252,6 +285,11 @@ UI 中「從螢幕框選…」會寫入對應槽的 `capture_region`；變更後
 
 `InputMapper` 處理鍵盤與實體手把映射；`reload_bindings` / `reload_stick_bindings`；`physical_output_override` 供實體輸出切到指定虛擬控制器。
 
+**實體手把路由與雙槽同步**：
+- `physical_output_override`：由 `physical_route_toggle` 熱鍵切換，暫時將實體輸出導向虛擬控制器 2（或恢復預設）。
+- `physical_dual_sync`：啟用時 `_physical_digital_targets` / `_physical_analog_targets` 回傳所有虛擬槽；模擬停止時自動重置為 False。
+- 切換 route 前若 dual sync 已開，`AppWindow` 會先關閉 dual sync。
+
 ### 5.3 `vision/minimap_analyzer.py`
 
 **擷取區域**：
@@ -281,15 +319,39 @@ A* 流程：wall_mask →（先縮放再在格子空間做 margin 膨脹）→ `
 `FollowState` 重點欄位：
 - `status`：字串鍵，如 `following`、`at_target`、`coasting`（短暫失明維持搖桿）、`no_target`、`no_self`、`lost_timeout`、`stopped`、`error`（UI 見 `STATUS_TEXT`）
 - `self_pos` / `target_pos`、`path`、`distance`、`path_margin`、`fps`、`frame_bgr`（偵錯疊加後畫面）
+- `stick_x` / `stick_y`、`analyze_ms` / `find_path_ms`（回報模式 manifest 用）
 
 可調參數含 **`lost_timeout_sec`**（`<= 0` 關閉逾時自動停止）、**`coast_stick_sec`**（`<= 0` 關閉失明維持）、**`update_fps`**（設定檔 **`follow_update_fps`**，UI「跟隨刷新率」）、`grid_scale` 等。可設定 `shared_minimap_grabber`；迴圈結束時 `analyzer.close()` 並 `shared.detach()`。
 
-### 5.6 `ui/app_window.py`
+### 5.5.1 跟隨回報模式（`automation/follow_reporter.py`）
 
-**字體常數**（模組頂部，實際以檔案為準）：
+UI「進階設定 → 回報模式」啟用後，跟隨開始會在 `reports/follow_<slot>_<timestamp>/` 建立 session：
+
+| 檔案 | 內容 |
+|------|------|
+| `config_snapshot.json` | 跟隨開始時設定 |
+| `manifest.jsonl` | 每行一筆快照 metadata |
+| `frames/*_overlay.png` | 小地圖 + A* 路徑疊圖 |
+| `summary.json` | session 結束統計 |
+| `README_for_agent.md` | 欄位說明（給 Cursor Agent） |
+
+**觸發**：定時間隔（`follow_report_interval_sec`）+ 異常事件（`no_path`、`margin_skip`、status 變化等，可關 `follow_report_events_enabled`）。
+
+**分析工作流**：
+1. 遊戲內啟用回報並跟隨 1～3 分鐘  
+2. `python scripts/summarize_follow_report.py reports/follow_*`  
+3. 在 Cursor 請 Agent 讀 `manifest.jsonl` + 異常 overlay PNG + summary
+
+設定鍵：`follow_report_enabled`、`follow_report_interval_sec`、`follow_report_output_dir`（預設 `reports/`，已 `.gitignore`）。
+
+### 5.6 `ui/theme.py` 與 `ui/app_window.py`
+
+**字體常數**（`ui/theme.py`，各 UI 模組 import）：
 - `FONT_H1`、`FONT_H2`、`FONT_BODY`、`FONT_SM`、`FONT_MONO`  
 - `FONT_TITLE = FONT_H2`（向後相容舊名）  
 - `HINT_GRAY`：次要提示色
+
+**`ui/app_window.py`**：主視窗生命週期、模擬啟停、全局熱鍵註冊、dual sync 與跟隨 pause/resume 編排。
 
 **執行緒安全 UI 更新**：背景執行緒不得直接操作 Widget，統一 `self.after(0, lambda: ...)`。
 
@@ -379,9 +441,10 @@ CTkFont / tuple 字體可共用；全檔統一模組常數較易維護。
 | 虛擬手把建立與控制 | `core/gamepad_manager.py` |
 | 鍵盤映射邏輯 | `core/mapper.py` |
 | 搖桿方向鍵支援 | `core/mapper.py` + `core/constants.py` |
-| 實體手把輸入 | `core/physical_gamepad.py` |
+| 實體手把輸入 | `core/physical_gamepad.py`（XInput）、`core/physical_gamepad_sdl.py`（HID）；詳見 `docs/physical_gamepad_hid.md` |
 | 設定讀寫 / 跟隨多槽 | `core/profile_manager.py` + `config/profiles.json` |
-| 全局熱鍵（鍵盤+手把） | `core/hotkey_manager.py`、`core/hotkey_spec.py` |
+| 全局熱鍵（鍵盤+手把） | `core/hotkey_manager.py`、`core/hotkey_spec.py`、`core/hotkey_validator.py` |
+| 實體手把雙槽同步 | `core/mapper.py` + `ui/app_window.py` + `ui/follow_slot_panel.py` |
 | 巨集執行引擎 | `automation/macro_engine.py` |
 | 巨集編輯 UI | `ui/macro_editor.py` |
 | 主視窗與分頁 | `ui/app_window.py` |
@@ -399,7 +462,7 @@ CTkFont / tuple 字體可共用；全檔統一模組常數較易維護。
 ## 9. 尚未實作 / 未來可擴展方向
 
 - `vision/templates/` 若缺檔，仍可純 HSV 運作；需要時用工具或 `minimap_analyzer` 內建流程產生模板。
-- 虛擬控制器數量：`core/profile_manager.CONTROLLER_COUNT`（與 `app_window.CONTROLLER_COUNT` 對齊修改）。
+- 虛擬控制器數量：`core/profile_manager.CONTROLLER_COUNT`（修改時需同步 UI 分頁與 `GamepadManager`）。
 - 跟隨槽數量：`FOLLOW_SLOT_COUNT`（與 `_build_follow_tab` 迴圈、JSON 鍵 `follow_settings_{n}` 策略一併考量）。
 - 巨集槽預設數量與上限：`app_window` 中初始 `range(2)` 與 `_MAX_MACRO_SLOTS`。
 - 自動跟隨目前以左搖桿為主；右搖桿等需改 `follow_controller`。

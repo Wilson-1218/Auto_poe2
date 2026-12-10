@@ -1,93 +1,139 @@
 """
 ai/pathfinder.py
-A* 尋路模組 (Phase 5 Step 2)
+A* 尋路模組
 
-產品內「自動跟隨」實際使用之尋路（含 grid_scale、牆距 margin、與小地圖預下採樣
-wall_mask 對齊）在 automation/follow_controller.py 的 FollowController._find_path。
-本模組之 AStarPathfinder 供獨立測試、實驗或工具腳本使用，GUI 主流程未直接引用。
-
-從小地圖視覺感知取得的 wall_mask 中計算兩點之間的最短路徑。
-
-座標慣例
-─────────
-  所有座標格式皆為 (x, y)，與 OpenCV 的 (col, row) 相同。
-  wall_mask 的形狀為 (height, width)，因此存取時需 mask[y][x]。
-
-wall_mask 格式（來自 MinimapAnalyzer）
-─────────────────────────────────────
-  0   → 可行走區域（黑色）
-  255 → 牆壁障礙物（白色）
-
-pathfinding 函式庫格式
-─────────────────────
-  0 → 障礙物
-  1 → 可行走
-
-  轉換公式：matrix = np.where(wall_mask > 127, 0, 1)
-
-防呆機制
-─────────
-  若 start 或 target 剛好落在牆壁上，會以 BFS 向外擴展，
-  自動找到最近的可行走格點（_snap_to_walkable），再進行尋路。
-  若整張地圖都是牆壁則回傳空列表。
+產品與測試統一走 ``find_path_on_minimap``（含 grid_scale、牆距 margin、
+失敗降級）。``AStarPathfinder`` 為薄包裝，供腳本／``__main__`` 使用。
 """
 
 from __future__ import annotations
 
-from collections import deque
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import numpy as np
 
-from pathfinding.core.diagonal_movement import DiagonalMovement
-from pathfinding.core.grid import Grid
-from pathfinding.finder.a_star import AStarFinder
+Pos = Tuple[int, int]
+Path = List[Pos]
 
 
-# ──────────────────────────────────────────────
-#  型別別名
-# ──────────────────────────────────────────────
+def find_path_on_minimap(
+    wall_mask: np.ndarray,
+    start: tuple[int, int],
+    end: tuple[int, int],
+    *,
+    grid_scale: int = 1,
+    wall_margin_px: int = 0,
+    wall_path_pixel_step: int = 1,
+    walkable_cache: dict | None = None,
+) -> tuple[list[tuple[int, int]], int]:
+    """
+    在小地圖 wall_mask 上執行 A*（含下採樣、margin 膨脹、失敗降級）。
 
-Pos  = Tuple[int, int]          # (x, y)
-Path = List[Pos]                # [(x1,y1), (x2,y2), ...]
+    供 FollowController 與測試共用。ImportError 時回傳直線 fallback。
+    """
+    try:
+        import cv2
+        from pathfinding.core.diagonal_movement import DiagonalMovement
+        from pathfinding.core.grid import Grid
+        from pathfinding.finder.a_star import AStarFinder
+    except ImportError:
+        return [start, end], 0
 
+    cache = walkable_cache if walkable_cache is not None else {}
+    scale = max(1, int(grid_scale))
+    step = max(1, int(wall_path_pixel_step))
 
-# ──────────────────────────────────────────────
-#  主類別
-# ──────────────────────────────────────────────
+    if step == scale:
+        wall_ds = np.ascontiguousarray(wall_mask).astype(np.uint8, copy=False)
+        h_new, w_new = wall_ds.shape
+    elif scale > 1:
+        h_orig, w_orig = wall_mask.shape
+        h_new = h_orig // scale
+        w_new = w_orig // scale
+        cropped = wall_mask[: h_new * scale, : w_new * scale]
+        wall_ds = cropped.reshape(h_new, scale, w_new, scale).max(axis=(1, 3))
+        wall_ds = wall_ds.astype(np.uint8)
+    else:
+        wall_ds = wall_mask.copy()
+        h_new, w_new = wall_ds.shape
+
+    sx_g = min(int(start[0]) // scale, w_new - 1)
+    sy_g = min(int(start[1]) // scale, h_new - 1)
+    ex_g = min(int(end[0]) // scale, w_new - 1)
+    ey_g = min(int(end[1]) // scale, h_new - 1)
+
+    margin_cells = int(round(wall_margin_px / scale))
+    if margin_cells > 0:
+        mk = margin_cells * 2 + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
+        wall_margined = cv2.dilate(wall_ds, kernel)
+    else:
+        wall_margined = wall_ds
+
+    def _mask_fingerprint(wgrid: np.ndarray) -> tuple:
+        """便宜指紋，避免每幀 wall_mask.tobytes() 大分配。"""
+        h, w = wgrid.shape
+        return (
+            wgrid.shape,
+            wgrid.dtype.str,
+            int(wgrid.sum()),
+            int(wgrid[0, 0]) if w > 0 and h > 0 else 0,
+            int(wgrid[0, w - 1]) if w > 0 and h > 0 else 0,
+            int(wgrid[h - 1, 0]) if w > 0 and h > 0 else 0,
+            int(wgrid[h - 1, w - 1]) if w > 0 and h > 0 else 0,
+            int(wgrid[h // 2, w // 2]) if w > 0 and h > 0 else 0,
+        )
+
+    def _walkable_rows(wgrid: np.ndarray, cache_tag: str) -> list[list[int]]:
+        key = (cache_tag, _mask_fingerprint(wgrid))
+        hit = cache.get(cache_tag)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        mat = ((wgrid == 0).astype(np.int8)).tolist()
+        cache[cache_tag] = (key, mat)
+        return mat
+
+    def _astar(wgrid: np.ndarray, clear_r: int, cache_tag: str) -> list:
+        base = _walkable_rows(wgrid, cache_tag)
+        mat = [row[:] for row in base]
+        for gx, gy in ((sx_g, sy_g), (ex_g, ey_g)):
+            for dy in range(-clear_r, clear_r + 1):
+                for dx in range(-clear_r, clear_r + 1):
+                    ny, nx = gy + dy, gx + dx
+                    if 0 <= ny < h_new and 0 <= nx < w_new:
+                        mat[ny][nx] = 1
+        g = Grid(matrix=mat)
+        finder = AStarFinder(
+            diagonal_movement=DiagonalMovement.only_when_no_obstacle
+        )
+        nodes, _ = finder.find_path(g.node(sx_g, sy_g), g.node(ex_g, ey_g), g)
+        return nodes
+
+    nodes = _astar(wall_margined, max(1, margin_cells), "wm")
+    used_margin = margin_cells
+
+    if not nodes and margin_cells > 0:
+        nodes = _astar(wall_ds, 1, "wd")
+        used_margin = 0
+
+    if not nodes:
+        return [start, end], 0
+
+    return [(int(n.x) * scale, int(n.y) * scale) for n in nodes], used_margin
+
 
 class AStarPathfinder:
     """
-    封裝 pathfinding 函式庫的 A* 尋路器。
+    ``find_path_on_minimap`` 的薄包裝（腳本／實驗用）。
 
-    每次呼叫 calculate_path 都會根據傳入的 wall_mask 重新建立 Grid，
-    因此可以應對地圖即時變化（小地圖更新後直接傳新的 mask 即可）。
-
-    Parameters
-    ----------
-    diagonal : bool
-        是否允許對角線移動，預設 True。
-        True  → DiagonalMovement.only_when_no_obstacle
-               （只有兩側都無牆壁時才允許對角，較保守）
-        False → DiagonalMovement.never
-    snap_radius : int
-        「座標吸附」BFS 搜尋的最大半徑（像素），預設 20。
-        若在此半徑內找不到可行走點，視為無解並回傳空列表。
+    GUI 跟隨請直接呼叫 ``find_path_on_minimap``。
+    ``diagonal`` / ``snap_radius`` 保留於建構子以相容舊呼叫端，實際尋路
+    固定為 only_when_no_obstacle，並由 margin／clear 處理起終點。
     """
 
-    def __init__(
-        self,
-        diagonal: bool = True,
-        snap_radius: int = 20,
-    ) -> None:
-        self._diagonal_mode = (
-            DiagonalMovement.only_when_no_obstacle
-            if diagonal
-            else DiagonalMovement.never
-        )
-        self._snap_radius = snap_radius
-
-    # ── 公開 API ──────────────────────────────────────────────────
+    def __init__(self, diagonal: bool = True, snap_radius: int = 20) -> None:
+        self._diagonal = bool(diagonal)
+        self._snap_radius = int(snap_radius)
 
     def calculate_path(
         self,
@@ -95,128 +141,27 @@ class AStarPathfinder:
         target_pos: Pos,
         wall_mask: np.ndarray,
     ) -> Path:
-        """
-        計算從 start_pos 到 target_pos 的 A* 路徑。
+        path, _ = find_path_on_minimap(
+            wall_mask,
+            start_pos,
+            target_pos,
+            grid_scale=1,
+            wall_margin_px=0,
+        )
+        return path
 
-        Args:
-            start_pos  : 起點 (x, y)，座標相對於 wall_mask 圖片左上角。
-            target_pos : 終點 (x, y)。
-            wall_mask  : OpenCV 二值化 numpy 陣列，shape=(H, W)，
-                         0=可行走，255=牆壁。
-
-        Returns:
-            路徑座標列表 [(x1,y1), ...]，包含起點和終點。
-            找不到路徑時回傳 []。
-        """
-        # ── 1. 將 wall_mask 轉換為 pathfinding 的 matrix 格式 ──
-        #    wall_mask: 255=牆→0(障礙), 0=空地→1(可走)
-        matrix_np = np.where(wall_mask > 127, 0, 1).astype(np.int8)
-
-        # ── 2. 防呆：將起終點吸附到最近的可行走格點 ──
-        snapped_start  = self._snap_to_walkable(matrix_np, *start_pos)
-        snapped_target = self._snap_to_walkable(matrix_np, *target_pos)
-
-        if snapped_start is None:
-            return []   # 起點附近找不到可行走點
-        if snapped_target is None:
-            return []   # 終點附近找不到可行走點
-
-        sx, sy = snapped_start
-        tx, ty = snapped_target
-
-        # 起點與終點相同，直接回傳
-        if (sx, sy) == (tx, ty):
-            return [(sx, sy)]
-
-        # ── 3. 建立 Grid 並執行 A* ──
-        #    注意：每次都必須重新建立 Grid，因為 Grid 物件是有狀態的
-        grid   = Grid(matrix=matrix_np.tolist())
-        start  = grid.node(sx, sy)
-        end    = grid.node(tx, ty)
-        finder = AStarFinder(diagonal_movement=self._diagonal_mode)
-
-        path, _ = finder.find_path(start, end, grid)
-
-        if not path:
-            return []
-
-        return [(node.x, node.y) for node in path]
-
-    # ── 私有方法 ──────────────────────────────────────────────────
-
-    def _snap_to_walkable(
-        self,
-        matrix_np: np.ndarray,
-        x: int,
-        y: int,
-    ) -> Optional[Pos]:
-        """
-        以 BFS 從 (x, y) 向外搜尋最近的可行走格點（值為 1）。
-
-        - 若 (x, y) 本身可行走，直接回傳。
-        - 若在 snap_radius 內找到可行走點，回傳該點。
-        - 否則回傳 None。
-
-        座標超出 matrix_np 邊界時也會自動夾緊後再搜尋。
-        """
-        h, w = matrix_np.shape
-
-        # 夾緊邊界
-        x = int(np.clip(x, 0, w - 1))
-        y = int(np.clip(y, 0, h - 1))
-
-        # 已經可行走
-        if matrix_np[y, x] == 1:
-            return (x, y)
-
-        # BFS
-        visited = {(x, y)}
-        queue   = deque([(x, y, 0)])   # (x, y, distance)
-
-        while queue:
-            cx, cy, dist = queue.popleft()
-
-            if dist > self._snap_radius:
-                break
-
-            for dx, dy in [
-                (0, -1), (0, 1), (-1, 0), (1, 0),   # 十字
-                (-1, -1), (-1, 1), (1, -1), (1, 1),  # 對角
-            ]:
-                nx, ny = cx + dx, cy + dy
-                if (nx, ny) in visited:
-                    continue
-                if not (0 <= nx < w and 0 <= ny < h):
-                    continue
-                visited.add((nx, ny))
-                if matrix_np[ny, nx] == 1:
-                    return (nx, ny)
-                queue.append((nx, ny, dist + 1))
-
-        return None   # snap_radius 內無可行走點
-
-
-# ──────────────────────────────────────────────
-#  測試區塊
-# ──────────────────────────────────────────────
 
 if __name__ == "__main__":
     import cv2
 
-    # ── 建立模擬 456x280 的 wall_mask ──
     MASK_W, MASK_H = 456, 280
     wall_mask = np.zeros((MASK_H, MASK_W), dtype=np.uint8)
-
-    # 中間一條粗白線作為障礙物
     wall_mask[80:200, 200:225] = 255
-
-    # 額外加一個 L 形障礙，讓路徑更有趣
     wall_mask[170:200, 150:225] = 255
 
-    START  = (50,  150)
+    START = (50, 150)
     TARGET = (400, 150)
 
-    # ── 執行尋路 ──
     pathfinder = AStarPathfinder(diagonal=True)
     path = pathfinder.calculate_path(START, TARGET, wall_mask)
 
@@ -229,46 +174,17 @@ if __name__ == "__main__":
     else:
         print("找不到路徑！")
 
-    # ── 視覺化 ──
     vis = cv2.cvtColor(wall_mask, cv2.COLOR_GRAY2BGR)
-
-    # 畫路徑（綠色折線）
     if len(path) >= 2:
         pts = np.array(path, dtype=np.int32).reshape(-1, 1, 2)
         cv2.polylines(vis, [pts], isClosed=False, color=(0, 220, 60), thickness=2)
+    cv2.circle(vis, START, 6, (255, 100, 0), -1)
+    cv2.circle(vis, TARGET, 6, (0, 60, 255), -1)
 
-    # 標記起點（藍色圓）和終點（紅色圓）
-    cv2.circle(vis, START,  6, (255, 100, 0),   -1)
-    cv2.circle(vis, TARGET, 6, (0,   60,  255), -1)
-    cv2.putText(vis, "S", (START[0]  + 8, START[1]  - 6),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 200, 0), 1)
-    cv2.putText(vis, "T", (TARGET[0] + 8, TARGET[1] - 6),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0,  120, 255), 1)
-
-    # 若有吸附發生，標記吸附後的實際起終點
-    pf = AStarPathfinder()
-    matrix_np = np.where(wall_mask > 127, 0, 1).astype(np.int8)
-    snapped_s = pf._snap_to_walkable(matrix_np, *START)
-    snapped_t = pf._snap_to_walkable(matrix_np, *TARGET)
-    if snapped_s and snapped_s != START:
-        cv2.circle(vis, snapped_s, 4, (200, 255, 0), -1)
-        cv2.putText(vis, "S'", (snapped_s[0] + 6, snapped_s[1] - 4),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 255, 0), 1)
-    if snapped_t and snapped_t != TARGET:
-        cv2.circle(vis, snapped_t, 4, (0, 200, 255), -1)
-        cv2.putText(vis, "T'", (snapped_t[0] + 6, snapped_t[1] - 4),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 200, 255), 1)
-
-    # 縮放顯示（放大 2 倍方便觀察）
     SCALE = 2
-    vis_large = cv2.resize(vis, (MASK_W * SCALE, MASK_H * SCALE),
-                           interpolation=cv2.INTER_NEAREST)
-
-    cv2.putText(vis_large, f"Path length: {len(path)} steps",
-                (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
-    cv2.putText(vis_large, "Press 'q' to quit",
-                (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
-
+    vis_large = cv2.resize(
+        vis, (MASK_W * SCALE, MASK_H * SCALE), interpolation=cv2.INTER_NEAREST
+    )
     cv2.imshow("A* Pathfinder Test", vis_large)
     while True:
         if cv2.waitKey(30) & 0xFF == ord("q"):
