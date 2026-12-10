@@ -38,8 +38,8 @@
 ### 1. 取得原始碼
 
 ```bash
-git clone https://github.com/Wilson-1218/Auto_poe2_1.0.git
-cd Auto_poe2_1.0
+git clone https://github.com/Wilson-1218/Auto_poe2.git
+cd Auto_poe2
 ```
 
 ### 2. Python 依賴
@@ -90,7 +90,7 @@ python main.py
 
 本機自行打包：安裝 `requirements-build.txt`（內含執行時依賴與 PyInstaller）後於專案根目錄執行 `pyinstaller --noconfirm release.spec`，產物在 `dist/Auto_POE2/`。`release.spec` 會打入與 exe 同層的 **macros**、**presets**、**vision/templates**，並將 **vgamepad** 的 **win** 目錄（含 **ViGEmClient.dll**）放入 `_internal`。首次執行會在 exe 旁自動建立 **config/**（`profiles.json` 等），無須預先包進 zip。
 
-**跟隨迴圈效能除錯**：於啟動前設定環境變數 `AUTO_POE2_PROFILE_FOLLOW=1`（PowerShell：`$env:AUTO_POE2_PROFILE_FOLLOW=1`），開始跟隨後約每 5 秒在主控台輸出平均 `analyze`／`find_path` 耗時（毫秒）。實作見 `automation/follow_controller.py`；說明亦在 `scripts/profile_follow_hotspots.py`。
+**跟隨迴圈效能除錯**：於啟動前設定環境變數 `AUTO_POE2_PROFILE_FOLLOW=1`（PowerShell：`$env:AUTO_POE2_PROFILE_FOLLOW=1`），開始跟隨後約每 5 秒在主控台輸出平均 `analyze`／`find_path` 耗時（毫秒），實作見 `automation/follow_controller.py`。
 
 ---
 

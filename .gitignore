@@ -36,9 +36,11 @@ macros/*.json
 !macros/sample_macro.json
 !macros/1.json
 
-# 使用者本機多流派配置與當前配置狀態
+# 使用者本機設定檔、多流派配置與參考截圖（新電腦首次啟動自動建立預設 profiles.json）
+config/profiles.json
 config/builds/
 config/active_profile.json
+User_remarks/
 
 # 本地快取／打包用官方 ViGEmBus 驅動安裝檔（由 Release CI 自動下載隨附，不納入 Git 版控）
 drivers/*.exe
