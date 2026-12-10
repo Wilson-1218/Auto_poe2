@@ -46,6 +46,9 @@
 │   ├── display_utils.py            # 跨解析度正規化（720p–4K/21:9）、多螢幕列舉與 POE2 視窗客戶區定位
 │   ├── env_diagnostics.py          # 跨電腦系統環境一鍵體檢（管理員／ViGEmBus 服務／螢幕／手把／模板）
 │   ├── vigem_installer.py          # ViGEmBus v1.22.0 內建離線／線上 SHA-256 校驗一鍵安裝器（runas /qn）
+│   ├── item_parser.py              # [v3.0 底層] POE2 繁中／英文 Ctrl+Alt+C 物品解析器與 JSON 規則引擎
+│   ├── grid_layout.py              # [v3.0 底層] 全解析度恩賜之物／背包／倉庫網格校準與空格極速濾除器
+│   ├── mk_automation.py            # [v3.0 底層] 64 位元安全 SendInput 滑鼠鍵盤操作器（三重安全閥）
 │   ├── foreground_guard.py         # Windows 前景視窗關鍵字偵測（Alt+Tab 自動暫停保護）
 │   ├── session_stats.py            # 實戰統計（運行時間、跟隨直行率、脫困與巨集計數）
 │   ├── paths.py                    # app_base_dir()：開發根目錄 / 打包後 exe 所在目錄
@@ -473,6 +476,21 @@ CTkFont / tuple 字體可共用；全檔統一模組常數較易維護。
 ---
 
 ## 9. 尚未實作 / 未來可擴展方向
+
+### 9.1 新賽季 v3.0 路線圖（滑鼠＋鍵盤自動化，待新賽季物價確定後開發）
+
+以下三項功能為使用者規劃之下一階段目標，**無須使用 ViGEm 虛擬手把**，統一透過 **滑鼠＋鍵盤操作** 與 **POE2 剪貼簿物品解析（`Ctrl+C` / `Ctrl+Alt+C`）** 實作，並直接複用現有 `core/display_utils.py`（全解析度／POE2 視窗客戶區座標對齊）、`core/foreground_guard.py`（前景視窗保護）與全域 `F12` 急停／手動移動滑鼠即時中止安全閥：
+
+1. **自動祭祀（Ritual）快速選貨**
+   - 依規則表與新賽季高價物品／通貨價值清單（外置 JSON，未來可選配市價快照），自動掃描祭祀頁面格子，執行自動標記、延後（Defer）或直接兌換高價值道具。
+2. **半自動做裝（Crafting）**
+   - 鎖定目標裝備基底格與通貨位置，依使用者勾選的詞綴條件（支援 `AND` / `OR` 與數值門檻）自動重複點通貨並透過 `Ctrl+C` 解析詞綴，命中目標詞條立即停手並播放提示音。
+3. **換界石（Waystone）自動製作與分類**
+   - 整頁掃描倉庫或背包內換界石，依設定自動上通貨洗詞、避開危險詞綴（如反射／無法回復等），再依階級、詞條品質與用途自動 `Ctrl+Click` 分類至指定倉庫頁（高量刷圖／待腐化／回收重鑄）。
+
+> **實作原則**：規則與物品價值表皆採外部可編輯 JSON 設計（已預建 `config/rules/sample_*.json` 範本與 `core/item_parser.py`、`core/grid_layout.py`、`core/mk_automation.py`、`core/poe2_price_db.py`、`automation/ritual_bot.py`、`ui/ritual_page.py` 並通過真實繁中樣本與 `ritual.png`/`ritual4.png`、`User_remarks/Stock_preview/` 倉庫實圖校準）。各倉庫實機參考圖皆存放於本機 `User_remarks/Stock_preview/`（含 12×12、24×24、資料夾內倉庫、通貨倉、換界石倉等 19 張 1080p 原圖），新賽季若有版面調整可直接覆蓋重校。
+
+### 9.2 既有架構擴展點
 
 - `vision/templates/` 若缺檔，仍可純 HSV 運作；需要時用工具或 `minimap_analyzer` 內建流程產生模板。
 - 虛擬控制器數量：`core/profile_manager.CONTROLLER_COUNT`（修改時需同步 UI 分頁與 `GamepadManager`）。

@@ -1,0 +1,28 @@
+{
+  "_comment": "半自動做裝停手規則範本：當物品命中任一規則時立刻停手並播放提示音",
+  "rules": [
+    {
+      "id": "aura_sceptre_spirit_plus_ally",
+      "label": "光環權杖：高比例精魂(>=35%) + 友方傷害(>=45%)",
+      "action": "stop_craft",
+      "priority": 500,
+      "item_classes": ["權杖", "Sceptre"],
+      "all_mods": [
+        { "pattern": "%精魂", "min_value": 35, "kind": "prefix" },
+        { "pattern": "友方所造成的傷害", "min_value": 45, "kind": "prefix" }
+      ]
+    },
+    {
+      "id": "gem_level_plus_spirit",
+      "label": "高階技能寶石等級或雙高精魂前綴",
+      "action": "stop_craft",
+      "priority": 450,
+      "any_mods_min_count": 2,
+      "any_mods": [
+        { "pattern": "精魂", "min_value": 35 },
+        { "pattern": "技能寶石等級", "min_value": 3 },
+        { "pattern": "友方增加", "min_value": 15 }
+      ]
+    }
+  ]
+}

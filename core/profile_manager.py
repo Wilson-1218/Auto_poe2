@@ -493,6 +493,31 @@ class ProfileManager:
         if persist:
             self.save()
 
+    # ── 祭祀快速選貨（Beta · 鍵鼠自動化）設定 ─────────────────────────────
+
+    _RITUAL_DEFAULTS: dict = {
+        "league": "",
+        "min_value_exalted": 30.0,
+        "max_rerolls": 0,
+        "dry_run": True,
+        "defer_first": True,
+        "tribute_to_king_at_end": True,
+        "include_omens_currency": True,
+        "include_uniques": True,
+        "use_custom_rules": False,
+    }
+
+    def get_ritual_settings(self) -> dict:
+        saved = self.data.setdefault("ritual_settings", {})
+        for k, v in self._RITUAL_DEFAULTS.items():
+            saved.setdefault(k, v)
+        return saved
+
+    def set_ritual_settings(self, settings: dict, *, persist: bool = True) -> None:
+        self.data["ritual_settings"] = settings
+        if persist:
+            self.save()
+
     # ── 迷你 HUD 與副手互動設定 ───────────────────────────────────────────
 
     _HUD_DEFAULTS: dict = {

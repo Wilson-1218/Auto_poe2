@@ -53,6 +53,16 @@ def _set_windows_app_id() -> None:
         pass
 
 
+def _parse_initial_page(argv: list[str]) -> str | None:
+    """解析選配的 --page <key> 參數（供「一鍵重啟程式」自動回到原分頁）。"""
+    for i, arg in enumerate(argv[1:], start=1):
+        if arg == "--page" and i + 1 < len(argv):
+            return argv[i + 1].strip()
+        if arg.startswith("--page="):
+            return arg.split("=", 1)[1].strip()
+    return None
+
+
 def main() -> None:
     setup_logging()
     _enable_windows_dpi_awareness()
@@ -65,7 +75,7 @@ def main() -> None:
     if not icon.isNull():
         app.setWindowIcon(icon)
 
-    window = AppWindow()
+    window = AppWindow(initial_page=_parse_initial_page(sys.argv))
     window.show()
     sys.exit(app.exec())
 

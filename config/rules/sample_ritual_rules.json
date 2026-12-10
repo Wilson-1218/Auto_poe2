@@ -1,0 +1,52 @@
+{
+  "_comment": "新賽季祭祀（恩賜之物）快速選貨規則範本：priority 越高越優先，action 支援 buy / defer / buy_or_defer / skip",
+  "rules": [
+    {
+      "id": "high_value_currency",
+      "label": "高價值核心通貨（神聖／卡蘭德／完美工匠等）",
+      "action": "buy_or_defer",
+      "priority": 1000,
+      "rarities": ["currency"],
+      "name_contains": [
+        "神聖石",
+        "Divine Orb",
+        "卡蘭德的魔鏡",
+        "Mirror of Kalandra",
+        "完美工匠石",
+        "Perfect Jeweller"
+      ]
+    },
+    {
+      "id": "high_value_omens",
+      "label": "高價值預兆（開季後依實際物價增刪名稱）",
+      "action": "buy_or_defer",
+      "priority": 900,
+      "item_classes": ["預兆", "Omen"],
+      "name_contains": [
+        "抹除之兆",
+        "消滅之兆",
+        "右旋提升之兆",
+        "左旋提升之兆",
+        "Whittling",
+        "Annulment",
+        "Dextral Erasure",
+        "Sinistral Erasure"
+      ]
+    },
+    {
+      "id": "t0_uniques",
+      "label": "指定高價傳奇（開季填入當季 T0 名稱）",
+      "action": "buy_or_defer",
+      "priority": 800,
+      "rarities": ["unique"],
+      "name_contains": [
+        "獵首",
+        "Headhunter",
+        "獨創",
+        "Ingenuity",
+        "星團",
+        "Astramentis"
+      ]
+    }
+  ]
+}

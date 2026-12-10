@@ -329,3 +329,22 @@ def test_install_vigembus_offline_success_reboot_and_cancel(tmp_path: Path, monk
     assert res_c.ok is False and res_c.cancelled is True
 
 
+def test_build_restart_command_and_initial_page_parsing(tmp_path: Path) -> None:
+    from main import _parse_initial_page
+    from ui.app_window import build_restart_command
+
+    cmd_dev = build_restart_command(
+        executable="pythonw.exe", frozen=False, base_dir=tmp_path, page="ritual"
+    )
+    assert cmd_dev == ["pythonw.exe", str(tmp_path / "main.py"), "--page", "ritual"]
+
+    cmd_exe = build_restart_command(
+        executable="Auto_POE2.exe", frozen=True, page="settings"
+    )
+    assert cmd_exe == ["Auto_POE2.exe", "--page", "settings"]
+
+    assert _parse_initial_page(["main.py", "--page", "ritual"]) == "ritual"
+    assert _parse_initial_page(["main.py", "--page=follow"]) == "follow"
+    assert _parse_initial_page(["main.py"]) is None
+
+

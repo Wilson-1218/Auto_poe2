@@ -10,6 +10,24 @@ Auto_POE2 2.0 — POE2 暗金戰情指揮中心 Design System 與 Qt6 QSS 樣式
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+from core.paths import app_base_dir
+
+
+def _qss_asset_url(filename: str) -> str:
+    """解析 assets/ 內 PNG 圖示路徑並轉為 Qt QSS 可用的正斜線絕對路徑。"""
+    candidates = [app_base_dir() / "assets" / filename]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / filename)
+    candidates.append(Path(__file__).resolve().parent.parent / "assets" / filename)
+    for p in candidates:
+        if p.is_file():
+            return p.resolve().as_posix()
+    return ""
+
 # ── 色彩常數（供 QPainter / 動態狀態徽章共用）──────────────────────────
 
 BG_APP = "#0D0F13"
@@ -41,7 +59,8 @@ TEAL = "#2DD4BF"
 
 # ── 全局 Qt6 QSS 樣式表 ────────────────────────────────────────────────
 
-APP_STYLESHEET = """
+APP_STYLESHEET = (
+    """
 QMainWindow, QDialog {
     background-color: #0D0F13;
     color: #E8ECF4;
@@ -333,8 +352,68 @@ QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {
 }
 
 QComboBox::drop-down {
-    border: none;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 24px;
+    border-left: 1px solid #262D3B;
+    border-top-right-radius: 5px;
+    border-bottom-right-radius: 5px;
+    background-color: #171C26;
+}
+
+QComboBox::drop-down:hover {
+    background-color: #222938;
+}
+
+QComboBox::down-arrow {
+    image: url(__ARROW_DOWN__);
+    width: 11px;
+    height: 11px;
+}
+
+QSpinBox, QDoubleSpinBox {
+    padding-right: 26px;
+}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
     width: 22px;
+    background-color: #1A202C;
+    border-left: 1px solid #2E3646;
+    border-bottom: 1px solid #252C3A;
+    border-top-right-radius: 5px;
+}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 22px;
+    background-color: #1A202C;
+    border-left: 1px solid #2E3646;
+    border-bottom-right-radius: 5px;
+}
+
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background-color: #273042;
+}
+
+QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
+QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {
+    background-color: #141822;
+}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: url(__ARROW_UP__);
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: url(__ARROW_DOWN__);
+    width: 10px;
+    height: 10px;
 }
 
 QComboBox QAbstractItemView {
@@ -392,6 +471,7 @@ QCheckBox::indicator {
 QCheckBox::indicator:checked {
     background: #D8A956;
     border-color: #E5BC72;
+    image: url(__CHECK_DARK__);
 }
 
 /* ── 進度條 ── */
@@ -441,6 +521,39 @@ QListWidget::item:selected {
     background-color: rgba(216, 169, 86, 40);
 }
 
+QTableWidget, QTableView {
+    background-color: #10131A;
+    alternate-background-color: #141822;
+    color: #E2E8F0;
+    gridline-color: #232936;
+    border: 1px solid #252B37;
+    border-radius: 8px;
+    selection-background-color: rgba(216, 169, 86, 45);
+    selection-color: #F8FAFC;
+    outline: 0;
+}
+
+QTableWidget::item {
+    padding: 5px 8px;
+    border: none;
+}
+
+QHeaderView::section {
+    background-color: #181D27;
+    color: #94A0B8;
+    border: none;
+    border-right: 1px solid #232936;
+    border-bottom: 1px solid #2B3344;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+QTableCornerButton::section {
+    background-color: #181D27;
+    border: none;
+}
+
 QScrollBar:vertical {
     background: #0E1117;
     width: 8px;
@@ -461,3 +574,7 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
 }
 """
+    .replace("__ARROW_UP__", _qss_asset_url("arrow_up.png"))
+    .replace("__ARROW_DOWN__", _qss_asset_url("arrow_down.png"))
+    .replace("__CHECK_DARK__", _qss_asset_url("check_dark.png"))
+)

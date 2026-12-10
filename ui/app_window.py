@@ -17,6 +17,8 @@ Auto_POE2 2.0 — PySide6 Qt6 主視窗（POE2 暗金戰情指揮中心）。
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -68,6 +70,7 @@ from core.physical_gamepad_factory import (
     create_physical_gamepad_listener_for_current_devices,
     probe_physical_devices,
 )
+from core.paths import app_base_dir, is_frozen
 from core.platform import is_admin
 from core.profile_manager import (
     CONTROLLER_COUNT,
@@ -91,6 +94,7 @@ from ui.qt_utils import (
     repolish,
     set_button_variant,
 )
+from ui.ritual_page import RitualPage
 from ui.settings_page import SettingsPage
 from ui.simulation_lifecycle import create_shared_follow_vision
 from ui.survival_page import SurvivalPage
@@ -102,11 +106,33 @@ logger = logging.getLogger(__name__)
 _MAX_MACRO_SLOTS = 5
 
 
+def build_restart_command(
+    *,
+    executable: str | None = None,
+    frozen: bool | None = None,
+    base_dir: Path | None = None,
+    page: str | None = None,
+) -> list[str]:
+    """組裝一鍵重啟指令（自動支援開發模式 python/pythonw 與 PyInstaller 凍結 exe）。"""
+    exe = executable or sys.executable
+    is_frz = is_frozen() if frozen is None else bool(frozen)
+    if is_frz:
+        cmd = [exe]
+    else:
+        entry = (base_dir or app_base_dir()) / "main.py"
+        cmd = [exe, str(entry)]
+    if page:
+        cmd.extend(["--page", page])
+    return cmd
+
+
 class AppWindow(QMainWindow):
     """Auto_POE2 2.0 Qt6 主視窗。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, initial_page: str | None = None) -> None:
         super().__init__()
+        self._current_page_key: str = "dashboard"
+        self._initial_page: str | None = initial_page
         self.setWindowTitle("Auto_POE2 2.0 — Virtual Gamepad & Co-op Companion")
         app_ico = load_app_icon()
         if not app_ico.isNull():
@@ -261,6 +287,10 @@ class AppWindow(QMainWindow):
             on_capture_start=self._on_capture_start,
             on_capture_end=self._on_capture_end,
         )
+        self._ritual_page = RitualPage(
+            profile_manager=self._profiles,
+            dispatcher=self._dispatcher,
+        )
         self._settings_page = SettingsPage(
             on_save_all=self._save_all_profile_settings,
             on_reload_profile=self._reload_profile_from_disk,
@@ -278,6 +308,7 @@ class AppWindow(QMainWindow):
             ("follow", self._follow_page),
             ("survival", self._survival_page),
             ("macros", self._macro_page),
+            ("ritual", self._ritual_page),
             ("controllers", self._controller_page),
             ("settings", self._settings_page),
         ]:
@@ -290,7 +321,12 @@ class AppWindow(QMainWindow):
         self._macro_page.row_phys_route.set_value(self._phys_route_hotkey)
         self._macro_page.row_companion_interact.set_value(self._companion_interact_hotkey)
 
-        self._switch_page("dashboard")
+        start_page = (
+            self._initial_page
+            if self._initial_page and self._initial_page in self._page_indices
+            else "dashboard"
+        )
+        self._switch_page(start_page)
 
     def _build_nav_rail(self) -> QFrame:
         rail = QFrame()
@@ -385,6 +421,7 @@ class AppWindow(QMainWindow):
             ("follow", "🧭  自動跟隨 v2"),
             ("survival", "🛡  智慧保命"),
             ("macros", "🎬  巨集中心 v2"),
+            ("ritual", "🕯  祭祀選貨 Beta"),
             ("controllers", "🎮  控制器映射"),
             ("settings", "⚙  設定與教學"),
         ]
@@ -412,11 +449,18 @@ class AppWindow(QMainWindow):
         self._rail_hud_btn.clicked.connect(self._toggle_hud_quick)
         lay.addWidget(self._rail_hud_btn)
 
+        restart_btn = QPushButton("↻ 重啟程式")
+        set_button_variant(restart_btn, "ghost")
+        restart_btn.setToolTip("立即關閉並重新啟動程式以套用最新程式碼改動（自動回到目前分頁）")
+        restart_btn.clicked.connect(self._restart_application)
+        lay.addWidget(restart_btn)
+
         return rail
 
     def _switch_page(self, key: str) -> None:
         if key not in self._page_indices:
             return
+        self._current_page_key = key
         self._pages.setCurrentIndex(self._page_indices[key])
         for k, btn in self._nav_btns.items():
             btn.setProperty("active", "true" if k == key else "false")
@@ -945,6 +989,7 @@ class AppWindow(QMainWindow):
         self._sync_all_status_views()
 
     def _stop_all_macros(self) -> None:
+        self._ritual_page.stop_bot()
         any_running = any(s.is_running for s in self._macro_slots)
         for slot in self._macro_slots:
             slot.stop(play_sound=False)
@@ -1171,6 +1216,7 @@ class AppWindow(QMainWindow):
         self._controller_page.reload_from_profile()
         self._follow_page.slot.reload_ui_from_profile()
         self._survival_page.reload_ui_from_profile()
+        self._ritual_page.reload_ui_from_profile()
         saved_hk = self._profiles.get_macro_hotkeys()
         self._global_stop_hotkey = (
             normalize_hotkey_spec(str(saved_hk.get("global_stop", ""))) or None
@@ -1379,6 +1425,7 @@ class AppWindow(QMainWindow):
         menu.addAction("顯示主視窗", self._restore_from_tray)
         menu.addAction("⇄ 切換主控 (P1↔P2)", self._toggle_active_player)
         menu.addAction("🖥 顯示／隱藏迷你 HUD", self._toggle_hud_quick)
+        menu.addAction("↻ 重啟程式", self._restart_application)
         menu.addSeparator()
         menu.addAction("退出程式", self._quit_from_tray)
         tray.setContextMenu(menu)
@@ -1397,6 +1444,33 @@ class AppWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def _restart_application(self) -> None:
+        """安全停止模擬、儲存設定並重新啟動新執行個體（自動回到目前分頁）。"""
+        self._ritual_page.stop_bot()
+        self._follow_page.slot.flush_pending_save()
+        self._survival_page.flush_pending_save()
+        self._stop_simulation()
+
+        cmd = build_restart_command(page=self._current_page_key)
+        kwargs: dict = {"cwd": str(app_base_dir()), "close_fds": True}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        try:
+            subprocess.Popen(cmd, **kwargs)
+        except Exception as exc:
+            QMessageBox.critical(self, "重啟失敗", f"無法重新啟動程式：{exc}")
+            return
+
+        if self._tray is not None:
+            self._tray.hide()
+        self._hud.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _quit_from_tray(self) -> None:
         self.close()
@@ -1636,6 +1710,7 @@ class AppWindow(QMainWindow):
         )
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._ritual_page.stop_bot()
         self._follow_page.slot.flush_pending_save()
         self._survival_page.flush_pending_save()
         self._stop_simulation()

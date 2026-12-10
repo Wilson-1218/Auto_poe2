@@ -1,0 +1,46 @@
+{
+  "_comment": "換界石自動製作與分類規則範本：依 priority 順序判斷，可依流派增減危險詞與倉頁編號",
+  "rules": [
+    {
+      "id": "danger_waystone",
+      "label": "含危險詞綴（例如點燃地面／更少冷卻恢復／減少藥劑充能）→ 歸類重洗或回收",
+      "action": "stash:reject",
+      "priority": 900,
+      "item_classes": ["換界石", "Waystone"],
+      "any_mods": [
+        "元素要害",
+        "無法回復",
+        "點燃地面",
+        "更少冷卻時間恢復率"
+      ]
+    },
+    {
+      "id": "t15_high_juice_farm",
+      "label": "T15 安全高收益刷圖（怪群>=25% 且 稀有度>=10% 或 掉落>=80%）",
+      "action": "stash:farm",
+      "priority": 700,
+      "item_classes": ["換界石", "Waystone"],
+      "min_waystone_tier": 15,
+      "min_pack_size_pct": 25,
+      "min_waystone_drop_pct": 80,
+      "forbid_mods": [
+        "無法回復",
+        "點燃地面",
+        "更少冷卻時間恢復率"
+      ]
+    },
+    {
+      "id": "t15_uncorrupted_for_vaal",
+      "label": "T15 未腐化安全圖 → 待瓦爾腐化（衝 T16）",
+      "action": "stash:corrupt",
+      "priority": 600,
+      "item_classes": ["換界石", "Waystone"],
+      "min_waystone_tier": 15,
+      "forbid_corrupted": true,
+      "forbid_mods": [
+        "無法回復",
+        "點燃地面"
+      ]
+    }
+  ]
+}

@@ -43,3 +43,6 @@ config/active_profile.json
 # 本地快取／打包用官方 ViGEmBus 驅動安裝檔（由 Release CI 自動下載隨附，不納入 Git 版控）
 drivers/*.exe
 drivers/*.part
+
+# 線上物價快取（啟動／更新時自動生成）
+config/poe2_price_cache.json
