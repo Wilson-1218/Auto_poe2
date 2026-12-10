@@ -11,6 +11,7 @@ PySide6 Qt6 祭祀快速選貨（Beta · 鍵鼠自動化）分頁。
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from pathlib import Path
@@ -499,8 +500,12 @@ class RitualPage(QWidget):
         )
         rules: list[ItemRule] = []
         if self._rules_cb.isChecked():
-            rpath = Path(app_base_dir()) / "config" / "rules" / "sample_ritual_rules.json"
-            if rpath.is_file():
+            meipass = getattr(sys, "_MEIPASS", None)
+            candidates = [Path(app_base_dir()) / "config" / "rules" / "sample_ritual_rules.json"]
+            if meipass:
+                candidates.append(Path(meipass) / "config" / "rules" / "sample_ritual_rules.json")
+            rpath = next((p for p in candidates if p.is_file()), None)
+            if rpath is not None:
                 try:
                     rules = load_rules_from_json(rpath)
                 except Exception:

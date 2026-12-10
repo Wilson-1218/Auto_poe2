@@ -60,6 +60,7 @@ datas = [
     *_sample_macro_datas(),
     *_optional_driver_datas(),
     (str(ROOT / "assets"), "assets"),
+    (str(ROOT / "config" / "rules"), "config/rules"),
     (str(ROOT / "presets"), "presets"),
     (str(ROOT / "vision" / "templates"), "vision/templates"),
     *_vgamepad_win_datas(),
