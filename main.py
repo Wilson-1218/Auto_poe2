@@ -1,31 +1,32 @@
 """
-虛擬手把模擬器 - 主程式進入點 (Phase 5)
-
-啟動 CustomTkinter 圖形介面，整合：
-  - GamepadManager          (虛擬 Xbox 360 手把，延遲初始化)
-  - InputMapper             (鍵盤 + 實體手把映射)
-  - PhysicalGamepadListener (實體手把輸入監聽)
-  - ProfileManager          (設定讀寫 config/profiles.json)
-  - MacroEngine             (JSON 腳本巨集自動化，背景執行緒執行)
+Auto_POE2 2.0 — 虛擬手把模擬器 (Virtual Gamepad & Co-op Companion)
+程式入口點（PySide6 Qt6）。
 
 執行方式：
-  python main.py
-
-前置需求：
-  pip install vgamepad customtkinter keyboard
-  安裝 ViGEm Bus Driver：https://github.com/ViGEm/ViGEmBus/releases/latest
+  python main.py          # 建議以系統管理員身分執行，確保 keyboard 全局 hook 正常運作
 """
+
+from __future__ import annotations
+
+import sys
+
+from PySide6.QtWidgets import QApplication
 
 from core.logging_config import setup_logging
 from ui.app_window import AppWindow
+from ui.theme import APP_STYLESHEET
 
 
 def main() -> None:
     setup_logging()
-    app = AppWindow()
-    app.mainloop()
+    app = QApplication(sys.argv)
+    app.setApplicationName("Auto_POE2 2.0")
+    app.setStyleSheet(APP_STYLESHEET)
+
+    window = AppWindow()
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
     main()
-

@@ -1,127 +1,89 @@
-"""跟隨槽路徑預覽偵錯視窗。"""
+"""
+ui/follow_debug_window.py
+PySide6 Qt6 置頂小地圖路徑偵錯視窗。
+"""
+
 from __future__ import annotations
 
-import tkinter as tk
+from typing import Callable, Optional
 
-import customtkinter as ctk
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from automation.follow_controller import STATUS_COLOR
-from ui.theme import FONT_MONO, FONT_TITLE, HINT_GRAY
+from automation.follow_controller import STATUS_COLOR, STATUS_TEXT, FollowState
+from ui.qt_utils import bgr_to_qpixmap, make_label, set_button_variant
 
 
-class FollowDebugWindowMixin:
-    """Mixin：偵錯視窗開關。"""
+class FollowDebugWindow(QWidget):
+    """置頂顯示單一跟隨槽的即時小地圖疊圖、路徑與座標。"""
 
-    def _open_debug_win(self) -> None:
-        if self._follow_debug_win is not None:
-            try:
-                self._follow_debug_win.lift()
-                self._follow_debug_win.focus_force()
-                return
-            except tk.TclError:
-                self._follow_debug_win = None
+    _IMG_W = 320
+    _IMG_H = 236
 
-        hk_display = self._hotkey_var.get().upper() if hasattr(self, "_hotkey_var") else "?"
-        slot_label = f"跟隨 {self._slot_index + 1}"
+    def __init__(
+        self,
+        slot_index: int,
+        *,
+        on_stop_requested: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__()
+        self._slot_index = slot_index
+        self._on_stop_requested = on_stop_requested
+        self.setWindowTitle(f"自動跟隨（跟隨 {slot_index + 1}）— 路徑預覽")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setStyleSheet("background-color: #0D0F13; color: #E8ECF4;")
 
-        win = ctk.CTkToplevel(self.winfo_toplevel())
-        win.title(f"自動跟隨（{slot_label}）— 路徑預覽")
-        win.resizable(False, False)
-        win.wm_attributes("-topmost", True)
-        win.protocol("WM_DELETE_WINDOW", self._close_debug_win)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
 
-        top_bar = ctk.CTkFrame(win, height=36, corner_radius=0, fg_color=("gray80", "gray18"))
-        top_bar.pack(fill="x")
-        top_bar.pack_propagate(False)
-
-        self._dbg_status_lbl = ctk.CTkLabel(
-            top_bar, text="  跟隨中  ",
-            font=FONT_TITLE,
-            fg_color=STATUS_COLOR["following"][1],
-            corner_radius=4, width=80,
+        top = QHBoxLayout()
+        self._status_lbl = QLabel(" 跟隨中 ")
+        self._status_lbl.setStyleSheet(
+            "background: #1A5A20; color: #FFFFFF; border-radius: 4px; padding: 2px 8px; font-weight: 700;"
         )
-        self._dbg_status_lbl.pack(side="left", padx=(8, 8), pady=6)
+        top.addWidget(self._status_lbl)
+        self._meta_lbl = make_label("FPS: — | 距離: — px | 訊號: —", "mono")
+        top.addWidget(self._meta_lbl, 1)
+        lay.addLayout(top)
 
-        for attr, init_text in [
-            ("_dbg_fps_lbl",  "FPS: —"),
-            ("_dbg_dist_lbl", "距離: — px"),
-            ("_dbg_path_lbl", "路徑: — 步"),
-        ]:
-            lbl = ctk.CTkLabel(top_bar, text=init_text, font=FONT_MONO)
-            lbl.pack(side="left", padx=(0, 12))
-            setattr(self, attr, lbl)
-
-        ctk.CTkLabel(
-            top_bar, text=f"[{hk_display} 開關]",
-            font=FONT_MONO,
-            fg_color=("gray70", "gray28"),
-            corner_radius=4, width=72,
-        ).pack(side="right", padx=(0, 8))
-
-        canvas_wrap = tk.Frame(win, bg="#0a0a0a",
-                               width=self._DBG_W, height=self._DBG_H)
-        canvas_wrap.pack()
-        canvas_wrap.pack_propagate(False)
-
-        self._follow_debug_canvas = tk.Canvas(
-            canvas_wrap,
-            width=self._DBG_W, height=self._DBG_H,
-            bg="#0a0a0a", highlightthickness=0,
+        self._img_lbl = QLabel("等待第一幀畫面…")
+        self._img_lbl.setFixedSize(self._IMG_W, self._IMG_H)
+        self._img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._img_lbl.setStyleSheet(
+            "background: #080A0E; border: 1px solid #252B37; border-radius: 6px; color: #64748B;"
         )
-        self._follow_debug_canvas.pack(fill="both", expand=True)
-        self._follow_debug_canvas.create_text(
-            self._DBG_W // 2, self._DBG_H // 2,
-            text="等待第一幀畫面…",
-            fill="#444444", font=("Helvetica", 11),
+        lay.addWidget(self._img_lbl)
+
+        bot = QHBoxLayout()
+        self._pos_lbl = make_label("自身：—  目標：—", "mono")
+        bot.addWidget(self._pos_lbl, 1)
+        stop_btn = QPushButton("⏹ 停止跟隨")
+        set_button_variant(stop_btn, "danger")
+        stop_btn.clicked.connect(self._request_stop)
+        bot.addWidget(stop_btn)
+        lay.addLayout(bot)
+
+    def _request_stop(self) -> None:
+        if self._on_stop_requested is not None:
+            self._on_stop_requested()
+        self.hide()
+
+    def update_state(self, state: FollowState) -> None:
+        txt = STATUS_TEXT.get(state.status, state.status)
+        bg = STATUS_COLOR.get(state.status, STATUS_COLOR["stopped"])[0]
+        self._status_lbl.setText(f" {txt} ")
+        self._status_lbl.setStyleSheet(
+            f"background: {bg}; color: #FFFFFF; border-radius: 4px; padding: 2px 8px; font-weight: 700;"
         )
-
-        bot_bar = ctk.CTkFrame(win, height=34, corner_radius=0, fg_color=("gray80", "gray18"))
-        bot_bar.pack(fill="x")
-        bot_bar.pack_propagate(False)
-
-        self._dbg_self_lbl = ctk.CTkLabel(
-            bot_bar, text="自身：—", font=FONT_MONO, text_color=HINT_GRAY,
+        self._meta_lbl.setText(
+            f"FPS: {state.fps:.1f} | 距離: {state.distance:.0f}px | {state.source.upper()}"
         )
-        self._dbg_self_lbl.pack(side="left", padx=(10, 0))
-
-        self._dbg_target_lbl = ctk.CTkLabel(
-            bot_bar, text="目標：—", font=FONT_MONO, text_color=HINT_GRAY,
+        self._pos_lbl.setText(
+            f"自身:{state.self_screen_pos or state.self_pos or '—'}  "
+            f"目標:{state.target_screen_pos or state.target_pos or '—'}"
         )
-        self._dbg_target_lbl.pack(side="left", padx=(16, 0))
-
-        ctk.CTkButton(
-            bot_bar, text="⏹ 停止跟隨", width=90, height=26,
-            fg_color=("gray65", "gray30"),
-            hover_color=("gray55", "gray22"),
-            command=self._close_debug_win,
-        ).pack(side="right", padx=8, pady=4)
-
-        self._follow_debug_win = win
-
-        win.update_idletasks()
-        sw = win.winfo_screenwidth()
-        ww = win.winfo_reqwidth()
-        # slot 1 的視窗偏移一點，避免完全重疊
-        x_offset = self._slot_index * 30
-        win.geometry(f"+{(sw - ww) // 2 + x_offset}+{40 + self._slot_index * 30}")
-
-
-    def _close_debug_win_only(self) -> None:
-        """僅關閉偵錯視窗，不停止跟隨。"""
-        self._follow_debug_canvas = None
-        self._follow_debug_photo  = None
-        if self._follow_debug_win is not None:
-            try:
-                self._follow_debug_win.destroy()
-            except tk.TclError:
-                pass
-            self._follow_debug_win = None
-
-
-    def _close_debug_win(self) -> None:
-        """關閉偵錯視窗並停止跟隨（WM_DELETE_WINDOW / 停止按鈕 回呼）。"""
-        self._close_debug_win_only()
-        if self._ctrl and self._ctrl.is_running:
-            self._ctrl.stop()
-            self._refresh_start_btn()
-
+        if state.frame_bgr is not None:
+            self._img_lbl.setPixmap(
+                bgr_to_qpixmap(state.frame_bgr, self._IMG_W, self._IMG_H)
+            )

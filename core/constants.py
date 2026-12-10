@@ -43,7 +43,7 @@ STICK_NAME_TO_AXIS: dict[str, tuple[str, float]] = {
 }
 STICK_NAMES: list[str] = list(STICK_NAME_TO_AXIS.keys())
 
-# 按鍵名稱清單（供 CTkComboBox values 使用）
+# 按鍵名稱清單（供 UI 下拉選單使用）
 # 後半段附上搖桿選項，讓使用者可把鍵盤鍵映射到左搖桿
 BUTTON_NAMES: list[str] = list(BUTTON_DISPLAY_NAMES.keys()) + STICK_NAMES
 
@@ -84,7 +84,7 @@ PHYSICAL_BUTTON_DISPLAY: dict[str, str] = {
     "BTN_PADDLE_R": "R4 背鍵（右）",
 }
 
-# 實體按鍵代碼清單（供 CTkComboBox values 使用）
+# 實體按鍵代碼清單（供 UI 下拉選單使用）
 PHYSICAL_BUTTON_CODES: list[str] = list(PHYSICAL_BUTTON_DISPLAY.keys())
 
 # 反向映射：顯示名稱 -> 代碼

@@ -11,7 +11,7 @@ Windows onedir 打包設定。於專案根目錄執行：
 
 首次執行會在 exe 同層建立可寫入的 config/（含 profiles.json），不須預先打入套件。
 
-一併 collect_all：customtkinter、mss；hidden：pathfinding、keyboard、PIL._tkinter_finder。
+一併 collect_all：mss、pygame；GUI 使用 PySide6-Essentials（排除 WebEngine / 3D / QML 保持輕量）。
 """
 import vgamepad
 from pathlib import Path
@@ -36,32 +36,40 @@ def _vgamepad_win_datas():
         out.append((str(f), dest))
     return out
 
+def _sample_macro_datas():
+    """僅打包範例巨集，避免將本機個人巨集誤打進公開 Release。"""
+    out = []
+    for name in ("sample_macro.json", "1.json"):
+        p = ROOT / "macros" / name
+        if p.is_file():
+            out.append((str(p), "macros"))
+    return out
+
+
 block_cipher = None
 
 datas = [
-    (str(ROOT / "macros"), "macros"),
+    *_sample_macro_datas(),
     (str(ROOT / "presets"), "presets"),
     (str(ROOT / "vision" / "templates"), "vision/templates"),
     *_vgamepad_win_datas(),
 ]
 binaries = []
 hiddenimports = [
-    "PIL._tkinter_finder",
     "keyboard",
-    "pathfinding",
-    "pathfinding.core",
-    "pathfinding.core.diagonal_movement",
+    "pygame._sdl2",
+    "pygame._sdl2.controller",
 ]
-
-d_ctk, b_ctk, h_ctk = collect_all("customtkinter")
-datas += d_ctk
-binaries += b_ctk
-hiddenimports += h_ctk
 
 d_mss, b_mss, h_mss = collect_all("mss")
 datas += d_mss
 binaries += b_mss
 hiddenimports += h_mss
+
+d_pg, b_pg, h_pg = collect_all("pygame")
+datas += d_pg
+binaries += b_pg
+hiddenimports += h_pg
 
 a = Analysis(
     [str(ROOT / "main.py")],
@@ -72,7 +80,20 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        "tkinter",
+        "customtkinter",
+        "PySide6.QtWebEngine",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtPdf",
+        "PySide6.Qt3DCore",
+        "PySide6.Qt3DRender",
+        "PySide6.QtQuick",
+        "PySide6.QtQml",
+        "PySide6.QtMultimedia",
+        "PySide6.QtCharts",
+    ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,

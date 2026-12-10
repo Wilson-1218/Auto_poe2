@@ -1,17 +1,11 @@
 """
 熱鍵管理器 (HotkeyManager) - core/hotkey_manager.py
 
-封裝 keyboard.add_hotkey / keyboard.remove_hotkey，以及實體手把按鍵（pad:CODE）：
-  - 鍵盤：具名熱鍵的安全註冊 / 取消註冊
-  - 手把：以正規化字串 pad:BTN_SOUTH 等註冊，由 PhysicalGamepadListener 回呼內
-    呼叫 dispatch_physical_button 觸發
+封裝 keyboard 全域熱鍵以及實體手把按鍵（pad:CODE）：
+  - 鍵盤：具名熱鍵的安全註冊 / 取消註冊，支援選填 on_release（供「按住連發」巨集用）
+  - 手把：以正規化字串 pad:BTN_SOUTH 等註冊，支援按下（value==1）與放開（value==0）邊緣
   - 全部清除（供模擬停止時呼叫）
   - 執行緒安全（threading.Lock）
-
-注意事項：
-  - 熱鍵回呼在 keyboard 或 XInput 輪詢執行緒中觸發，
-    若需更新 GUI，請在回呼中使用 widget.after(0, fn) 或傳入的 schedule。
-  - 手把熱鍵僅對目前連線之實體 XInput 手把（與 PhysicalGamepadListener 槽位一致）有效。
 """
 
 from __future__ import annotations
@@ -28,32 +22,29 @@ logger = logging.getLogger(__name__)
 
 
 class HotkeyManager:
-    """
-    管理全域鍵盤熱鍵與實體手把熱鍵（pad:CODE）。
-
-    使用方式：
-        mgr = HotkeyManager()
-        mgr.register("f1", my_callback)
-        mgr.register("pad:BTN_SOUTH", my_callback)
-        mgr.dispatch_physical_button("BTN_SOUTH", 1, lambda cb: root.after(0, cb))
-        mgr.unregister("f1")
-        mgr.unregister_all()
-    """
+    """管理全域鍵盤熱鍵與實體手把熱鍵（pad:CODE），支援按住與放開邊緣。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # 鍵盤：key_str → (keyboard_handler, callback)
-        self._keyboard: dict[str, tuple[Any, Callable]] = {}
-        # 手把：正規化 pad:CODE → callback
-        self._pad: dict[str, Callable] = {}
+        # 鍵盤：key_str → (list[unhook_fn], callback, on_release)
+        self._keyboard: dict[str, tuple[list[Callable[[], None]], Callable, Callable | None]] = {}
+        # 手把：正規化 pad:CODE → (callback, on_release)
+        self._pad: dict[str, tuple[Callable, Callable | None]] = {}
 
-    # ── 公開介面 ──────────────────────────────────────────────────────────
-
-    def register(self, spec: str, callback: Callable) -> bool:
+    def register(
+        self,
+        spec: str,
+        callback: Callable,
+        *,
+        on_release: Callable | None = None,
+    ) -> bool:
         """
         註冊（或更新）指定熱鍵。
 
-        spec 可為鍵盤（如 f9、ctrl+f1）或手把 pad:BTN_SOUTH（CODE 須在常數表內）。
+        Args:
+            spec: 鍵盤熱鍵（如 f6、f12）或手把熱鍵（pad:BTN_PADDLE_L）。
+            callback: 按下邊緣觸發回呼。
+            on_release: 選填，放開邊緣觸發回呼（供 hold 按住連發巨集使用）。
         """
         norm = normalize_hotkey_spec(spec)
         if not norm:
@@ -62,24 +53,61 @@ class HotkeyManager:
         with self._lock:
             if is_pad_hotkey(norm):
                 if parse_pad_code(norm) is None:
-                    logger.info(f"[HotkeyManager] 無效的手把熱鍵規格：{spec!r}")
+                    logger.info("[HotkeyManager] 無效的手把熱鍵規格：%r", spec)
                     return False
-                self._pad.pop(norm, None)
-                self._pad[norm] = callback
+                self._pad[norm] = (callback, on_release)
                 return True
 
             if norm in self._keyboard:
                 self._remove_kb_locked(norm)
+
+            unhooks: list[Callable[[], None]] = []
             try:
-                handler = keyboard.add_hotkey(norm, callback, suppress=False)
-                self._keyboard[norm] = (handler, callback)
+                if on_release is None:
+                    handler = keyboard.add_hotkey(norm, callback, suppress=False)
+                    unhooks.append(lambda h=handler: keyboard.remove_hotkey(h))
+                else:
+                    # 按住連發模式：去除 OS key repeat，精準分派按下／放開邊緣
+                    held = {"down": False}
+                    main_key = norm.split("+")[-1].strip() if "+" in norm else norm
+
+                    if "+" in norm:
+                        def _on_combo() -> None:
+                            if not held["down"]:
+                                held["down"] = True
+                                callback()
+
+                        h_dn = keyboard.add_hotkey(norm, _on_combo, suppress=False)
+                        unhooks.append(lambda h=h_dn: keyboard.remove_hotkey(h))
+                    else:
+                        def _on_press(_evt: Any) -> None:
+                            if not held["down"]:
+                                held["down"] = True
+                                callback()
+
+                        h_dn = keyboard.on_press_key(main_key, _on_press, suppress=False)
+                        unhooks.append(lambda h=h_dn: keyboard.unhook(h))
+
+                    def _on_up(_evt: Any) -> None:
+                        if held["down"]:
+                            held["down"] = False
+                            on_release()
+
+                    h_up = keyboard.on_release_key(main_key, _on_up, suppress=False)
+                    unhooks.append(lambda h=h_up: keyboard.unhook(h))
+
+                self._keyboard[norm] = (unhooks, callback, on_release)
                 return True
             except Exception as exc:
-                logger.warning(f"[HotkeyManager] 熱鍵 '{norm}' 註冊失敗：{exc}")
+                for fn in unhooks:
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                logger.warning("[HotkeyManager] 熱鍵 '%s' 註冊失敗：%s", norm, exc)
                 return False
 
     def unregister(self, spec: str) -> None:
-        """取消指定熱鍵（鍵盤或 pad:，若不存在則靜默忽略）。"""
         norm = normalize_hotkey_spec(spec)
         if not norm:
             return
@@ -89,7 +117,6 @@ class HotkeyManager:
                 self._remove_kb_locked(norm)
 
     def unregister_all(self) -> None:
-        """取消所有已註冊的熱鍵（模擬停止時呼叫）。"""
         with self._lock:
             for key_str in list(self._keyboard.keys()):
                 self._remove_kb_locked(key_str)
@@ -101,24 +128,23 @@ class HotkeyManager:
         value: int,
         schedule: Callable[[Callable[[], None]], None],
     ) -> None:
-        """
-        由實體手把按鍵事件呼叫（通常在背景執行緒）。
-
-        僅在 value==1（按下邊緣）時觸發已註冊之 pad:CODE 回呼。
-        schedule 應將回呼排入主執行緒，例如 lambda cb: root.after(0, cb)。
-        """
-        if value != 1:
+        """由實體手把事件呼叫：value==1 觸發 press，value==0 觸發 on_release（若有）。"""
+        if value not in (0, 1):
             return
         c = (code or "").strip().upper()
         norm = normalize_hotkey_spec(f"pad:{c}")
         with self._lock:
-            cb = self._pad.get(norm)
-        if cb is not None:
-            schedule(cb)
+            entry = self._pad.get(norm)
+        if entry is None:
+            return
+        on_press, on_release = entry
+        if value == 1:
+            schedule(on_press)
+        elif value == 0 and on_release is not None:
+            schedule(on_release)
 
     @property
     def registered_keys(self) -> list[str]:
-        """目前已註冊的熱鍵規格快照（鍵盤 + pad）。"""
         with self._lock:
             return list(self._keyboard.keys()) + list(self._pad.keys())
 
@@ -127,13 +153,12 @@ class HotkeyManager:
         with self._lock:
             return norm in self._keyboard or norm in self._pad
 
-    # ── 私有輔助 ──────────────────────────────────────────────────────────
-
     def _remove_kb_locked(self, key_str: str) -> None:
         entry = self._keyboard.pop(key_str, None)
         if entry is not None:
-            handler, _ = entry
-            try:
-                keyboard.remove_hotkey(handler)
-            except Exception:
-                pass
+            unhooks, _, _ = entry
+            for fn in unhooks:
+                try:
+                    fn()
+                except Exception:
+                    pass

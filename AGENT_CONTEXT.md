@@ -11,10 +11,10 @@
 **虛擬手把模擬器**，以 Path of Exile 2（POE2）遊戲為主要使用情境。  
 核心功能：
 - 將**鍵盤按鍵** / **實體手把按鈕**映射到 **ViGEm 虛擬 Xbox 360 手把**
-- 透過 **JSON 巨集腳本**自動執行複雜按鈕序列（可多槽位，可動態增刪至上限）
-- **自動跟隨**：小地圖視覺分析（模板比對 + HSV 備援）→ A* 路徑 → 左搖桿控制；支援**兩組獨立跟隨槽**、**可持久化的截圖區域與 HSV**、螢幕框選區域
+- 透過 **雙軌協同巨集 v2** 自動執行複雜按鈕序列：支援 P1 / P2 / 雙人同時 / 目前主控 / 目前副手 5 種目標、並行時間軸（`start_ms` + `duration_ms`）、4 種觸發模式（單次／切換循環／按住連發／週期定時倒數）、實體手把即時錄製，以及短巨集期間暫停跟隨並於播完自動恢復（完全相容舊版順序式 JSON）
+- **統一主控切換與自動跟隨（v2 零改檔・1080p 本機雙人同屏）**：按切換主控熱鍵（預設 `F9`）一鍵切換實體手把至 P1 或 P2，同時無縫切換單一統一自動跟隨方向（`P2→P1` ↔ `P1→P2`），無須分雙跟隨槽或雙槽同步；主畫面 `P1`/`P2` 頭頂標籤 + 原版右上小地圖藍白牆線雙訊號融合 → 距離場軟牆距 A* + LOS 拉直 → 左搖桿控制 + 卡牆脫困 + 路徑感知 Blink
 
-**當前狀態**：主線功能（映射、巨集、雙跟隨槽、實體手把雙槽同步、主頁教學）已就緒。細節以原始碼為準。  
+**當前狀態**：PySide6 Qt6 UI、統一 F9 主控切換＋單槽自動跟隨 v2、雙軌巨集 v2 與實體手把錄製皆已就緒。細節以原始碼為準。  
 **入口點**：`main.py` → `AppWindow()`  
 **設定儲存**：`config/profiles.json`（JSON，UTF-8）
 
@@ -61,40 +61,43 @@
 │   └── profile_manager.py          # 讀寫 config/profiles.json（含多槽 follow_settings）
 │
 ├── automation/                     # 自動化執行引擎
-│   ├── macro_engine.py             # JSON 巨集腳本解析 + 背景執行緒執行
-│   ├── follow_controller.py        # 自動跟隨（分析→路徑→搖桿；可接共用擷取器）
+│   ├── macro_engine.py             # Macro v2 雙軌並行時間軸引擎（5 目標 / 4 觸發模式 / 週期倒數 / 舊版相容）
+│   ├── macro_recorder.py           # 實體手把即時錄製器（數位鍵 / 背鍵 / LT・RT 邊緣 → 重疊時間軸）
+│   ├── follow_controller.py        # 自動跟隨（含執行期 switch_role 無縫切換 P2→P1 / P1→P2）
 │   └── follow_reporter.py          # 跟隨回報 session（manifest + overlay）
 │
 ├── ai/
-│   └── pathfinder.py               # A* 路徑計算（pathfinding 庫封裝）
+│   └── pathfinder.py               # 高速扁平陣列 A* + 距離場軟牆距 + LOS 視線檢查與路徑拉直
 │
 ├── vision/
-│   ├── minimap_analyzer.py         # 小地圖幀分析（OpenCV；可注入 region / HSV；owns_capture）
-│   ├── minimap_state.py / position_tracker.py / minimap_debug.py
-│   ├── shared_minimap_grab.py      # 兩槽 capture_region 相同時共用單一 mss 執行緒
-│   ├── shared_minimap_analysis.py  # 區域+視覺設定相同時共用 MinimapState／analyze
-│   ├── hsv_live_filter.py          # HSV inRange＋形態學（校準工具）
-│   └── extract_templates_from_ref.py  # 一次性工具：從截圖提取模板圖
+│   ├── follow_types.py             # v2 視覺共用資料結構、1080p 預設區域與模板目錄
+│   ├── minimap_palettes.py         # 可插拔小地圖配色（vanilla / 高對比 / config/minimap_palettes/*.json）
+│   ├── screen_tag_detector.py      # 主畫面 P1/P2 頭頂標籤 ROI 追蹤 + 帶遮罩模板比對
+│   ├── vanilla_minimap_detector.py # 原版小地圖橘/藍 ×（同屏對稱約束）與藍白牆線提取
+│   ├── hybrid_tracker.py           # 雙訊號融合、交叉驗證、時間基準平滑與一鍵校準
+│   ├── shared_follow_vision.py     # 兩跟隨槽共用單一背景 mss 擷取＋分析執行緒
+│   └── templates/                  # 內建 1080p 原版 P1/P2 標籤與小地圖 × 模板
 │
 ├── tests/                          # pytest 單元測試（CI：.github/workflows/test.yml）
 │
 └── ui/
-    ├── app_window.py               # 主視窗（CustomTkinter）：側邊欄 + 分頁
-    ├── simulation_lifecycle.py     # 模擬啟動輔助（共用小地圖 grabber）
-    ├── macro_hotkey_panel.py       # 全局熱鍵設定列（鍵盤捕獲 + 手把）
-    ├── theme.py                    # 共用字體與色彩常數（FONT_*、HINT_GRAY）
-    ├── home_tab.py                 # 「主頁」可捲動教學內容（與 README 呼應）
-    ├── controller_tab.py           # 單一控制器分頁（鍵盤 + 實體手把映射子分頁）
-    ├── macro_slot_widget.py        # 單一巨集槽 UI
-    ├── follow_slot_panel.py        # 單一跟隨槽 UI（控制／狀態；mixin 見下）
-    ├── follow_hotkey_row.py        # 跟隨熱鍵列 + KeyboardCaptureSession
-    ├── follow_vision_settings.py   # 截圖區域／HSV／模板／即時過濾入口
-    ├── hsv_live_filter_window.py   # HSV 即時過濾視窗（滑桿＋mask）
-    ├── follow_debug_window.py      # 路徑預覽偵錯窗
+    ├── app_window.py               # PySide6 Qt6 主視窗（左側導覽列 + 5 頁堆疊 + MiniHudOverlay）
+    ├── theme.py                    # POE2 暗金 Design System 與全局 QSS 樣式表
+    ├── qt_utils.py                 # MainThreadDispatcher（QueuedConnection）、BGR→QPixmap、元件工廠
+    ├── mini_hud.py                 # 遊戲內置頂無邊框半透明迷你戰情條（支援滑鼠穿透）
+    ├── dashboard_page.py           # 戰情總覽儀表板（主控切換、單槽跟隨、雙軌快速巨集、熱鍵速查）
+    ├── gamepad_diagram.py          # 互動式向量手把圖（點選綁鍵 + 實體按壓即時發光）
+    ├── controller_page.py          # P1/P2 控制器映射頁（互動手把圖 + 預設管理 + 鍵盤綁定）
+    ├── dual_track_timeline.py      # Qt6 QPainter 互動式 P1/P2 雙軌並行時間軸畫布（拖曳調整 start_ms）
+    ├── follow_page.py              # Auto-Follow v2 統一單槽頁面（隨 F9 主控自動切換方向、巨集禮讓恢復）
+    ├── follow_calibration_dialog.py# 1080p 原版 POE2 一鍵校準對話框
+    ├── follow_debug_window.py      # 置頂小地圖路徑偵錯窗
     ├── follow_preview.py           # 跟隨預覽幀抽樣邏輯
-    ├── follow_ui_constants.py      # 跟隨 Canvas 尺寸常數
-    ├── capture_region_picker.py    # 全桌面截圖 + Canvas 拖曳框選 → capture_region
-    └── macro_editor.py             # 巨集 JSON 視覺化編輯器面板
+    ├── follow_ui_constants.py      # 跟隨預覽常數
+    ├── capture_region_picker.py    # Qt6 全桌面拖曳框選對話框 → minimap_region
+    ├── macro_page.py               # 巨集中心 v2（全局熱鍵 + 多槽位 + 雙軌時間軸編輯器與手把錄製）
+    ├── settings_page.py            # 設定檔管理、迷你 HUD 控制與快速上手指南
+    └── simulation_lifecycle.py     # 模擬啟動輔助（SharedFollowVision 建立）
 ```
 
 ---
@@ -106,7 +109,7 @@
 | 套件 | 用途 | 注意事項 |
 |------|------|----------|
 | `vgamepad` | 建立並控制虛擬 Xbox 360 / DS4 手把 | 需要 ViGEm Bus Driver（系統層） |
-| `customtkinter` | 現代化 Tkinter GUI 框架 | 縮寫 `ctk`；主題用 `set_appearance_mode` |
+| `PySide6-Essentials` | Qt6 現代化 GUI 框架（暗金 QSS、互動向量手把圖、拖曳時間軸、穿透 HUD） | 取代舊版 CustomTkinter；打包排除 WebEngine 保持輕量 |
 | `keyboard` | 全局鍵盤 hook（非 focus 下也能監聽） | **需要系統管理員權限**；`keyboard.add_hotkey` 可設 suppress=True |
 | `opencv-python` (`cv2`) | 小地圖圖像分析：HSV、模板比對、形態學 | `cv2.cvtColor(img, cv2.COLOR_BGR2HSV)` |
 | `mss` | 快速螢幕截圖 | **thread-local 設計**，`mss.mss()` 必須在使用執行緒內建立，不可跨執行緒傳遞（例外：見 §4.3 共用擷取器） |

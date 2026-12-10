@@ -106,14 +106,15 @@ def scan_hid_gamepads() -> list[dict]:
     for i in range(ctl.get_count()):
         if not ctl.is_controller(i):
             continue
+        c = None
         try:
             c = ctl.Controller(i)
             name = c.name or ""
             joy = c.as_joystick()
-            joy_name = joy.get_name() if joy.get_init() or True else name
+            joy_name = name
             try:
                 joy.init()
-                joy_name = joy.get_name()
+                joy_name = joy.get_name() or name
             except Exception:
                 pass
             display = joy_name if joy_name else name
@@ -130,6 +131,12 @@ def scan_hid_gamepads() -> list[dict]:
             )
         except Exception:
             continue
+        finally:
+            if c is not None:
+                try:
+                    c.quit()
+                except Exception:
+                    pass
     return results
 
 

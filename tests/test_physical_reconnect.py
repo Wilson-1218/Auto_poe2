@@ -115,3 +115,29 @@ def test_xinput_reconnect_no_device() -> None:
         return_value=[],
     ):
         assert listener.reconnect() is False
+
+
+def test_scan_hid_gamepads_quits_temporary_controller_handles() -> None:
+    from core import physical_gamepad_sdl as sdl_mod
+
+    fake_joy = MagicMock()
+    fake_joy.get_name.return_value = "IINE Avant T1"
+    fake_joy.get_guid.return_value = "guid-123"
+    fake_ctrl = MagicMock()
+    fake_ctrl.name = "Switch Pro"
+    fake_ctrl.as_joystick.return_value = fake_joy
+
+    fake_ctl = MagicMock()
+    fake_ctl.get_count.return_value = 1
+    fake_ctl.is_controller.return_value = True
+    fake_ctl.Controller.return_value = fake_ctrl
+
+    with (
+        patch.object(sdl_mod, "_ensure_pygame", return_value=MagicMock()),
+        patch.object(sdl_mod, "_get_ctl", return_value=fake_ctl),
+    ):
+        devs = sdl_mod.scan_hid_gamepads()
+
+    assert len(devs) == 1
+    assert devs[0]["name"] == "IINE Avant T1"
+    fake_ctrl.quit.assert_called_once()

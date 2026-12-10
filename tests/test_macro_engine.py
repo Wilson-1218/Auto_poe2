@@ -19,6 +19,7 @@ class _FakeManager:
         self.trigger_calls: list[tuple[int, str, int]] = []
         self.press_calls: list[tuple[int, object]] = []
         self.release_calls: list[tuple[int, object]] = []
+        self.joystick_calls: list[tuple[int, float, float, str]] = []
         self.reset_calls: list[int] = []
 
     def set_trigger(self, controller_index: int, side: str, value: int) -> None:
@@ -30,8 +31,10 @@ class _FakeManager:
     def release_button(self, controller_index: int, button: object) -> None:
         self.release_calls.append((controller_index, button))
 
-    def joystick_move(self, *args, **kwargs) -> None:
-        pass
+    def joystick_move(
+        self, controller_index: int, x: float, y: float, stick: str = "left"
+    ) -> None:
+        self.joystick_calls.append((controller_index, x, y, stick))
 
     def reset_all(self, controller_index: int) -> None:
         self.reset_calls.append(controller_index)
@@ -106,36 +109,194 @@ def test_invalid_button_rejected(engine: MacroEngine) -> None:
         )
 
 
-def test_stop_resets_script_and_override_controllers(engine: MacroEngine) -> None:
+def test_stop_surgically_releases_only_macro_touched_outputs(engine: MacroEngine) -> None:
     manager: _FakeManager = engine._manager  # type: ignore[assignment]
-    engine._script = engine._parse_script(
-        {
-            "name": "x",
-            "controller": 0,
-            "loop": False,
-            "actions": [],
-        },
-    )
-    engine._controller_override = 1
-    engine._active_controllers.add(1)
+    engine._execute_action(MacroAction(type="button_hold", button="A"), 0)
+    engine._execute_action(MacroAction(type="button_hold", button="LT"), 1)
+    engine._active_sticks.add((1, "left"))
 
-    engine.stop()
-
-    assert 0 in manager.reset_calls
-    assert 1 in manager.reset_calls
-    assert engine._active_controllers == set()
-
-
-def test_stop_during_button_hold_releases_via_reset(engine: MacroEngine) -> None:
-    manager: _FakeManager = engine._manager  # type: ignore[assignment]
-    engine._active_controllers.add(0)
-
-    engine._execute_action(
-        MacroAction(type="button_hold", button="A"),
-        0,
-    )
     engine._release_all_outputs()
 
-    assert manager.press_calls
-    assert manager.release_calls == []
-    assert manager.reset_calls == [0]
+    assert len(manager.release_calls) == 1 and manager.release_calls[0][0] == 0
+    assert (1, "left", 0) in manager.trigger_calls
+    assert (1, 0.0, 0.0, "left") in manager.joystick_calls
+    # 不呼叫 reset_all()，避免清掉玩家實體手把當下按住的輸入
+    assert manager.reset_calls == []
+
+
+def test_stop_wakes_up_immediately_during_wait(tmp_path: Path, engine: MacroEngine) -> None:
+    import time
+
+    script = {
+        "name": "long wait",
+        "controller": 0,
+        "loop": False,
+        "actions": [{"type": "wait", "duration_ms": 5000}],
+    }
+    p = tmp_path / "wait.json"
+    p.write_text(json.dumps(script), encoding="utf-8")
+    engine.load_script(str(p))
+
+    engine.start()
+    time.sleep(0.03)
+    t0 = time.perf_counter()
+    engine.stop()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.25
+    assert not engine.is_running
+
+
+def test_dual_track_parallel_p1_p2_and_both_targets(tmp_path: Path) -> None:
+    import time
+
+    mgr = _FakeManager()
+    eng = MacroEngine(mgr)  # type: ignore[arg-type]
+    script = {
+        "name": "dual burst",
+        "target": "p1",
+        "trigger_mode": "once",
+        "actions": [
+            {"type": "button_press", "button": "X", "target": "p1", "start_ms": 0, "duration_ms": 30},
+            {"type": "button_press", "button": "Y", "target": "p2", "start_ms": 10, "duration_ms": 30},
+            {"type": "button_press", "button": "A", "target": "both", "start_ms": 20, "duration_ms": 20},
+        ],
+    }
+    p = tmp_path / "dual.json"
+    p.write_text(json.dumps(script), encoding="utf-8")
+    loaded = eng.load_script(str(p))
+    assert loaded.target == "p1"
+    assert loaded.trigger_mode == "once"
+
+    done = []
+    eng.on_finished = lambda: done.append(True)
+    eng.start()
+    deadline = time.perf_counter() + 2.0
+    while eng.is_running and time.perf_counter() < deadline:
+        time.sleep(0.01)
+
+    assert done == [True]
+    ctrls_pressed = [c for c, _ in mgr.press_calls]
+    # P1 按了 X、A；P2 按了 Y、A
+    assert ctrls_pressed.count(0) == 2
+    assert ctrls_pressed.count(1) == 2
+    assert len(mgr.release_calls) == 4
+
+
+def test_dynamic_active_and_companion_targets_follow_active_player(tmp_path: Path) -> None:
+    import time
+
+    active = [1]  # 目前主控為 P2 (1)，副手為 P1 (0)
+    mgr = _FakeManager()
+    eng = MacroEngine(mgr, get_active_player=lambda: active[0])  # type: ignore[arg-type]
+    script = {
+        "name": "dynamic targets",
+        "target": "companion",
+        "trigger_mode": "once",
+        "actions": [
+            {"type": "button_press", "button": "A", "target": "active", "start_ms": 0, "duration_ms": 10},
+            {"type": "button_press", "button": "B", "target": "companion", "start_ms": 15, "duration_ms": 10},
+        ],
+    }
+    p = tmp_path / "dyn.json"
+    p.write_text(json.dumps(script), encoding="utf-8")
+    eng.load_script(str(p))
+
+    eng.start()
+    deadline = time.perf_counter() + 2.0
+    while eng.is_running and time.perf_counter() < deadline:
+        time.sleep(0.01)
+
+    # active=1 -> A 打在控制器 1；companion=0 -> B 打在控制器 0
+    assert [c for c, _ in mgr.press_calls] == [1, 0]
+
+
+def test_interval_mode_fires_cycle_callbacks_and_countdown(tmp_path: Path) -> None:
+    import time
+
+    mgr = _FakeManager()
+    eng = MacroEngine(mgr)  # type: ignore[arg-type]
+    script = {
+        "name": "buff timer",
+        "target": "p2",
+        "trigger_mode": "interval",
+        "interval_sec": 0.12,
+        "actions": [
+            {"type": "button_press", "button": "Y", "start_ms": 0, "duration_ms": 15},
+        ],
+    }
+    p = tmp_path / "interval.json"
+    p.write_text(json.dumps(script), encoding="utf-8")
+    eng.load_script(str(p))
+
+    starts: list[set[int]] = []
+    ends: list[set[int]] = []
+    countdowns: list[float] = []
+    eng.on_cycle_start = lambda cs: starts.append(set(cs))
+    eng.on_cycle_end = lambda cs: ends.append(set(cs))
+    eng.on_countdown = lambda sec: countdowns.append(sec)
+
+    eng.start()
+    time.sleep(0.22)
+    eng.stop()
+
+    assert len(starts) >= 2
+    assert starts[0] == {1}
+    assert len(ends) >= 2
+    assert any(c > 0 for c in countdowns)
+
+
+def test_hold_mode_repeats_until_stopped(tmp_path: Path) -> None:
+    import time
+
+    mgr = _FakeManager()
+    eng = MacroEngine(mgr)  # type: ignore[arg-type]
+    script = {
+        "name": "rapid fire",
+        "target": "p1",
+        "trigger_mode": "hold",
+        "actions": [
+            {"type": "button_press", "button": "X", "start_ms": 0, "duration_ms": 15},
+            {"type": "wait", "start_ms": 15, "duration_ms": 15},
+        ],
+    }
+    p = tmp_path / "hold.json"
+    p.write_text(json.dumps(script), encoding="utf-8")
+    eng.load_script(str(p))
+
+    eng.start()
+    time.sleep(0.14)
+    eng.stop()
+
+    assert len(mgr.press_calls) >= 2
+    assert len(mgr.press_calls) == len(mgr.release_calls)
+
+
+def test_legacy_sequential_json_still_runs_sequentially(tmp_path: Path) -> None:
+    import time
+
+    mgr = _FakeManager()
+    eng = MacroEngine(mgr)  # type: ignore[arg-type]
+    # 舊版無 target / 無 trigger_mode / 無 start_ms
+    script = {
+        "name": "legacy",
+        "controller": 1,
+        "loop": False,
+        "actions": [
+            {"type": "button_press", "button": "A", "duration_ms": 10},
+            {"type": "wait", "duration_ms": 10},
+            {"type": "button_press", "button": "B", "duration_ms": 10},
+        ],
+    }
+    p = tmp_path / "legacy.json"
+    p.write_text(json.dumps(script), encoding="utf-8")
+    loaded = eng.load_script(str(p))
+    assert loaded.target == "p2"
+    assert loaded.trigger_mode == "once"
+
+    eng.start()
+    deadline = time.perf_counter() + 2.0
+    while eng.is_running and time.perf_counter() < deadline:
+        time.sleep(0.01)
+
+    assert [c for c, _ in mgr.press_calls] == [1, 1]
+    assert len(mgr.release_calls) == 2

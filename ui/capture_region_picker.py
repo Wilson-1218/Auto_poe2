@@ -1,277 +1,169 @@
 """
-全螢幕（虛擬桌面）截圖後，在 Canvas 上拖曳矩形以取得 capture_region 字典。
-
-座標與 vision/hsv_from_roi.grab_region_bgr 使用的 mss 像素座標一致。
+ui/capture_region_picker.py
+PySide6 Qt6 全桌面截圖與滑鼠拖曳框選對話框（取得小地圖 minimap_region）。
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable
-
 import cv2
-import customtkinter as ctk
+import mss
 import numpy as np
-import tkinter as tk
-from PIL import Image, ImageTk
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
-_MAX_REGION_SIDE = 16384
-_MIN_DRAG_PX = 3
-_MAX_CANVAS_W = 920
-_MAX_CANVAS_H = 620
+from ui.qt_utils import bgr_to_qpixmap, make_label, set_button_variant
+
+_MAX_CANVAS_W = 940
+_MAX_CANVAS_H = 580
 
 
 def grab_virtual_desktop_bgr() -> tuple[np.ndarray, int, int, int, int]:
-    """
-    以 mss 擷取 monitors[0]（整個虛擬桌面）。
-
-    Returns:
-        bgr: BGR uint8，形狀 (H, W, 3)
-        monitor_left, monitor_top: 虛擬桌面原點在螢幕座標中的偏移
-        orig_w, orig_h: 與 bgr 寬高一致
-    """
-    import mss
-
+    """以 mss 擷取 monitors[0]（整個虛擬桌面）。"""
     with mss.mss() as sct:
         mon = sct.monitors[0]
         raw = sct.grab(mon)
         bgra = np.asarray(raw, dtype=np.uint8)
     bgr = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
     h, w = bgr.shape[:2]
-    return (
-        bgr,
-        int(mon["left"]),
-        int(mon["top"]),
-        int(w),
-        int(h),
-    )
+    return bgr, int(mon["left"]), int(mon["top"]), int(w), int(h)
 
 
-def _canvas_to_image_rect(
-    ax: int,
-    ay: int,
-    bx: int,
-    by: int,
-    *,
-    dw: int,
-    dh: int,
-    w0: int,
-    h0: int,
-) -> tuple[int, int, int, int]:
-    """Canvas 座標 → 截圖影像內的像素矩形 [ox0, oy0, ox1, oy1)。"""
-    ax = max(0, min(int(ax), dw - 1))
-    bx = max(0, min(int(bx), dw - 1))
-    ay = max(0, min(int(ay), dh - 1))
-    by = max(0, min(int(by), dh - 1))
-    x0c, x1c = min(ax, bx), max(ax, bx)
-    y0c, y1c = min(ay, by), max(ay, by)
-    ox0 = int(x0c * w0 / dw)
-    ox1 = int((x1c + 1) * w0 / dw)
-    oy0 = int(y0c * h0 / dh)
-    oy1 = int((y1c + 1) * h0 / dh)
-    ox0 = max(0, min(ox0, w0 - 1))
-    oy0 = max(0, min(oy0, h0 - 1))
-    ox1 = max(ox0 + 1, min(ox1, w0))
-    oy1 = max(oy0 + 1, min(oy1, h0))
-    return ox0, oy0, ox1, oy1
+class _DragCanvas(QLabel):
+    def __init__(self, pixmap: QPixmap, on_changed) -> None:
+        super().__init__()
+        self.setPixmap(pixmap)
+        self.setFixedSize(pixmap.size())
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._p0: QPoint | None = None
+        self._p1: QPoint | None = None
+        self._on_changed = on_changed
 
+    @property
+    def selection_rect(self) -> QRect | None:
+        if self._p0 is None or self._p1 is None:
+            return None
+        r = QRect(self._p0, self._p1).normalized()
+        if r.width() < 4 or r.height() < 4:
+            return None
+        return r
 
-def _image_rect_to_capture_region(
-    ox0: int,
-    oy0: int,
-    ox1: int,
-    oy1: int,
-    monitor_left: int,
-    monitor_top: int,
-) -> dict[str, int] | None:
-    left = monitor_left + ox0
-    top = monitor_top + oy0
-    width = ox1 - ox0
-    height = oy1 - oy0
-    if width < 1 or height < 1:
-        return None
-    if width > _MAX_REGION_SIDE or height > _MAX_REGION_SIDE:
-        return None
-    return {"left": left, "top": top, "width": width, "height": height}
+    def clear_selection(self) -> None:
+        self._p0 = None
+        self._p1 = None
+        self._on_changed(False)
+        self.update()
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._p0 = event.position().toPoint()
+            self._p1 = self._p0
+            self._on_changed(False)
+            self.update()
 
-def open_capture_region_picker(
-    parent: tk.Misc,
-    bgr_full: np.ndarray,
-    monitor_left: int,
-    monitor_top: int,
-    *,
-    title: str = "框選小地圖截圖區域",
-    font_body: tuple[Any, ...] | str = ("Microsoft JhengHei", 14),
-    on_done: Callable[[dict[str, int] | None], None],
-) -> None:
-    """
-    顯示可縮放截圖與矩形框選；完成時呼叫 on_done(region) 或 on_done(None)。
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._p0 is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            pt = event.position().toPoint()
+            self._p1 = QPoint(
+                max(0, min(self.width() - 1, pt.x())),
+                max(0, min(self.height() - 1, pt.y())),
+            )
+            self.update()
 
-    region 格式：{"left","top","width","height"}，與 profiles.json capture_region 相同。
-    """
-    h0, w0 = bgr_full.shape[:2]
-    if w0 < 1 or h0 < 1:
-        on_done(None)
-        return
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._p0 is not None:
+            pt = event.position().toPoint()
+            self._p1 = QPoint(
+                max(0, min(self.width() - 1, pt.x())),
+                max(0, min(self.height() - 1, pt.y())),
+            )
+            self._on_changed(self.selection_rect is not None)
+            self.update()
 
-    scale = min(_MAX_CANVAS_W / max(w0, 1), _MAX_CANVAS_H / max(h0, 1), 1.0)
-    dw = max(1, int(round(w0 * scale)))
-    dh = max(1, int(round(h0 * scale)))
-    bgr_disp = (
-        bgr_full
-        if scale >= 1.0 - 1e-6
-        else cv2.resize(bgr_full, (dw, dh), interpolation=cv2.INTER_AREA)
-    )
-    rgb_disp = cv2.cvtColor(bgr_disp, cv2.COLOR_BGR2RGB)
-    pil_disp = Image.fromarray(rgb_disp)
-
-    win = ctk.CTkToplevel(parent)
-    win.title(title)
-    win.transient(parent)
-    win.wm_attributes("-topmost", True)
-
-    finished = {"done": False}
-
-    def finish(result: dict[str, int] | None) -> None:
-        if finished["done"]:
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        rect = self.selection_rect
+        if rect is None:
             return
-        finished["done"] = True
-        try:
-            win.destroy()
-        except tk.TclError:
-            pass
-        on_done(result)
+        painter = QPainter(self)
+        painter.setPen(QPen(QColor("#D8A956"), 2))
+        painter.fillRect(rect, QColor(216, 169, 86, 40))
+        painter.drawRect(rect)
 
-    hint = ctk.CTkLabel(
-        win,
-        text="拖曳滑鼠畫出矩形，再按「套用」。Esc 取消。",
-        font=font_body,
-    )
-    hint.pack(padx=8, pady=(8, 4))
 
-    canvas = tk.Canvas(win, width=dw, height=dh, bg="#222", highlightthickness=0)
-    canvas.pack(padx=8, pady=4)
-    photo = ImageTk.PhotoImage(pil_disp)
-    canvas.create_image(0, 0, anchor=tk.NW, image=photo)
+class CaptureRegionPickerDialog(QDialog):
+    """拖曳框選小地圖區域的 Qt6 對話框。"""
 
-    state: dict = {
-        "x0": 0,
-        "y0": 0,
-        "x1": 0,
-        "y1": 0,
-        "drag": False,
-        "rect": None,
-    }
+    def __init__(
+        self,
+        parent: QWidget | None,
+        bgr_full: np.ndarray,
+        monitor_left: int,
+        monitor_top: int,
+        title: str = "框選原版右上角小地圖區域",
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
 
-    apply_btn: ctk.CTkButton
+        self._mon_left = monitor_left
+        self._mon_top = monitor_top
+        self._h0, self._w0 = bgr_full.shape[:2]
+        scale = min(_MAX_CANVAS_W / max(self._w0, 1), _MAX_CANVAS_H / max(self._h0, 1), 1.0)
+        self._dw = max(1, int(round(self._w0 * scale)))
+        self._dh = max(1, int(round(self._h0 * scale)))
+        self.selected_region: dict[str, int] | None = None
 
-    def set_apply_enabled(ok: bool) -> None:
-        apply_btn.configure(state="normal" if ok else "disabled")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+        lay.addWidget(make_label("拖曳滑鼠框選右上角小地圖範圍，完成後按「套用」。Esc 取消。", "muted"))
 
-    def on_press(e: tk.Event) -> None:
-        state["drag"] = True
-        state["x0"] = state["x1"] = e.x
-        state["y0"] = state["y1"] = e.y
-        set_apply_enabled(False)
-        if state["rect"] is not None:
-            canvas.delete(state["rect"])
-            state["rect"] = None
+        pm = bgr_to_qpixmap(bgr_full, self._dw, self._dh)
+        self._canvas = _DragCanvas(pm, self._on_sel_changed)
+        lay.addWidget(self._canvas, alignment=Qt.AlignmentFlag.AlignCenter)
 
-    def on_motion(e: tk.Event) -> None:
-        if not state["drag"]:
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self._apply_btn = QPushButton("✓ 套用框選")
+        set_button_variant(self._apply_btn, "gold")
+        self._apply_btn.setEnabled(False)
+        self._apply_btn.clicked.connect(self._on_apply)
+        btn_row.addWidget(self._apply_btn)
+
+        reset_btn = QPushButton("重選")
+        set_button_variant(reset_btn, "ghost")
+        reset_btn.clicked.connect(self._canvas.clear_selection)
+        btn_row.addWidget(reset_btn)
+
+        cancel_btn = QPushButton("取消")
+        set_button_variant(cancel_btn, "ghost")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+        lay.addLayout(btn_row)
+
+    def _on_sel_changed(self, valid: bool) -> None:
+        self._apply_btn.setEnabled(valid)
+
+    def _on_apply(self) -> None:
+        r = self._canvas.selection_rect
+        if r is None:
             return
-        state["x1"], state["y1"] = e.x, e.y
-        if state["rect"] is not None:
-            canvas.delete(state["rect"])
-        state["rect"] = canvas.create_rectangle(
-            state["x0"],
-            state["y0"],
-            e.x,
-            e.y,
-            outline="#00FF88",
-            width=2,
-        )
-
-    def on_release(e: tk.Event) -> None:
-        state["drag"] = False
-        state["x1"], state["y1"] = e.x, e.y
-        if state["rect"] is not None:
-            canvas.delete(state["rect"])
-        state["rect"] = canvas.create_rectangle(
-            state["x0"],
-            state["y0"],
-            state["x1"],
-            state["y1"],
-            outline="#00FF88",
-            width=2,
-        )
-        ox0, oy0, ox1, oy1 = _canvas_to_image_rect(
-            state["x0"],
-            state["y0"],
-            state["x1"],
-            state["y1"],
-            dw=dw,
-            dh=dh,
-            w0=w0,
-            h0=h0,
-        )
-        ok = (ox1 - ox0) >= _MIN_DRAG_PX and (oy1 - oy0) >= _MIN_DRAG_PX
-        set_apply_enabled(ok)
-
-    canvas.bind("<ButtonPress-1>", on_press)
-    canvas.bind("<B1-Motion>", on_motion)
-    canvas.bind("<ButtonRelease-1>", on_release)
-
-    win._cap_region_photo = photo  # noqa: SLF001 — 防止 GC
-
-    def apply_selection() -> None:
-        ox0, oy0, ox1, oy1 = _canvas_to_image_rect(
-            state["x0"],
-            state["y0"],
-            state["x1"],
-            state["y1"],
-            dw=dw,
-            dh=dh,
-            w0=w0,
-            h0=h0,
-        )
-        if (ox1 - ox0) < _MIN_DRAG_PX or (oy1 - oy0) < _MIN_DRAG_PX:
-            return
-        region = _image_rect_to_capture_region(
-            ox0, oy0, ox1, oy1, monitor_left, monitor_top
-        )
-        if region is None:
-            return
-        finish(region)
-
-    def reset_selection() -> None:
-        state["drag"] = False
-        if state["rect"] is not None:
-            canvas.delete(state["rect"])
-            state["rect"] = None
-        set_apply_enabled(False)
-
-    def on_cancel() -> None:
-        finish(None)
-
-    btn_row = ctk.CTkFrame(win, fg_color="transparent")
-    btn_row.pack(pady=(4, 10))
-    apply_btn = ctk.CTkButton(
-        btn_row,
-        text="套用",
-        width=100,
-        command=apply_selection,
-        state="disabled",
-    )
-    apply_btn.pack(side="left", padx=4)
-    ctk.CTkButton(btn_row, text="重選", width=80, command=reset_selection).pack(
-        side="left", padx=4
-    )
-    ctk.CTkButton(btn_row, text="取消", width=80, command=on_cancel).pack(
-        side="left", padx=4
-    )
-
-    win.protocol("WM_DELETE_WINDOW", on_cancel)
-    win.bind("<Escape>", lambda _e: on_cancel())
-
-    win.after(100, lambda: win.focus_force())
+        ox0 = max(0, min(self._w0 - 1, int(r.left() * self._w0 / self._dw)))
+        oy0 = max(0, min(self._h0 - 1, int(r.top() * self._h0 / self._dh)))
+        ox1 = max(ox0 + 1, min(self._w0, int((r.right() + 1) * self._w0 / self._dw)))
+        oy1 = max(oy0 + 1, min(self._h0, int((r.bottom() + 1) * self._h0 / self._dh)))
+        self.selected_region = {
+            "left": self._mon_left + ox0,
+            "top": self._mon_top + oy0,
+            "width": ox1 - ox0,
+            "height": oy1 - oy0,
+        }
+        self.accept()

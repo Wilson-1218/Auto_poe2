@@ -55,4 +55,23 @@ def test_play_sounds_skipped_non_windows(monkeypatch: pytest.MonkeyPatch) -> Non
 
     feedback_sound.play_macro_on()
     feedback_sound.play_follow_on()
+    feedback_sound.play_switch_to_p1()
+    feedback_sound.play_switch_to_p2()
     beep.assert_not_called()
+
+
+def test_play_switch_p1_p2_beeps_distinct_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    beep = MagicMock()
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "winsound", MagicMock(Beep=beep))
+
+    feedback_sound.play_switch_to_p1()
+    assert beep.call_count == 1
+    p1_call = beep.call_args_list[0]
+
+    beep.reset_mock()
+    feedback_sound.play_switch_to_p2()
+    assert beep.call_count == 2
+    assert beep.call_args_list[0] != p1_call

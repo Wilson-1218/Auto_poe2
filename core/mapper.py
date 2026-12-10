@@ -292,22 +292,23 @@ class InputMapper:
             self._physical_listener.stop()
 
         # 釋放鍵盤殘留輸入
-        for key in list(self._held_keys):
+        with self._lock:
+            held_keys = list(self._held_keys)
+            self._held_keys.clear()
+            affected_ctrls = {
+                sb.controller_index for sb in self._stick_bindings.values()
+            }
+            self._held_stick.clear()
+        for key in held_keys:
             self._do_release(key)
-        self._held_keys.clear()
-
-        # 搖桿方向鍵歸零
-        affected_ctrls = {
-            sb.controller_index for sb in self._stick_bindings.values()
-        }
-        self._held_stick.clear()
         for ci in affected_ctrls:
             self._apply_stick(ci)
 
         # 釋放實體手把殘留輸入（兩槽皆嘗試 release，並雙槽類比歸零）
         self.flush_physical_held_state()
-        self._physical_output_override = None
-        self._physical_dual_sync = False
+        with self._lock:
+            self._physical_output_override = None
+            self._physical_dual_sync = False
 
         logger.info("[InputMapper] 鍵盤監聽已停止。")
 
@@ -326,9 +327,11 @@ class InputMapper:
         會先釋放所有仍處於按下狀態的按鈕，再套用新規則，
         避免舊按鈕殘留輸入。可在監聽運行中安全呼叫。
         """
-        for key in list(self._held_keys):
+        with self._lock:
+            held_keys = list(self._held_keys)
+            self._held_keys.clear()
+        for key in held_keys:
             self._do_release(key)
-        self._held_keys.clear()
         with self._lock:
             self._bindings = dict(bindings)
         logger.info("鍵盤映射已更新（共 %d 條）", len(bindings))
@@ -340,10 +343,9 @@ class InputMapper:
         會先釋放所有搖桿軸（歸零），再套用新規則。
         可在監聽運行中安全呼叫。
         """
-        # 歸零受影響的控制器
-        affected = {sb.controller_index for sb in self._stick_bindings.values()}
-        self._held_stick.clear()
         with self._lock:
+            affected = {sb.controller_index for sb in self._stick_bindings.values()}
+            self._held_stick.clear()
             self._stick_bindings = dict(bindings)
         for ci in affected:
             self._apply_stick(ci)
@@ -356,9 +358,11 @@ class InputMapper:
         以新的實體手把映射字典完整取代目前規則。
         key 為 PhysicalEvent.code（例如 "BTN_SOUTH", "DPAD_UP"）。
         """
-        for code in list(self._held_physical):
+        with self._lock:
+            held_phys = list(self._held_physical)
+            self._held_physical.clear()
+        for code in held_phys:
             self._do_physical_release(code)
-        self._held_physical.clear()
         with self._lock:
             self._physical_bindings = dict(bindings)
         logger.info("實體映射已更新（共 %d 條）", len(bindings))
@@ -626,8 +630,9 @@ class InputMapper:
         目標由 _effective_physical_analog_target() 決定（含執行期覆寫）。
         暫停模式下靜默忽略。
         """
-        if self._paused:
-            return
+        with self._lock:
+            if self._paused:
+                return
         if self._manager is None:
             return
         for ci in self._physical_analog_targets():

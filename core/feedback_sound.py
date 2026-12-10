@@ -26,6 +26,17 @@ def play_follow_off() -> None:
     _beep(392, 120)
 
 
+def play_switch_to_p1() -> None:
+    """切換主控至 P1（P2 跟隨 P1）：單音中低頻。"""
+    _beep(523, 65)
+
+
+def play_switch_to_p2() -> None:
+    """切換主控至 P2（P1 跟隨 P2）：清脆雙上行音。"""
+    _beep(659, 50)
+    _beep(1047, 65)
+
+
 def _beep(frequency: int, duration_ms: int) -> None:
     if sys.platform != "win32":
         return

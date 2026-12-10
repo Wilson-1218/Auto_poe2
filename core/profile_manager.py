@@ -20,7 +20,7 @@ CONFIG_DIR = app_base_dir() / "config"
 PROFILES_PATH = CONFIG_DIR / "profiles.json"
 
 CONTROLLER_COUNT = 2
-FOLLOW_SLOT_COUNT = 2
+FOLLOW_SLOT_COUNT = 1
 PROFILE_VERSION = 1
 
 # 程式內建的預設映射（僅在 profiles.json 不存在時使用）
@@ -231,15 +231,14 @@ class ProfileManager:
 
     def get_macro_hotkeys(self) -> dict:
         """
-        取得巨集熱鍵設定。
+        取得巨集與全域控制熱鍵設定。
 
         回傳格式：
             {
-              "global_stop": "f9",      # 全局停止鍵（可為 None）
-              "physical_route_toggle": "f12",  # 實體手把暫切虛擬控制器 2（可省略）
-              "physical_dual_sync_toggle": "divide",  # 實體手把雙槽同步（可省略）
-              "slot_0": "f1",           # 槽位 0 的切換鍵
-              "slot_1": "f2",           # 槽位 1 的切換鍵
+              "global_stop": "f12",          # 全局停止巨集鍵（可為 None）
+              "physical_route_toggle": "f9", # 切換主控 P1↔P2（同時切換跟隨方向）
+              "slot_0": "f1",                # 槽位 0 的觸發鍵
+              "slot_1": "f2",                # 槽位 1 的觸發鍵
               ...
             }
         """
@@ -278,56 +277,137 @@ class ProfileManager:
         self.data["macro_scripts"] = stored
         self.save()
 
-    # ── 自動跟隨設定 ─────────────────────────────────────────────────────
+    def get_macro_controllers(self) -> dict[str, int]:
+        """取得各巨集槽位的目標控制器索引（slot_0 -> 0/1）。"""
+        raw = self.data.setdefault("macro_controllers", {})
+        out: dict[str, int] = {}
+        for k, v in raw.items():
+            try:
+                ci = int(v)
+                if 0 <= ci < CONTROLLER_COUNT:
+                    out[str(k)] = ci
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def set_macro_controllers(self, controllers: dict[str, int]) -> None:
+        """更新各巨集槽位的目標控制器索引並存檔（舊版相容欄位）。"""
+        self.data["macro_controllers"] = {
+            str(k): int(v) for k, v in controllers.items()
+        }
+        self.save()
+
+    def get_macro_targets(self) -> dict[str, str | None]:
+        """取得各巨集槽位的目標覆寫（slot_0 -> None|'p1'|'p2'|'both'|'active'|'companion'）。"""
+        valid = {"p1", "p2", "both", "active", "companion"}
+        raw = self.data.setdefault("macro_targets", {})
+        out: dict[str, str | None] = {}
+        for k, v in raw.items():
+            if v is None:
+                out[str(k)] = None
+            elif isinstance(v, str) and v.strip().lower() in valid:
+                out[str(k)] = v.strip().lower()
+        return out
+
+    def set_macro_targets(self, targets: dict[str, str | None]) -> None:
+        """更新各巨集槽位的目標覆寫並立即存檔。"""
+        clean: dict[str, str | None] = {}
+        for k, v in targets.items():
+            clean[str(k)] = str(v).strip().lower() if v else None
+        self.data["macro_targets"] = clean
+        self.save()
+
+    def get_hardware_remarks(self) -> list[dict[str, str]]:
+        """
+        取得實體手把外鍵備忘清單（記錄原廠軟體映射至鍵盤的背鍵／特殊鍵）。
+
+        每筆格式：{"physical": str, "key": str, "note": str}
+        """
+        raw = self.data.setdefault("hardware_remarks", [])
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, str]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            phys = str(item.get("physical", "")).strip()
+            key = str(item.get("key", "")).strip().lower()
+            note = str(item.get("note", "")).strip()
+            if phys or key or note:
+                out.append({"physical": phys, "key": key, "note": note})
+        return out
+
+    def set_hardware_remarks(self, remarks: list[dict[str, str]]) -> None:
+        """更新實體手把外鍵備忘清單並立即存檔。"""
+        clean: list[dict[str, str]] = []
+        for item in remarks:
+            if not isinstance(item, dict):
+                continue
+            phys = str(item.get("physical", "")).strip()
+            key = str(item.get("key", "")).strip().lower()
+            note = str(item.get("note", "")).strip()
+            if phys or key or note:
+                clean.append({"physical": phys, "key": key, "note": note})
+        self.data["hardware_remarks"] = clean
+        self.save()
+
+    def get_hotkey_remark_map(self) -> dict[str, str]:
+        """
+        以正規化鍵盤熱鍵字串（如 'f9', 'f10'）為鍵，彙整對應的實體手把按鍵名稱。
+        若多個實體鍵對應到同一鍵盤鍵（例如左背鍵與右背鍵皆為 f10），自動以 ' / ' 合併。
+        """
+        grouped: dict[str, list[str]] = {}
+        for item in self.get_hardware_remarks():
+            k = item["key"].strip().lower()
+            label = item["physical"] or item["note"]
+            if not k or not label:
+                continue
+            bucket = grouped.setdefault(k, [])
+            if label not in bucket:
+                bucket.append(label)
+        return {k: " / ".join(v) for k, v in grouped.items()}
+
+    # ── 自動跟隨設定（v2：零改檔雙訊號混合架構）──────────────────────────
 
     _FOLLOW_DEFAULTS: dict = {
-        "controller":      1,      # 0-based 索引，預設 Controller 2
-        "stop_distance":   15.0,   # px
-        "follow_resume_hysteresis_px": 8.0,  # 已停步後需超出 stop_distance+此值才再跟隨
-        "stick_magnitude": 1.0,    # 0.1 ~ 1.0
-        "invert_y":        False,
-        "wall_margin_px":  8,      # A* 牆壁緩衝距離
-        "lookahead_px":    20,     # 路徑前瞻距離，減少每幀大轉彎
-        "debug_mode":      False,  # 是否開啟偵錯視窗
-        "lost_timeout_sec": 30,   # 連續無法偵測自身或目標達此秒數自動停止；0=關閉
-        "coast_stick_sec": 1.0,  # 短暫缺標記時維持上一搖桿向量（秒）；0=關閉
-        "follow_update_fps": 8.0,  # 跟隨主迴圈每秒更新次數；越高越順、越吃 CPU
-        "follow_stick_smoothing_alpha": 0.25,  # 搖桿 EMA；1.0=關閉平滑
-        "follow_self_max_jump_px": 70.0,
-        "follow_self_jump_dist_delta_px": 35.0,
-        "follow_self_tracker_max_jump_px": 50.0,
-        "follow_self_tracker_jump_confirm": 6,
-        "follow_status_report_margin_px": 12.0,
-        "follow_pick_farthest_target": False,  # 雙明顯目標色塊時跟隨離自身較遠者
-        "follow_pick_closest_self_center": True,  # 雙明顯自身色塊時選接近畫面中心者
-        "follow_blink_enabled": False,           # 遠距自動閃現
-        "follow_blink_button": "B",              # 閃現虛擬按鍵（A/B/X/Y 等）
-        "follow_blink_min_distance_px": 55.0,    # 小地圖距離超過此值才閃現
-        "follow_blink_distance_hysteresis_px": 10.0,  # 閃現距離遲滯，避免在門檻附近抖動
-        "follow_blink_cooldown_sec": 2.0,        # 閃現冷卻（秒）
-        # ── 回報模式（供 Cursor AI 分析）────────────────────────────
-        "follow_report_enabled": False,
+        # 單槽統一跟隨設定（角色方向由目前主控 P1/P2 自動決定）
+        "follow_role": "p2_follows_p1",        # 執行期由主控角色動態覆寫
+        "controller": 1,                       # 執行期由主控角色動態覆寫
+        "stop_distance_px": 130.0,             # 1080p 螢幕等效停步距離（px）
+        "resume_hysteresis_px": 65.0,          # 到點後需拉開至此距離才重新移動
+        "follow_update_fps": 12.0,             # 跟隨主迴圈刷新率（Hz）
+        "stick_magnitude": 1.0,                # 0.1 ~ 1.0
+        "stick_smoothing_sec": 0.08,           # 時間基準搖桿平滑（秒）；0=關閉
+        "invert_y": False,
+        "wall_margin_px": 8,                   # A* 軟牆距緩衝（小地圖像素）
+        "lookahead_px": 18,                    # A* 路徑前瞻距離（小地圖像素）
+        "lost_timeout_sec": 30,                # 雙源皆失追逾時停止（秒）；0=關閉
+        "coast_stick_sec": 0.8,                # 短暫雙源失明維持方向（秒）；0=關閉
+        "stuck_recovery_enabled": True,        # 卡牆自動側移脫困
+        "stuck_timeout_sec": 1.2,              # 推桿無位移觸發脫困秒數
+        "blink_enabled": False,                # 路徑感知遠距自動閃現
+        "blink_button": "B",                   # 閃現虛擬按鍵（A/B/X/Y）
+        "blink_min_distance_px": 450.0,        # 1080p 螢幕等效距離門檻
+        "blink_distance_hysteresis_px": 80.0,  # 閃現距離遲滯
+        "blink_cooldown_sec": 2.0,             # 閃現冷卻（秒）
+        "debug_mode": False,                   # 是否開啟路徑預覽偵錯視窗
+        "follow_report_enabled": False,        # 回報模式（輸出 reports/follow_*）
         "follow_report_interval_sec": 5.0,
         "follow_report_events_enabled": True,
         "follow_report_output_dir": "reports",
         "follow_report_save_raw": False,
         "follow_report_save_wall_mask": False,
         "follow_report_max_frames": 500,
-        # ── 通用化設定（Phase 6）──────────────────────────────────
-        "follow_hotkey":    "f6",
-        "capture_region":   {"top": 10, "left": 1562, "width": 344, "height": 251},
-        "self_hsv_lower":   [50,  160, 180],
-        "self_hsv_upper":   [75,  255, 255],
-        "target_hsv_lower": [143, 225, 185],
-        "target_hsv_upper": [158, 255, 255],
-        "wall_hsv_lower":   [24,  175, 175],
-        "wall_hsv_upper":   [36,  255, 255],
+        "follow_hotkey": "f6",
+        "minimap_region": {"left": 1548, "top": 5, "width": 362, "height": 275},
+        "minimap_palette": "vanilla",
     }
 
-    # slot 1 預設：controller=0（虛擬手把 1）、follow_hotkey="f11"
+    # slot 1 預設：P1 跟隨 P2、controller=0（虛擬手把 1）、follow_hotkey="f11"
     _FOLLOW_DEFAULTS_SLOT_1: dict = {
         **_FOLLOW_DEFAULTS,
-        "controller":    0,
+        "follow_role": "p1_follows_p2",
+        "controller": 0,
         "follow_hotkey": "f11",
     }
 

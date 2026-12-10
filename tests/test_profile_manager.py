@@ -80,7 +80,40 @@ def test_corrupt_profile_writes_bak(tmp_path: Path) -> None:
 
 
 def test_follow_default_hotkeys_differ() -> None:
-    assert (
-        ProfileManager._FOLLOW_DEFAULTS["follow_hotkey"]
-        != ProfileManager._FOLLOW_DEFAULTS_SLOT_1["follow_hotkey"]
+    from core.profile_manager import FOLLOW_SLOT_COUNT
+
+    assert FOLLOW_SLOT_COUNT == 1
+    assert ProfileManager._FOLLOW_DEFAULTS["follow_hotkey"] == "f6"
+    assert ProfileManager._FOLLOW_DEFAULTS["minimap_palette"] == "vanilla"
+
+
+def test_macro_controllers_roundtrip(tmp_profile: ProfileManager) -> None:
+    tmp_profile.set_macro_controllers({"slot_0": 1, "slot_1": 0})
+    assert tmp_profile.get_macro_controllers() == {"slot_0": 1, "slot_1": 0}
+
+
+def test_macro_targets_roundtrip(tmp_profile: ProfileManager) -> None:
+    tmp_profile.set_macro_targets(
+        {"slot_0": None, "slot_1": "both", "slot_2": "companion"}
     )
+    assert tmp_profile.get_macro_targets() == {
+        "slot_0": None,
+        "slot_1": "both",
+        "slot_2": "companion",
+    }
+
+
+def test_hardware_remarks_roundtrip_and_hotkey_merge(tmp_profile: ProfileManager) -> None:
+    tmp_profile.set_hardware_remarks(
+        [
+            {"physical": "左背鍵 (L4)", "key": "F10", "note": "巨集 #1"},
+            {"physical": "右背鍵 (R4)", "key": "f10", "note": "巨集 #1"},
+            {"physical": "Home 左側鍵", "key": "F9", "note": "切換主控"},
+        ]
+    )
+    remarks = tmp_profile.get_hardware_remarks()
+    assert len(remarks) == 3
+    assert remarks[0]["key"] == "f10"
+    rmap = tmp_profile.get_hotkey_remark_map()
+    assert rmap["f10"] == "左背鍵 (L4) / 右背鍵 (R4)"
+    assert rmap["f9"] == "Home 左側鍵"
