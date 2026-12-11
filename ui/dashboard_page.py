@@ -56,6 +56,7 @@ class DashboardPage(QWidget):
         on_toggle_macro: Callable[[int], None],
         on_toggle_survival: Callable[[], None] | None = None,
         on_open_remarks: Callable[[], None] | None = None,
+        on_open_season_memo: Callable[[], None] | None = None,
         on_reset_stats: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -64,6 +65,7 @@ class DashboardPage(QWidget):
         self._on_toggle_follow = on_toggle_follow
         self._on_toggle_macro = on_toggle_macro
         self._on_open_remarks = on_open_remarks
+        self._on_open_season_memo = on_open_season_memo
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -90,12 +92,21 @@ class DashboardPage(QWidget):
         hdr.addLayout(title_col)
         hdr.addStretch()
 
+        memo_btn = QPushButton("📋 新賽季備忘")
+        set_button_variant(memo_btn, "ghost")
+        memo_btn.setToolTip("開啟新賽季更新檢查清單與自由記事本（更新詞綴庫、物價、倉庫點位與評分配置）")
+        if on_open_season_memo is not None:
+            memo_btn.clicked.connect(on_open_season_memo)
+        hdr.addWidget(memo_btn)
+
         self._route_btn = QPushButton("⇄ 主控 P1")
+        self._route_btn.setToolTip("切換實體手把主控權（P1 ↔ P2），同時自動反轉跟隨方向（熱鍵 F9）")
         self._route_btn.clicked.connect(on_toggle_active_player)
         hdr.addWidget(self._route_btn)
 
         self._survival_btn = QPushButton("🛡 保命 OFF")
         self._survival_btn.setEnabled(False)
+        self._survival_btn.setToolTip("一鍵開關智慧血量／護盾保命監控（啟動模擬後可用）")
         if on_toggle_survival is not None:
             self._survival_btn.clicked.connect(on_toggle_survival)
         else:
@@ -104,6 +115,7 @@ class DashboardPage(QWidget):
 
         stop_btn = QPushButton("⏹ 急停巨集")
         set_button_variant(stop_btn, "danger")
+        stop_btn.setToolTip("立即停止所有執行中的巨集與自動化動作（全域熱鍵 F12）")
         stop_btn.clicked.connect(on_stop_all)
         hdr.addWidget(stop_btn)
         root.addLayout(hdr)

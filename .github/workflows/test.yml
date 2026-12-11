@@ -31,4 +31,6 @@ jobs:
         run: python -m ruff check core automation ai vision ui tests main.py
 
       - name: Run pytest
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: python -m pytest tests/ -q

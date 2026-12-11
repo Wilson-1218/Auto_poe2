@@ -50,6 +50,18 @@ class PriceEntry:
     quantity: int = 0
 
 
+@dataclass(frozen=True)
+class CatalogItem:
+    """供 UI 黑白名單選單顯示的雙語物品目錄列。"""
+
+    name_zh: str
+    name_en: str
+    category: str
+    group: str          # "ritual" | "unique" | "currency"
+    price_divine: float
+    price_exalted: float
+
+
 def _http_get_text(url: str, *, timeout: float = 18.0) -> str:
     req = urllib.request.Request(
         url,
@@ -378,6 +390,50 @@ class Poe2PriceDatabase:
         if not clean:
             return ""
         return self._zh_to_en.get(clean, clean)
+
+    def _build_en_to_zh_map(self) -> dict[str, str]:
+        rev: dict[str, str] = {}
+        for zh, en in self._zh_to_en.items():
+            key = en.strip().lower()
+            if key and key not in rev:
+                rev[key] = zh
+        return rev
+
+    def translate_to_chinese(self, name: str) -> str:
+        """若為英文名稱則查反向字典回傳繁體中文名稱，找不到則原樣回傳。"""
+        clean = (name or "").strip()
+        if not clean:
+            return ""
+        rev = self._build_en_to_zh_map()
+        return rev.get(clean.lower(), clean)
+
+    def list_catalog_items(self) -> list[CatalogItem]:
+        """
+        輸出目前物價庫內所有物品（含繁中譯名、英文原名、大分類與即時估價），
+        依 Divine 市價由高到低排序，供祭祀黑白名單選單直接使用。
+        """
+        rev = self._build_en_to_zh_map()
+        out: list[CatalogItem] = []
+        for key, entry in self._prices.items():
+            cat_l = entry.category.lower()
+            if cat_l == "ritual":
+                group = "ritual"
+            elif cat_l in ("currency", "fragments"):
+                group = "currency"
+            else:
+                group = "unique"
+            out.append(
+                CatalogItem(
+                    name_zh=rev.get(key, ""),
+                    name_en=entry.name_en,
+                    category=entry.category,
+                    group=group,
+                    price_divine=entry.price_divine,
+                    price_exalted=entry.price_exalted,
+                )
+            )
+        out.sort(key=lambda it: (it.price_divine, it.name_en.lower()), reverse=True)
+        return out
 
     def lookup_name(self, name: str) -> Optional[PriceEntry]:
         """以中文或英文名稱查詢即時市價。"""

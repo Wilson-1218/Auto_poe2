@@ -30,7 +30,11 @@ class MainThreadDispatcher(QObject):
         self._invoke.connect(self._run, Qt.ConnectionType.QueuedConnection)
 
     def post(self, fn: Callable[[], None]) -> None:
-        self._invoke.emit(fn)
+        try:
+            self._invoke.emit(fn)
+        except RuntimeError:
+            # Qt 視窗關閉／物件已釋放後，背景執行緒的收尾通知直接忽略
+            pass
 
     @staticmethod
     def _run(fn: object) -> None:
@@ -86,6 +90,8 @@ def make_label(text: str, role: str | None = None) -> QLabel:
 
 
 def set_button_variant(btn: QPushButton, variant: str) -> None:
+    if btn.property("variant") == variant:
+        return
     btn.setProperty("variant", variant)
     repolish(btn)
 

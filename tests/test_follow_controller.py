@@ -206,3 +206,77 @@ def test_safe_behind_stance_positions_companion_behind_leader_heading() -> None:
     sx, sy = mgr.joystick_move.call_args[0][1:3]
     assert sx < -0.8
     assert sy < 0.0  # 同時略向螢幕下方微偏側邊（stick y 負值）
+
+
+def test_external_pause_zeroes_stick_and_never_kills_thread() -> None:
+    import time
+
+    mgr = MagicMock()
+    fc = FollowController(mgr)
+    fc.update_fps = 40.0
+    fc.stick_smoothing_sec = 0.0
+
+    # 預設不啟用失追自動停止（lost_timeout_sec == 0）
+    assert fc.lost_timeout_sec == 0.0
+
+    fake_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    fake_obs = _obs(p1_scr=(1100, 400), p2_scr=(750, 400))
+
+    class _StubVision:
+        def set_minimap_region(self, _r) -> None:
+            pass
+
+        def set_minimap_palette(self, _p) -> None:
+            pass
+
+        def attach(self) -> None:
+            pass
+
+        def detach(self) -> None:
+            pass
+
+        def get_latest(self):
+            return fake_frame, fake_obs
+
+    statuses: list[str] = []
+    fc.shared_vision = _StubVision()  # type: ignore[assignment]
+    fc.on_update = lambda st: statuses.append(st.status)
+    fc.start(controller=1)
+    try:
+        # 模擬高頻按住巨集（每 30ms 切一次暫停／恢復），跟隨執行緒絕不可意外中止
+        for _ in range(10):
+            fc.set_external_pause(True, reason="paused_macro")
+            assert fc.is_externally_paused is True
+            assert mgr.joystick_move.call_args[0][:3] == (1, 0.0, 0.0)
+            time.sleep(0.025)
+            fc.set_external_pause(False)
+            assert fc.is_externally_paused is False
+            time.sleep(0.03)
+        assert fc.is_running is True
+        assert "paused_macro" in statuses
+        assert "following_direct" in statuses
+    finally:
+        fc.stop(join=True)
+
+
+def test_coop_dodge_direction_vector_and_intuitive_body_units() -> None:
+    import math
+
+    from ui.app_window import compute_dodge_stick_vector
+    from ui.follow_page import format_screen_body_dist, format_wall_margin_body
+
+    # 1. 搖桿在死區內 → None（不強制覆寫副手朝向）
+    assert compute_dodge_stick_vector(0, 0) is None
+    assert compute_dodge_stick_vector(2000, -1500) is None
+
+    # 2. 主控往右上方 45° 推桿 → 回傳標準單位向量 (+0.707, +0.707)
+    vec = compute_dodge_stick_vector(20000, 20000)
+    assert vec is not None
+    assert abs(vec[0] - math.sqrt(0.5)) < 1e-3
+    assert abs(vec[1] - math.sqrt(0.5)) < 1e-3
+
+    # 3. 1080p 直觀身位與畫面比例格式化
+    assert format_screen_body_dist(130, with_tier=True) == "1.3 身位 (近距)"
+    assert format_screen_body_dist(450, with_screen_pct=True) == "4.5 身位 (42%屏)"
+    assert format_wall_margin_body(0) == "貼牆 (0)"
+    assert "標準" in format_wall_margin_body(8) and "身位" in format_wall_margin_body(8)

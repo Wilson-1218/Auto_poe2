@@ -382,6 +382,46 @@ class MKAutomationController:
             if ctrl:
                 self._send_key_vk(_VK_CONTROL, key_up=True)
 
+    def shift_click_sequence(
+        self,
+        orb_pos: tuple[int, int],
+        targets: list[tuple[int, int]],
+        *,
+        delay_sec: float = 0.085,
+        jitter_px: int = 2,
+    ) -> int:
+        """
+        右鍵拿起通貨後按住 Shift 依序左鍵連點所有目標格（大幅加速批次製作換界石）。
+        無論中途是否觸發急停或安全閥，finally 皆保證立即放開 Shift 鍵。
+        """
+        if not targets:
+            return 0
+        self.click(orb_pos[0], orb_pos[1], button="right", jitter_px=jitter_px)
+        self.sleep_jitter(max(0.06, delay_sec))
+
+        clicked = 0
+        self._send_key_vk(_VK_SHIFT, key_up=False)
+        try:
+            self.sleep_jitter(0.02)
+            for tx, ty in targets:
+                self.move_to(tx, ty, jitter_px=jitter_px)
+                self.sleep_jitter(0.022)
+                self.check_safety()
+                if sys.platform == "win32":
+                    INPUT, MOUSEINPUT, _ = _make_win_input_structs()
+                    _send_win_inputs(
+                        [INPUT(type=_INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, _MOUSEEVENTF_LEFTDOWN, 0, 0))]
+                    )
+                    self.sleep_jitter(0.02)
+                    _send_win_inputs(
+                        [INPUT(type=_INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, _MOUSEEVENTF_LEFTUP, 0, 0))]
+                    )
+                clicked += 1
+                self.sleep_jitter(delay_sec)
+        finally:
+            self._send_key_vk(_VK_SHIFT, key_up=True)
+        return clicked
+
     def copy_item_at(
         self,
         x: int,

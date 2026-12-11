@@ -391,6 +391,12 @@ QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {
     border-color: #D8A956;
 }
 
+QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background-color: #0E1117;
+    color: #556075;
+    border-color: #1F2530;
+}
+
 QComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: top right;
@@ -500,6 +506,10 @@ QCheckBox {
     font-size: 13px;
 }
 
+QCheckBox:disabled {
+    color: #556075;
+}
+
 QCheckBox::indicator {
     width: 16px;
     height: 16px;
@@ -508,9 +518,24 @@ QCheckBox::indicator {
     background: #11141B;
 }
 
+QCheckBox::indicator:hover {
+    border-color: #D8A956;
+}
+
 QCheckBox::indicator:checked {
     background: #D8A956;
     border-color: #E5BC72;
+    image: url(__CHECK_DARK__);
+}
+
+QCheckBox::indicator:disabled {
+    background: #0D1016;
+    border-color: #252B37;
+}
+
+QCheckBox::indicator:checked:disabled {
+    background: #4A3E2A;
+    border-color: #5C4E35;
     image: url(__CHECK_DARK__);
 }
 
@@ -576,6 +601,24 @@ QTableWidget, QTableView {
 QTableWidget::item {
     padding: 5px 8px;
     border: none;
+}
+
+QTableWidget::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #495670;
+    background: #11141B;
+}
+
+QTableWidget::indicator:hover {
+    border-color: #D8A956;
+}
+
+QTableWidget::indicator:checked {
+    background: #D8A956;
+    border-color: #E5BC72;
+    image: url(__CHECK_DARK__);
 }
 
 QHeaderView::section {

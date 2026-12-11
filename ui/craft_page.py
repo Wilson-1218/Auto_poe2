@@ -42,7 +42,9 @@ from core.hotkey_manager import HotkeyManager
 from core.hotkey_spec import format_hotkey_display, normalize_hotkey_spec
 from core.hotkey_validator import find_hotkey_conflicts
 from core.item_parser import ModCondition
+from core.poe2_mod_db import Poe2ModDatabase
 from core.profile_manager import ProfileManager
+from ui.mod_picker_dialog import ModPickerDialog
 from ui.qt_utils import (
     MainThreadDispatcher,
     make_card,
@@ -81,6 +83,8 @@ class CraftPage(QWidget):
         self._bot_thread: Optional[threading.Thread] = None
         self._loading: bool = False
         self._cond_rows: list[tuple[QWidget, QLineEdit, QDoubleSpinBox, QComboBox, QSpinBox]] = []
+        self._mod_db = Poe2ModDatabase()
+        self._mod_db.load_cache()
 
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setSingleShot(True)
@@ -214,6 +218,12 @@ class CraftPage(QWidget):
         self._wf_combo = QComboBox()
         for k, lbl in CRAFT_WORKFLOW_LABELS.items():
             self._wf_combo.addItem(lbl, k)
+        self._wf_combo.setToolTip(
+            "選擇點裝策略：\n"
+            "• 混沌洗詞：對稀有裝重複點混沌石\n"
+            "• 白→藍→黃：依序自動上蛻變→增幅→富豪→崇高\n"
+            "• 單一通貨重複點：反覆點選下方指定的主力通貨"
+        )
         self._wf_combo.currentIndexChanged.connect(self._on_workflow_changed)
         wf_row.addWidget(self._wf_combo, 1)
         ml.addLayout(wf_row)
@@ -233,6 +243,7 @@ class CraftPage(QWidget):
         self._max_spin.setValue(10)
         self._max_spin.setSuffix(" 顆")
         self._max_spin.setMaximumWidth(92)
+        self._max_spin.setToolTip("防燒光保護：達到此消耗顆數仍未命中條件即強制停手")
         self._max_spin.valueChanged.connect(lambda _: self._save_settings())
         orb_row.addWidget(self._max_spin)
         ml.addLayout(orb_row)
@@ -241,11 +252,13 @@ class CraftPage(QWidget):
             "安全試讀模式（Dry-Run：只讀取中央格詞綴並測試條件，絕不點通貨）"
         )
         self._dry_run_cb.setChecked(True)
+        self._dry_run_cb.setToolTip("開工前強烈建議先試讀一次，確認中央格座標與詞綴條件判定正常")
         self._dry_run_cb.toggled.connect(lambda _: self._save_settings())
         ml.addWidget(self._dry_run_cb)
 
-        self._chaos_full_cb = QCheckBox("白→藍→黃滿 6 詞未命中時，自動轉點混沌石續洗")
+        self._chaos_full_cb = QCheckBox("白→藍→黃滿 6 詞未命中時，自動轉點混沌石續洗（僅「白→藍→黃」流程生效）")
         self._chaos_full_cb.setChecked(False)
+        self._chaos_full_cb.setToolTip("未勾選時，升到滿 6 詞稀有裝即安全停手；勾選後會自動改點混沌石繼續洗詞")
         self._chaos_full_cb.toggled.connect(lambda _: self._save_settings())
         ml.addWidget(self._chaos_full_cb)
         ml.addStretch()
@@ -258,10 +271,16 @@ class CraftPage(QWidget):
         cl.setSpacing(8)
 
         chdr = QHBoxLayout()
+        chdr.setSpacing(6)
         chdr.addWidget(make_label("🎯 目標停手詞綴條件（命中即停）", "h2"))
         chdr.addStretch()
-        add_cond = QPushButton("+ 新增條件")
-        set_button_variant(add_cond, "gold")
+        pick_cond = QPushButton("📚 從詞綴庫選取…")
+        set_button_variant(pick_cond, "gold")
+        pick_cond.setToolTip("從 GGG 官方繁中詞綴庫多關鍵字搜尋勾選（# 會自動精準比對任意數值，免手打）")
+        pick_cond.clicked.connect(self._open_target_mod_picker)
+        chdr.addWidget(pick_cond)
+        add_cond = QPushButton("+ 手動新增")
+        set_button_variant(add_cond, "ghost")
         add_cond.clicked.connect(lambda: self._add_condition_row("", 0.0, "", 0, save=True))
         chdr.addWidget(add_cond)
         cl.addLayout(chdr)
@@ -292,9 +311,13 @@ class CraftPage(QWidget):
         forbid_row.setSpacing(6)
         forbid_row.addWidget(make_label("排除詞綴：", "muted"))
         self._forbid_edit = QLineEdit()
-        self._forbid_edit.setPlaceholderText("逗號分隔，若出現這些詞綴則不算達標")
+        self._forbid_edit.setPlaceholderText("逗號分隔，可點右側「選詞」從官方詞綴庫勾選")
         self._forbid_edit.editingFinished.connect(self._save_settings)
         forbid_row.addWidget(self._forbid_edit, 1)
+        forbid_pick = QPushButton("📚 選詞")
+        set_button_variant(forbid_pick, "ghost")
+        forbid_pick.clicked.connect(self._open_forbid_mod_picker)
+        forbid_row.addWidget(forbid_pick)
         cl.addLayout(forbid_row)
         cl.addStretch()
         top_grid.addWidget(cond_card, 0, 1)
@@ -358,7 +381,9 @@ class CraftPage(QWidget):
         rl.setSpacing(6)
 
         pat_e = QLineEdit(pattern)
-        pat_e.setPlaceholderText("詞綴關鍵字（例：%精魂、技能寶石等級）")
+        pat_e.setPlaceholderText("詞綴關鍵字或官方模板（例：增加#%精魂）")
+        pat_e.setToolTip(pattern)
+        pat_e.textChanged.connect(lambda t, e=pat_e: e.setToolTip(t))
         pat_e.editingFinished.connect(self._save_settings)
         rl.addWidget(pat_e, 1)
 
@@ -420,6 +445,66 @@ class CraftPage(QWidget):
             w.setParent(None)
             w.deleteLater()
         self._cond_rows.clear()
+
+    def _open_target_mod_picker(self) -> None:
+        existing_meta: dict[str, tuple[float, str, int]] = {}
+        current_patterns: list[str] = []
+        for _, pat_e, val_sp, kind_cb, tier_sp in self._cond_rows:
+            p = pat_e.text().strip()
+            if p:
+                current_patterns.append(p)
+                existing_meta[p] = (
+                    float(val_sp.value()),
+                    str(kind_cb.currentData() or ""),
+                    int(tier_sp.value()),
+                )
+
+        dlg = ModPickerDialog(
+            mod_db=self._mod_db,
+            selected_mods=current_patterns,
+            dispatcher=self._dispatcher,
+            title="🎯 選取目標停手詞綴（最多 6 條）",
+            subtitle="從 POE2 官方繁中詞綴庫勾選目標詞綴（# 自動匹配數值），套用後可直接設定 ≥ 數值或階層",
+            default_group="explicit",
+            waystone_only=False,
+            max_select=6,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+
+        chosen = dlg.selected_mods()[:6]
+        self._loading = True
+        try:
+            self._clear_condition_rows()
+            for pat in chosen:
+                mv, knd, mt = existing_meta.get(pat, (0.0, "", 0))
+                self._add_condition_row(pat, mv, knd, mt)
+        finally:
+            self._loading = False
+        self._save_settings()
+
+    def _open_forbid_mod_picker(self) -> None:
+        current = [
+            t.strip()
+            for t in self._forbid_edit.text().replace("，", ",").split(",")
+            if t.strip()
+        ]
+        dlg = ModPickerDialog(
+            mod_db=self._mod_db,
+            selected_mods=current,
+            dispatcher=self._dispatcher,
+            title="🚫 選取排除詞綴（出現即不算達標）",
+            subtitle="勾選不希望出現的詞綴，套用後裝備若含任一條將不會停手",
+            default_group="explicit",
+            waystone_only=False,
+            accent_danger=True,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        self._forbid_edit.setText(", ".join(dlg.selected_mods()))
+        self._save_settings()
 
     # ── 設定讀寫與快捷鍵 ──────────────────────────────────────────────
 
@@ -497,8 +582,6 @@ class CraftPage(QWidget):
         )
 
     def _on_workflow_changed(self) -> None:
-        wf = str(self._wf_combo.currentData() or "chaos_spam")
-        self._chaos_full_cb.setEnabled(wf == "magic_to_rare")
         self._save_settings()
 
     def _on_logic_changed(self) -> None:

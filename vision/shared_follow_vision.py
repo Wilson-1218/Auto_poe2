@@ -15,13 +15,13 @@ import threading
 import time
 from typing import Optional
 
-import mss
 import numpy as np
 
 from core.display_utils import (
     normalize_frame_to_1080p_height,
     resolve_capture_rect,
 )
+from core.screen_capture import FastScreenCapture, grab_rect_bgr_fast
 from vision.follow_types import (
     DEFAULT_MINIMAP_REGION,
     FollowObservation,
@@ -43,10 +43,7 @@ def capture_screen_once(
         if region is not None
         else resolve_capture_rect(capture_target, game_keyword=game_window_keyword)
     )
-    with mss.mss() as sct:
-        raw = sct.grab(reg)
-        arr = np.array(raw)
-        return np.ascontiguousarray(arr[:, :, :3])
+    return grab_rect_bgr_fast(reg)
 
 
 class SharedFollowVision:
@@ -106,6 +103,8 @@ class SharedFollowVision:
         self._latest_obs: Optional[FollowObservation] = None
         self._latest_gen: int = 0
         self._last_error: Optional[str] = None
+        self._paused: bool = False
+        self._backend_name: str = "mss-simd"
 
     def set_capture_target(
         self,
@@ -136,6 +135,16 @@ class SharedFollowVision:
         with self._lock:
             self._fps = max(1.0, float(fps))
 
+    def set_paused(self, paused: bool) -> None:
+        """非遊戲前景時暫停背景截圖與 OpenCV 分析以節省 CPU。"""
+        with self._lock:
+            self._paused = bool(paused)
+
+    @property
+    def backend_name(self) -> str:
+        with self._lock:
+            return self._backend_name
+
     def reload_templates(self) -> None:
         with self._vision_lock:
             self._vision.reload_templates()
@@ -144,6 +153,7 @@ class SharedFollowVision:
         need_start = False
         with self._lock:
             self._refs += 1
+            self._paused = False
             if self._thread is None or not self._thread.is_alive():
                 self._stop_evt.clear()
                 self._ready.clear()
@@ -188,21 +198,28 @@ class SharedFollowVision:
             return self._latest_frame, self._latest_obs
 
     def _loop(self) -> None:
-        sct = None
+        cap: Optional[FastScreenCapture] = None
         try:
-            sct = mss.mss()
+            cap = FastScreenCapture(prefer_dxgi=False)
             while not self._stop_evt.is_set():
                 t0 = time.perf_counter()
                 now_mono = time.monotonic()
                 with self._lock:
-                    need_refresh = (
-                        self._explicit_screen_region is None
-                        and (now_mono - self._last_rect_resolve_at) >= 2.0
-                    )
-                    tgt = self._capture_target
-                    kw = self._game_window_keyword
-                    fps = self._fps
-                    ds = self._downsample
+                    if self._paused:
+                        paused_now = True
+                    else:
+                        paused_now = False
+                        need_refresh = (
+                            self._explicit_screen_region is None
+                            and (now_mono - self._last_rect_resolve_at) >= 2.0
+                        )
+                        tgt = self._capture_target
+                        kw = self._game_window_keyword
+                        fps = self._fps
+                        ds = self._downsample
+                if paused_now:
+                    self._stop_evt.wait(0.12)
+                    continue
                 if need_refresh:
                     new_rect = resolve_capture_rect(tgt, game_keyword=kw)
                     with self._lock:
@@ -211,8 +228,7 @@ class SharedFollowVision:
                 with self._lock:
                     scr_reg = dict(self._screen_region)
                 try:
-                    raw = sct.grab(scr_reg)
-                    raw_bgr = np.ascontiguousarray(np.array(raw)[:, :, :3])
+                    raw_bgr = cap.grab(scr_reg)
                     frame, _ = normalize_frame_to_1080p_height(raw_bgr)
                     with self._vision_lock:
                         obs = self._vision.analyze(frame, path_wall_downsample=ds)
@@ -221,6 +237,7 @@ class SharedFollowVision:
                         self._latest_obs = obs
                         self._latest_gen += 1
                         self._last_error = None
+                        self._backend_name = cap.backend_name
                     self._ready.set()
                 except Exception as exc:
                     logger.warning("SharedFollowVision 擷取/分析失敗：%s", exc)
@@ -231,8 +248,8 @@ class SharedFollowVision:
                 if sleep_t > 0:
                     self._stop_evt.wait(sleep_t)
         finally:
-            if sct is not None:
+            if cap is not None:
                 try:
-                    sct.close()
+                    cap.close()
                 except Exception:
                     pass

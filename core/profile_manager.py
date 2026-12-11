@@ -388,7 +388,7 @@ class ProfileManager:
         "invert_y": False,
         "wall_margin_px": 8,                   # A* 軟牆距緩衝（小地圖像素）
         "lookahead_px": 18,                    # A* 路徑前瞻距離（小地圖像素）
-        "lost_timeout_sec": 30,                # 雙源皆失追逾時停止（秒）；0=關閉
+        "lost_timeout_sec": 0,                 # 雙源皆失追逾時停止（秒）；0=關閉（推薦，失明待命不自停）
         "coast_stick_sec": 0.8,                # 短暫雙源失明維持方向（秒）；0=關閉
         "stuck_recovery_enabled": True,        # 卡牆自動側移脫困
         "stuck_timeout_sec": 1.2,              # 推桿無位移觸發脫困秒數
@@ -506,6 +506,8 @@ class ProfileManager:
         "include_omens_currency": True,
         "include_uniques": True,
         "use_custom_rules": False,
+        "whitelist_items": [],
+        "blacklist_items": [],
         "whitelist_text": "",
         "blacklist_text": "",
         "auto_refresh_prices": True,
@@ -514,7 +516,7 @@ class ProfileManager:
     def get_ritual_settings(self) -> dict:
         saved = self.data.setdefault("ritual_settings", {})
         for k, v in self._RITUAL_DEFAULTS.items():
-            saved.setdefault(k, v)
+            saved.setdefault(k, _deep_copy(v) if isinstance(v, (dict, list)) else v)
         return saved
 
     def set_ritual_settings(self, settings: dict, *, persist: bool = True) -> None:
@@ -554,27 +556,120 @@ class ProfileManager:
 
     _WAYSTONE_DEFAULTS: dict = {
         "waystone_hotkey": "",
-        "mode": "scan_only",
+        "mode": "pipeline_simple",
         "source_grid": "inventory_12x5",
         "extract_category": "danger",
         "min_tier": 15,
         "min_pack_size_pct": 20,
         "min_rarity_pct": 0,
         "min_drop_pct": 80,
-        "danger_mods_text": "點燃地面, 更少冷卻時間恢復率, 玩家獲得的藥劑充能, 無法回復, 元素要害, 時間鎖鏈",
+        "danger_mods_text": "點燃地面, 玩家有#%更少冷卻時間恢復率, 減少#%玩家獲得的藥劑充能, 無法回復, 元素要害, 時間鎖鏈",
         "craft_exalt_to_6": False,
         "craft_vaal_safe": False,
         "max_orbs": 30,
+        # 全自動 5 階段流水線參數
+        "batch_count": 30,
+        "source_tier": 15,
+        "pipeline_vaal": True,
+        "pipeline_auto_sort": True,
+        "selected_omens": ["chaotic_rarity"],
+        "exalted_orb_key": "exalted_1",
+        "chaos_orb_key": "chaos_1",
+        "stash_tabs_1080": {
+            "currency": [760, 102],
+            "waystone_map": [760, 290],
+            "ritual": [760, 412],
+            "waystone_folder": [760, 582],
+        },
+        "active_scoring_profile": "預設均衡刷圖",
+        "scoring_profiles": [],
     }
 
     def get_waystone_settings(self) -> dict:
         saved = self.data.setdefault("waystone_settings", {})
         for k, v in self._WAYSTONE_DEFAULTS.items():
-            saved.setdefault(k, v)
+            saved.setdefault(k, _deep_copy(v) if isinstance(v, (dict, list)) else v)
         return saved
 
     def set_waystone_settings(self, settings: dict, *, persist: bool = True) -> None:
         self.data["waystone_settings"] = settings
+        if persist:
+            self.save()
+
+    # ── 新賽季更新備忘（可自由編輯清單＋記事本）────────────────────────────
+
+    _SEASON_MEMO_DEFAULTS: dict = {
+        "checklist": [
+            {
+                "done": False,
+                "text": "更新官方繁中詞綴庫（半自動做裝 / 換界石 → 從詞綴庫選取 → 🔄 更新官方詞綴庫）",
+                "page": "craft",
+            },
+            {
+                "done": False,
+                "text": "切換新賽季 League 並同步 poe2scout 線上物價與繁中譯名庫",
+                "page": "ritual",
+            },
+            {
+                "done": False,
+                "text": "重整祭祀黑白名單（依新季行情重新勾選高價預兆與傳奇裝備）",
+                "page": "ritual",
+            },
+            {
+                "done": False,
+                "text": "檢查倉庫頁面順序並校準點位（地圖倉／通貨倉／祭祀倉／WayStones，確認右側清單已釘選 🔒）",
+                "page": "waystone",
+            },
+            {
+                "done": False,
+                "text": "核對新季通貨倉與祭祀倉槽位有無改版移位（必要時更新 core/grid_layout.py 座標）",
+                "page": "waystone",
+            },
+            {
+                "done": False,
+                "text": "調整換界石評分權重、危險詞與 WayStones 子頁 1～6 分數門檻（依新季輿圖 Meta）",
+                "page": "waystone",
+            },
+            {
+                "done": False,
+                "text": "更新半自動做裝目標詞綴、階級與防燒光通貨上限（依新季流派基底）",
+                "page": "craft",
+            },
+            {
+                "done": False,
+                "text": "確認自動跟隨小地圖色彩／擷取區域（若安裝新季補丁或更換解析度需重新校準）",
+                "page": "follow",
+            },
+            {
+                "done": False,
+                "text": "匯出備份上一季設定檔（JSON），並於左側上方建立新季流派配置",
+                "page": "settings",
+            },
+            {
+                "done": False,
+                "text": "首次開季執行祭祀／做裝／換界石前，先開 Dry-Run 安全試跑確認座標無誤",
+                "page": "ritual",
+            },
+        ],
+        "notes": (
+            "【新賽季自由記事】\n"
+            "- 新季聯賽名稱：\n"
+            "- 本季重點預兆／傳奇：\n"
+            "- 本季換界石刷圖策略與分頁規劃：\n"
+            "- 其他備註："
+        ),
+    }
+
+    def get_season_memo(self) -> dict:
+        saved = self.data.setdefault("season_memo", _deep_copy(self._SEASON_MEMO_DEFAULTS))
+        if not isinstance(saved.get("checklist"), list):
+            saved["checklist"] = _deep_copy(self._SEASON_MEMO_DEFAULTS["checklist"])
+        if not isinstance(saved.get("notes"), str):
+            saved["notes"] = str(self._SEASON_MEMO_DEFAULTS["notes"])
+        return saved
+
+    def set_season_memo(self, memo: dict, *, persist: bool = True) -> None:
+        self.data["season_memo"] = memo
         if persist:
             self.save()
 

@@ -20,11 +20,11 @@ from typing import Callable, Optional
 
 import cv2
 import mss
-import numpy as np
 
 from core.constants import BUTTON_NAME_TO_CONST, TRIGGER_BUTTON_NAMES
 from core.display_utils import compute_globe_capture_regions, resolve_capture_rect
 from core.gamepad_manager import GamepadManager
+from core.screen_capture import mss_raw_to_bgr
 from vision.shared_follow_vision import SharedFollowVision
 from vision.vital_globe_detector import (
     P1_GLOBE_REGION,
@@ -296,8 +296,8 @@ class SurvivalMonitor:
             self._last_rect_resolve_at = now_mono
 
         p1_reg, p2_reg = compute_globe_capture_regions(self._cached_screen_rect)
-        raw1 = np.ascontiguousarray(np.array(sct.grab(p1_reg))[:, :, :3])
-        raw2 = np.ascontiguousarray(np.array(sct.grab(p2_reg))[:, :, :3])
+        raw1 = mss_raw_to_bgr(sct.grab(p1_reg))
+        raw2 = mss_raw_to_bgr(sct.grab(p2_reg))
         ref_w, ref_h = P1_GLOBE_REGION["width"], P1_GLOBE_REGION["height"]
         if raw1.shape[1] != ref_w or raw1.shape[0] != ref_h:
             interp = cv2.INTER_AREA if raw1.shape[0] > ref_h else cv2.INTER_LINEAR

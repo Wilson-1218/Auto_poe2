@@ -13,7 +13,6 @@ vision/vital_globe_detector.py
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import cv2
@@ -31,6 +30,12 @@ GLOBE_Y_BOT = 1047
 # 局部擷取盒（未啟動跟隨時，僅需擷取左右各 260×260 區域，極省 CPU）
 P1_GLOBE_REGION: dict[str, int] = {"left": 0, "top": 820, "width": 260, "height": 260}
 P2_GLOBE_REGION: dict[str, int] = {"left": 1660, "top": 820, "width": 260, "height": 260}
+
+# 預計算外圈護盾弧線 43 個角度 × 3 條半徑（共 129 點）的單位圓偏移量（單次向量化 cvtColor 加速 ~20×）
+_ES_ARC_ANGLES_RAD = np.deg2rad(np.arange(178, 92, -2, dtype=np.float32))
+_ES_ARC_RADII = np.array([104.0, 107.0, 110.0], dtype=np.float32)
+_ES_ARC_DX = np.outer(np.cos(_ES_ARC_ANGLES_RAD), _ES_ARC_RADII)  # shape (43, 3)
+_ES_ARC_DY = np.outer(np.sin(_ES_ARC_ANGLES_RAD), _ES_ARC_RADII)  # shape (43, 3)
 
 
 @dataclass(frozen=True)
@@ -119,32 +124,22 @@ def analyze_globe_in_frame(
     mana_rows = np.mean((rH >= 95) & (rH <= 134) & (rS >= 65) & (rV >= 40), axis=1) >= 0.30
     mana_pct = float(np.mean(mana_rows)) * 100.0
 
-    # 4. 外圈左下護盾青藍弧線（180° → 92°，半徑 ~104..110px）
-    es_arc_hits: list[bool] = []
-    radii = (104.0 * sx, 107.0 * sx, 110.0 * sx)
-    for deg in range(178, 92, -2):
-        rad = math.radians(deg)
-        cos_a = math.cos(rad)
-        sin_a = math.sin(rad)
-        samples = []
-        for rr in radii:
-            px = int(round(cx + rr * cos_a))
-            py = int(round(cy + rr * sin_a))
-            if 0 <= py < h and 0 <= px < w:
-                samples.append(frame_bgr[py, px])
-        if samples:
-            phsv = cv2.cvtColor(
-                np.array(samples, dtype=np.uint8).reshape(-1, 1, 3),
-                cv2.COLOR_BGR2HSV,
-            ).reshape(-1, 3)
-            hit = any(
-                80 <= int(hv) <= 122 and int(sv) >= 55 and int(vv) >= 80
-                for hv, sv, vv in phsv
-            )
-            es_arc_hits.append(hit)
-    es_arc_pct = (
-        (sum(es_arc_hits) / len(es_arc_hits) * 100.0) if es_arc_hits else 0.0
-    )
+    # 4. 外圈左下護盾青藍弧線（180° → 92°，單次 NumPy 向量化索引 + 1 次 cvtColor）
+    px_mat = np.rint(cx + _ES_ARC_DX * sx).astype(np.int32)
+    py_mat = np.rint(cy + _ES_ARC_DY * sx).astype(np.int32)
+    valid = (px_mat >= 0) & (px_mat < w) & (py_mat >= 0) & (py_mat < h)
+    angle_has_valid = np.any(valid, axis=1)
+    valid_angles = int(np.count_nonzero(angle_has_valid))
+    if valid_angles > 0:
+        px_clamped = np.clip(px_mat, 0, w - 1)
+        py_clamped = np.clip(py_mat, 0, h - 1)
+        bgr_samples = frame_bgr[py_clamped, px_clamped]  # shape (43, 3, 3)
+        hsv_samples = cv2.cvtColor(bgr_samples, cv2.COLOR_BGR2HSV)
+        eH, eS, eV = hsv_samples[:, :, 0], hsv_samples[:, :, 1], hsv_samples[:, :, 2]
+        hit_mat = valid & (eH >= 80) & (eH <= 122) & (eS >= 55) & (eV >= 80)
+        es_arc_pct = float(np.count_nonzero(np.any(hit_mat, axis=1))) / valid_angles * 100.0
+    else:
+        es_arc_pct = 0.0
 
     # 若左半圓呈青色護盾（CI 流派）則以左半圓作為護盾比例，否則使用外圈弧線
     is_ci_globe = ci_es_pct >= 5.0 and life_pct < 12.0

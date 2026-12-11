@@ -65,6 +65,20 @@ TRIGGER_MODE_LABELS: dict[str, str] = {
 
 VALID_TRIGGER_STYLES: tuple[str, ...] = ("press", "hold")
 
+VALID_FOLLOW_POLICIES: tuple[str, ...] = ("auto_yield", "coexist", "always_yield")
+
+FOLLOW_POLICY_LABELS: dict[str, str] = {
+    "auto_yield": "⚡ 智慧協同（純按鍵邊走邊放，含搖桿才零延遲暫停）",
+    "coexist": "🟢 邊走邊放（絕不暫停自動跟隨）",
+    "always_yield": "⏸ 執行期間零延遲暫停左搖桿（不砍執行緒）",
+}
+
+FOLLOW_POLICY_SHORT: dict[str, str] = {
+    "auto_yield": "⚡ 智慧協同",
+    "coexist": "🟢 邊走邊放",
+    "always_yield": "⏸ 暫停跟隨",
+}
+
 ACTIVE_TRIGGER_CHOICES: list[tuple[list[str], str, str]] = [
     (["RT"], "hold", "按住 RT 時"),
     (["RT"], "press", "按下 RT"),
@@ -142,7 +156,20 @@ class MacroScript:
     interval_sec: float = 0.0           # interval / on_active_input 的冷卻秒數
     trigger_buttons: list[str] = field(default_factory=lambda: ["RT"])
     trigger_style: str = "press"        # press（按下邊緣）| hold（按住期間冷卻一好即觸發）
+    follow_policy: str = "auto_yield"   # auto_yield | coexist | always_yield
     actions: list[MacroAction] = field(default_factory=list)
+
+    def has_joystick_action(self) -> bool:
+        return any(a.type == "joystick" for a in self.actions)
+
+    def should_yield_follow(self) -> bool:
+        """回傳此腳本執行時是否需要短暫禮讓自動跟隨左搖桿（絕不停止跟隨執行緒）。"""
+        pol = (self.follow_policy or "auto_yield").strip().lower()
+        if pol == "coexist":
+            return False
+        if pol == "always_yield":
+            return True
+        return self.has_joystick_action()
 
 
 @dataclass(frozen=True)
@@ -261,6 +288,11 @@ class MacroEngine:
     def script_path(self) -> str:
         return self._script_path
 
+    def should_yield_follow(self) -> bool:
+        if self._script is None:
+            return False
+        return self._script.should_yield_follow()
+
     @property
     def current_action_index(self) -> int:
         return self._current_action_index
@@ -339,6 +371,9 @@ class MacroEngine:
         raw_style = str(data.get("trigger_style") or "press").strip().lower()
         trig_style = raw_style if raw_style in VALID_TRIGGER_STYLES else "press"
 
+        raw_pol = str(data.get("follow_policy") or "auto_yield").strip().lower()
+        follow_pol = raw_pol if raw_pol in VALID_FOLLOW_POLICIES else "auto_yield"
+
         return MacroScript(
             name=str(data.get("name", "未命名腳本")),
             controller=controller_int,
@@ -348,6 +383,7 @@ class MacroEngine:
             interval_sec=interval_sec,
             trigger_buttons=trig_btns,
             trigger_style=trig_style,
+            follow_policy=follow_pol,
             actions=actions,
         )
 

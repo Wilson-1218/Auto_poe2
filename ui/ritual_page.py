@@ -58,6 +58,7 @@ from ui.qt_utils import (
     make_label,
     set_button_variant,
 )
+from ui.ritual_list_dialog import RitualListPickerDialog
 
 _EXEC_BADGE: dict[str, tuple[str, str]] = {
     "bought": ("💎 已直買", "#4ADE80"),
@@ -102,6 +103,8 @@ class RitualPage(QWidget):
         self._bot_thread: Optional[threading.Thread] = None
         self._syncing: bool = False
         self._loading: bool = False
+        self._whitelist_items: list[str] = []
+        self._blacklist_items: list[str] = []
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setSingleShot(True)
         self._countdown_timer.timeout.connect(self._launch_bot_thread)
@@ -231,6 +234,10 @@ class RitualPage(QWidget):
 
         self._sync_btn = QPushButton("🔄 更新線上物價")
         set_button_variant(self._sync_btn, "gold")
+        self._sync_btn.setToolTip(
+            "從 poe2scout 與官方繁中譯名表同步最新預兆／傳奇／通貨市價\n"
+            "注意：新賽季開服後記得先切換上方聯賽再按此更新"
+        )
         self._sync_btn.clicked.connect(self._start_price_sync)
         lg_row.addWidget(self._sync_btn)
         dl.addLayout(lg_row)
@@ -300,6 +307,7 @@ class RitualPage(QWidget):
         self._min_ex_spin.setSuffix(" Ex")
         self._min_ex_spin.setValue(30.0)
         self._min_ex_spin.setMaximumWidth(122)
+        self._min_ex_spin.setToolTip("只選取市價高於等於此 Exalted 數值的物品（白名單不受此限制）")
         self._min_ex_spin.valueChanged.connect(self._on_threshold_changed)
         th_row.addWidget(self._min_ex_spin)
         self._min_div_hint = make_label("（≈ 0.09 Div）", "mono")
@@ -322,6 +330,7 @@ class RitualPage(QWidget):
             "安全試跑模式（Dry-Run：只掃描查價與預覽建議，不點擊買／延後／刷新）"
         )
         self._dry_run_cb.setChecked(True)
+        self._dry_run_cb.setToolTip("首次使用或改版後建議先勾選，只掃描報價不花任何貢禮")
         self._dry_run_cb.toggled.connect(lambda _: self._on_ui_changed())
         cl.addWidget(self._dry_run_cb)
 
@@ -329,6 +338,9 @@ class RitualPage(QWidget):
             "優先延後（點右上→選貨→點下方「暫緩道具」），最後一頁再 Ctrl+左鍵高價直買"
         )
         self._defer_first_cb.setChecked(True)
+        self._defer_first_cb.setToolTip(
+            "非最後一頁優先延後以節省貢禮刷更多頁；若某高價物因延後次數上限無法再延後，會自動在刷新前搶先 Ctrl+左鍵直買"
+        )
         self._defer_first_cb.toggled.connect(lambda _: self._on_ui_changed())
         cl.addWidget(self._defer_first_cb)
 
@@ -336,6 +348,7 @@ class RitualPage(QWidget):
             "全部完成後自動點下方「向王上貢」把剩餘貢禮花完"
         )
         self._tribute_king_cb.setChecked(True)
+        self._tribute_king_cb.setToolTip("在最後一頁買完所有目標貨品後，點下方按鈕將剩餘零頭貢禮獻給血王")
         self._tribute_king_cb.toggled.connect(lambda _: self._on_ui_changed())
         cl.addWidget(self._tribute_king_cb)
 
@@ -360,17 +373,22 @@ class RitualPage(QWidget):
         cl.addLayout(cat_row)
 
         wl_row = QHBoxLayout()
-        wl_row.setSpacing(6)
-        wl_row.addWidget(make_label("白名單(必選)：", "muted"))
-        self._whitelist_edit = QLineEdit()
-        self._whitelist_edit.setPlaceholderText("逗號分隔，例：獵首, 抹除之兆, Audience")
-        self._whitelist_edit.editingFinished.connect(self._on_ui_changed)
-        wl_row.addWidget(self._whitelist_edit, 1)
-        wl_row.addWidget(make_label("黑名單：", "muted"))
-        self._blacklist_edit = QLineEdit()
-        self._blacklist_edit.setPlaceholderText("逗號分隔，必略過名稱")
-        self._blacklist_edit.editingFinished.connect(self._on_ui_changed)
-        wl_row.addWidget(self._blacklist_edit, 1)
+        wl_row.setSpacing(8)
+        self._wl_btn = QPushButton("✨ 選取白名單 (0)")
+        set_button_variant(self._wl_btn, "ghost")
+        self._wl_btn.setToolTip("從線上 API 預兆／傳奇清單勾選必拿物品（無視最低價值門檻）")
+        self._wl_btn.clicked.connect(lambda: self._open_list_picker("whitelist"))
+        wl_row.addWidget(self._wl_btn)
+
+        self._bl_btn = QPushButton("🚫 選取黑名單 (0)")
+        set_button_variant(self._bl_btn, "ghost")
+        self._bl_btn.setToolTip("從線上 API 清單勾選最高優先略過的物品（即使估價達標也不買不延後）")
+        self._bl_btn.clicked.connect(lambda: self._open_list_picker("blacklist"))
+        wl_row.addWidget(self._bl_btn)
+
+        self._lists_preview_lbl = make_label("未設定黑白名單覆寫（可從 API 預兆／傳奇清單勾選）", "muted")
+        self._lists_preview_lbl.setWordWrap(True)
+        wl_row.addWidget(self._lists_preview_lbl, 1)
         cl.addLayout(wl_row)
 
         safe_hint = make_label(
@@ -443,8 +461,25 @@ class RitualPage(QWidget):
             self._omen_cb.setChecked(bool(cfg.get("include_omens_currency", True)))
             self._unique_cb.setChecked(bool(cfg.get("include_uniques", True)))
             self._rules_cb.setChecked(bool(cfg.get("use_custom_rules", False)))
-            self._whitelist_edit.setText(str(cfg.get("whitelist_text", "")))
-            self._blacklist_edit.setText(str(cfg.get("blacklist_text", "")))
+            wl_raw = cfg.get("whitelist_items")
+            if isinstance(wl_raw, list) and wl_raw:
+                self._whitelist_items = [str(x).strip() for x in wl_raw if str(x).strip()]
+            else:
+                self._whitelist_items = [
+                    t.strip()
+                    for t in str(cfg.get("whitelist_text", "")).replace("，", ",").split(",")
+                    if t.strip()
+                ]
+            bl_raw = cfg.get("blacklist_items")
+            if isinstance(bl_raw, list) and bl_raw:
+                self._blacklist_items = [str(x).strip() for x in bl_raw if str(x).strip()]
+            else:
+                self._blacklist_items = [
+                    t.strip()
+                    for t in str(cfg.get("blacklist_text", "")).replace("，", ",").split(",")
+                    if t.strip()
+                ]
+            self._refresh_list_badges()
             self._auto_refresh_cb.setChecked(bool(cfg.get("auto_refresh_prices", True)))
             self._refresh_div_hint()
         finally:
@@ -489,12 +524,60 @@ class RitualPage(QWidget):
                 "include_omens_currency": self._omen_cb.isChecked(),
                 "include_uniques": self._unique_cb.isChecked(),
                 "use_custom_rules": self._rules_cb.isChecked(),
-                "whitelist_text": self._whitelist_edit.text().strip(),
-                "blacklist_text": self._blacklist_edit.text().strip(),
+                "whitelist_items": list(self._whitelist_items),
+                "blacklist_items": list(self._blacklist_items),
+                "whitelist_text": ", ".join(self._whitelist_items),
+                "blacklist_text": ", ".join(self._blacklist_items),
                 "auto_refresh_prices": self._auto_refresh_cb.isChecked(),
             },
             persist=True,
         )
+
+    def _open_list_picker(self, mode: str) -> None:
+        if not self._price_db.is_loaded:
+            QMessageBox.information(
+                self,
+                "尚未載入物價清單",
+                "請先點擊「🔄 更新線上物價」，載入最新預兆與傳奇目錄後即可從選單勾選！",
+            )
+            return
+        cur = self._whitelist_items if mode == "whitelist" else self._blacklist_items
+        dlg = RitualListPickerDialog(
+            price_db=self._price_db,
+            selected_names=cur,
+            mode=mode,
+            parent=self,
+        )
+        if dlg.exec():
+            picked = dlg.selected_list()
+            if mode == "whitelist":
+                self._whitelist_items = picked
+            else:
+                self._blacklist_items = picked
+            self._refresh_list_badges()
+            self._on_ui_changed()
+
+    def _refresh_list_badges(self) -> None:
+        self._wl_btn.setText(f"✨ 選取白名單 ({len(self._whitelist_items)})")
+        self._bl_btn.setText(f"🚫 選取黑名單 ({len(self._blacklist_items)})")
+        parts: list[str] = []
+        if self._whitelist_items:
+            zh_wl = [self._price_db.translate_to_chinese(x) for x in self._whitelist_items[:4]]
+            more = f" 等{len(self._whitelist_items)}項" if len(self._whitelist_items) > 4 else ""
+            parts.append("白：" + "、".join(zh_wl) + more)
+        if self._blacklist_items:
+            zh_bl = [self._price_db.translate_to_chinese(x) for x in self._blacklist_items[:4]]
+            more = f" 等{len(self._blacklist_items)}項" if len(self._blacklist_items) > 4 else ""
+            parts.append("黑：" + "、".join(zh_bl) + more)
+        if parts:
+            self._lists_preview_lbl.setText(" ｜ ".join(parts))
+            self._lists_preview_lbl.setToolTip(
+                f"白名單：{', '.join(self._whitelist_items) or '無'}\n"
+                f"黑名單：{', '.join(self._blacklist_items) or '無'}"
+            )
+        else:
+            self._lists_preview_lbl.setText("未設定黑白名單（可從 API 預兆／傳奇清單勾選）")
+            self._lists_preview_lbl.setToolTip("")
 
     def _maybe_schedule_auto_refresh(self) -> None:
         """若開啟自動刷新且快取缺失或超過 2 小時，延後 1.5 秒於背景靜默更新物價。"""
@@ -613,6 +696,7 @@ class RitualPage(QWidget):
         finally:
             self._loading = False
         self._refresh_price_summary()
+        self._refresh_list_badges()
         self._on_quick_search(self._search_edit.text())
 
     def _on_quick_search(self, text: str) -> None:
@@ -651,12 +735,8 @@ class RitualPage(QWidget):
     def _launch_bot_thread(self) -> None:
         self._stop_evt.clear()
         app_cfg = self._profiles.get_app_settings()
-        wl_tokens = tuple(
-            t.strip() for t in self._whitelist_edit.text().replace("，", ",").split(",") if t.strip()
-        )
-        bl_tokens = tuple(
-            t.strip() for t in self._blacklist_edit.text().replace("，", ",").split(",") if t.strip()
-        )
+        wl_tokens = tuple(self._whitelist_items)
+        bl_tokens = tuple(self._blacklist_items)
         cfg = RitualBotConfig(
             min_value_exalted=float(self._min_ex_spin.value()),
             defer_first=self._defer_first_cb.isChecked(),

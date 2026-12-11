@@ -399,3 +399,45 @@ def test_on_active_input_hold_style_retriggers_while_held_and_stops_on_release(
     assert eng.is_armed_waiting is True
 
     eng.stop()
+
+
+def test_macro_follow_policy_protects_auto_follow(tmp_path: Path) -> None:
+    mgr = _FakeManager()
+    eng = MacroEngine(mgr)  # type: ignore[arg-type]
+
+    # 1. 純按鍵巨集（預設 auto_yield）→ 不需要暫停自動跟隨（邊走邊放！）
+    btn_only = {
+        "name": "atk follow",
+        "target": "companion",
+        "trigger_mode": "on_active_input",
+        "actions": [{"type": "button_press", "button": "X", "start_ms": 0, "duration_ms": 50}],
+    }
+    p1 = tmp_path / "btn.json"
+    p1.write_text(json.dumps(btn_only), encoding="utf-8")
+    s1 = eng.load_script(str(p1))
+    assert s1.follow_policy == "auto_yield"
+    assert s1.has_joystick_action() is False
+    assert eng.should_yield_follow() is False
+
+    # 2. 含搖桿動作（auto_yield）→ 需要零延遲禮讓
+    with_stick = {
+        "name": "move combo",
+        "target": "companion",
+        "follow_policy": "auto_yield",
+        "actions": [{"type": "joystick", "stick": "left", "x": 1.0, "y": 0.0, "duration_ms": 100}],
+    }
+    p2 = tmp_path / "stick.json"
+    p2.write_text(json.dumps(with_stick), encoding="utf-8")
+    eng.load_script(str(p2))
+    assert eng.should_yield_follow() is True
+
+    # 3. 強制 coexist → 即使含搖桿也不暫停跟隨；always_yield → 純按鍵也會零延遲暫停
+    with_stick["follow_policy"] = "coexist"
+    p2.write_text(json.dumps(with_stick), encoding="utf-8")
+    eng.load_script(str(p2))
+    assert eng.should_yield_follow() is False
+
+    btn_only["follow_policy"] = "always_yield"
+    p1.write_text(json.dumps(btn_only), encoding="utf-8")
+    eng.load_script(str(p1))
+    assert eng.should_yield_follow() is True

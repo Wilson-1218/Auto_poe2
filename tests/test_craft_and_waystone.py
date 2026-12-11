@@ -23,6 +23,7 @@ from core.grid_layout import (
     scale_grid_to_screen,
 )
 from core.item_parser import ModCondition, parse_poe2_item
+from core.poe2_mod_db import ModEntry, Poe2ModDatabase
 from tests.test_mk_foundation import (
     SAMPLE_OMEN_ZH,
     SAMPLE_SCEPTRE_ZH,
@@ -245,3 +246,61 @@ def test_waystone_classification_and_extract_and_batch_craft(monkeypatch) -> Non
     assert rep_cr.category_counts["farm_juice"] == 2
     assert mk_cr.clicks[0][:3] == (*CURRENCY_TAB_SLOTS_1080["alchemy"], "right")
     assert mk_cr.clicks[1][:3] == (*inv_grid.cell_center(2, 0), "left")
+
+
+def test_mod_condition_official_hash_placeholder_and_waystone_danger() -> None:
+    sceptre = parse_poe2_item(SAMPLE_SCEPTRE_ZH)
+    helm = parse_poe2_item(SAMPLE_UNIQUE_HELM_ZH)
+    ws = parse_poe2_item(SAMPLE_WAYSTONE_ZH)
+    assert sceptre and helm and ws
+
+    # GGG 官方繁中 '#' 模板對真實裝備剪貼簿文字的比對
+    c_spirit = ModCondition(pattern="增加#%精魂", min_value=35.0, kind="prefix")
+    c_ally = ModCondition(
+        pattern="增加#%處於你存在範圍中的友方所造成的傷害", min_value=50.0, kind="prefix"
+    )
+    c_mana = ModCondition(pattern="+#最大魔力", min_value=30.0)
+    c_gem = ModCondition(pattern="全部技能寶石等級 +#", min_value=1.0)
+
+    assert any(c_spirit.matches(m) for m in sceptre.mods)
+    assert any(c_ally.matches(m) for m in sceptre.mods)
+    assert any(c_mana.matches(m) for m in sceptre.mods)
+    assert any(c_gem.matches(m) for m in helm.mods)
+
+    # 門檻未達時不應命中
+    c_spirit_high = ModCondition(pattern="增加#%精魂", min_value=50.0, kind="prefix")
+    assert not any(c_spirit_high.matches(m) for m in sceptre.mods)
+
+    # 換界石危險詞使用官方 '#' 模板應可精準判為 danger
+    cfg_ws = WaystoneBotConfig(
+        min_tier=15,
+        danger_mods=("玩家有#%更少冷卻時間恢復率",),
+    )
+    cat, reason = classify_waystone(ws, cfg_ws)
+    assert cat == "danger" and "冷卻時間恢復率" in reason
+
+
+def test_poe2_mod_database_cache_and_multi_keyword_search(tmp_path: Path) -> None:
+    cache = tmp_path / "mods.json"
+    db = Poe2ModDatabase(cache_path=cache)
+    db._entries = [
+        ModEntry("e1", "增加#%精魂", "explicit", "隨機屬性", False),
+        ModEntry("e2", "增加#%處於你存在範圍中的友方所造成的傷害", "explicit", "隨機屬性", False),
+        ModEntry("e3", "玩家有#%更少冷卻時間恢復率", "explicit", "隨機屬性", True),
+        ModEntry("i1", "+#最大生命", "implicit", "基底詞綴", False),
+    ]
+    db.updated_at = 123456.0
+    db.save_cache()
+
+    db2 = Poe2ModDatabase(cache_path=cache)
+    assert db2.load_cache() is True
+    assert db2.count == 4
+    # 空白分隔多關鍵字搜尋
+    hits = db2.search("友方 傷害", group="explicit")
+    assert [h.text for h in hits] == ["增加#%處於你存在範圍中的友方所造成的傷害"]
+    # 僅換界石詞綴過濾
+    ws_hits = db2.search("", group="all", waystone_only=True)
+    assert [h.text for h in ws_hits] == ["玩家有#%更少冷卻時間恢復率"]
+    # 基底詞綴分類過濾
+    imp_hits = db2.search("生命", group="implicit")
+    assert [h.text for h in imp_hits] == ["+#最大生命"]

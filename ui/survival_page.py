@@ -318,6 +318,7 @@ class SurvivalPage(QWidget):
         hdr.addStretch()
 
         self._auto_start_cb = QCheckBox("啟動模擬時自動開啟")
+        self._auto_start_cb.setToolTip("勾選後每次按左側「啟動模擬」時會自動開啟血量／護盾保命監控")
         self._auto_start_cb.toggled.connect(lambda _: self._on_ui_changed())
         hdr.addWidget(self._auto_start_cb)
 
@@ -398,6 +399,7 @@ class SurvivalPage(QWidget):
         ml.addWidget(make_label("💧 魔力藥水（選配）與觸發紀錄", "h2"))
 
         self._mana_cb = QCheckBox("啟用魔力過低自動補魔")
+        self._mana_cb.setToolTip("持續監測魔力球比例，低於門檻自動按指定魔力藥水鍵")
         self._mana_cb.toggled.connect(lambda _: self._on_ui_changed())
         ml.addWidget(self._mana_cb)
 
@@ -437,7 +439,10 @@ class SurvivalPage(QWidget):
         dhdr = QHBoxLayout()
         dhdr.addWidget(make_label("🤸 雙人同步閃避（Co-op Dodge Mirroring）", "h2"))
         dhdr.addStretch()
-        self._dodge_cb = QCheckBox("啟用同步閃避（主控按翻滾鍵時，副手同步翻滾躲王招）")
+        self._dodge_cb = QCheckBox("啟用同步閃避（主控按翻滾鍵時，副手依主控搖桿方向同步翻滾躲王招）")
+        self._dodge_cb.setToolTip(
+            "主控按下翻滾鍵時，自動擷取主控當下左搖桿方向並將副手朝同方向翻滾（期間短暫禮讓自動跟隨，完成後自動恢復）"
+        )
         self._dodge_cb.toggled.connect(lambda _: self._on_dodge_changed())
         dhdr.addWidget(self._dodge_cb)
         dl.addLayout(dhdr)

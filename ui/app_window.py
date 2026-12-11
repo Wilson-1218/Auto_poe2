@@ -17,6 +17,7 @@ Auto_POE2 2.0 — PySide6 Qt6 主視窗（POE2 暗金戰情指揮中心）。
 from __future__ import annotations
 
 import logging
+import math
 import subprocess
 import sys
 import time
@@ -96,6 +97,7 @@ from ui.qt_utils import (
     set_button_variant,
 )
 from ui.ritual_page import RitualPage
+from ui.season_memo_dialog import SeasonMemoDialog
 from ui.settings_page import SettingsPage
 from ui.simulation_lifecycle import create_shared_follow_vision
 from ui.survival_page import SurvivalPage
@@ -105,7 +107,7 @@ from vision.shared_follow_vision import SharedFollowVision
 
 logger = logging.getLogger(__name__)
 
-_MAX_MACRO_SLOTS = 5
+_MAX_MACRO_SLOTS = 8
 
 
 def build_restart_command(
@@ -126,6 +128,21 @@ def build_restart_command(
     if page:
         cmd.extend(["--page", page])
     return cmd
+
+
+def compute_dodge_stick_vector(
+    left_x: int, left_y: int, *, deadzone: float = 0.18
+) -> tuple[float, float] | None:
+    """
+    將主控實體左搖桿原始值 (-32768..32767) 換算為同步閃避用的標準單位方向向量 (ux, uy)。
+    若主控左搖桿處於死區內（未推方向）則回傳 None，讓副手沿原朝向翻滾。
+    """
+    nx = max(-1.0, min(1.0, float(left_x) / 32767.0))
+    ny = max(-1.0, min(1.0, float(left_y) / 32767.0))
+    mag = math.hypot(nx, ny)
+    if mag < float(deadzone):
+        return None
+    return (max(-1.0, min(1.0, nx / mag)), max(-1.0, min(1.0, ny / mag)))
 
 
 class AppWindow(QMainWindow):
@@ -175,6 +192,11 @@ class AppWindow(QMainWindow):
         self._coop_dodge_delay_ms: int = 40
         self._coop_dodge_cd_sec: float = 0.8
         self._last_coop_dodge_at: float = 0.0
+        self._phys_left_stick_raw: tuple[int, int] = (0, 0)
+        self._last_rail_running: Optional[bool] = None
+        self._last_dash_macros_sig: object = None
+        self._last_dash_hk_sig: object = None
+        self._last_dash_remarks_sig: object = None
         self._tray: Optional[QSystemTrayIcon] = None
         self._suppress_profile_combo: bool = False
 
@@ -214,20 +236,20 @@ class AppWindow(QMainWindow):
         self._restore_hud_settings()
         self._init_macro_slots_from_profile()
         self._rescan_physical()
-        self._sync_all_status_views()
+        self._sync_all_status_views(force_full=True)
 
     def _fit_window_to_screen(self) -> None:
-        """依目前主螢幕可用空間調整初始與最小視窗大小，避免小筆電或 150% DPI 被工作列遮擋。"""
+        """依目前主螢幕可用空間調整初始與最小視窗大小，加大寬高以容納完整自動化介面且不超出螢幕。"""
         screen = QGuiApplication.primaryScreen()
         if screen is None:
-            self.resize(1200, 760)
-            self.setMinimumSize(1020, 660)
+            self.resize(1440, 880)
+            self.setMinimumSize(1120, 700)
             return
         avail = screen.availableGeometry()
-        min_w = min(1020, max(800, avail.width() - 24))
-        min_h = min(660, max(540, avail.height() - 24))
-        init_w = min(1200, max(min_w, avail.width() - 40))
-        init_h = min(760, max(min_h, avail.height() - 40))
+        min_w = min(1120, max(860, avail.width() - 24))
+        min_h = min(700, max(580, avail.height() - 24))
+        init_w = min(1440, max(min_w, avail.width() - 40))
+        init_h = min(880, max(min_h, avail.height() - 40))
         self.setMinimumSize(min_w, min_h)
         self.resize(init_w, init_h)
 
@@ -253,6 +275,7 @@ class AppWindow(QMainWindow):
             on_toggle_macro=self._trigger_slot_press,
             on_toggle_survival=self._toggle_survival_monitor,
             on_open_remarks=self._open_hardware_remarks,
+            on_open_season_memo=self._open_season_memo,
             on_reset_stats=self._reset_session_stats,
         )
         self._follow_page = FollowPage(
@@ -279,6 +302,7 @@ class AppWindow(QMainWindow):
             on_start_record=self._on_start_macro_record,
             on_stop_record=self._on_stop_macro_record,
             on_script_saved=self._on_macro_script_saved,
+            on_stop_all_macros=self._stop_all_macros,
             on_capture_start=self._on_capture_start,
             on_capture_end=self._on_capture_end,
         )
@@ -412,6 +436,10 @@ class AppWindow(QMainWindow):
         self._start_btn = QPushButton("▶  啟動模擬")
         set_button_variant(self._start_btn, "gold")
         self._start_btn.setMinimumHeight(42)
+        self._start_btn.setToolTip(
+            "啟動 P1/P2 虛擬 Xbox 360 控制器與實體手把映射引擎\n"
+            "注意：需安裝 ViGEmBus 驅動；僅使用祭祀／做裝／換界石鍵鼠自動化時可免啟動"
+        )
         self._start_btn.clicked.connect(self._toggle_simulation)
         sl.addWidget(self._start_btn)
 
@@ -424,29 +452,73 @@ class AppWindow(QMainWindow):
         set_button_variant(rescan_btn, "ghost")
         rescan_btn.setStyleSheet("padding: 4px 8px; font-size: 12px;")
         rescan_btn.setFixedWidth(52)
+        rescan_btn.setToolTip("重新掃描實體手把（插拔手把或喚醒無線手把後可按此重連）")
         rescan_btn.clicked.connect(self._do_rescan)
         phys_row.addWidget(rescan_btn)
         sl.addLayout(phys_row)
         lay.addWidget(sim_card)
 
-        # 垂直導覽選單
+        # 垂直導覽選單（附 Hover 功用與注意事項提示）
         self._nav_btns: dict[str, QPushButton] = {}
         nav_items = [
-            ("dashboard", "⚡  總覽儀表板"),
-            ("follow", "🧭  自動跟隨 v2"),
-            ("survival", "🛡  智慧保命"),
-            ("macros", "🎬  巨集中心 v2"),
-            ("ritual", "🕯  祭祀選貨 Beta"),
-            ("craft", "🔨  半自動做裝 Beta"),
-            ("waystone", "🗺  換界石分類 Beta"),
-            ("controllers", "🎮  控制器映射"),
-            ("settings", "⚙  設定與教學"),
+            (
+                "dashboard",
+                "⚡  總覽儀表板",
+                "雙人同屏主控狀態、統一自動跟隨開關、巨集速覽、熱鍵速查與實戰統計",
+            ),
+            (
+                "follow",
+                "🧭  自動跟隨 v2",
+                "免改遊戲檔案，透過小地圖自動偵測主控位置並控制副手跟隨、卡牆脫困與遠距閃現\n"
+                "注意：需先啟動模擬；若裝小地圖配色補丁請先執行一次畫面校準",
+            ),
+            (
+                "survival",
+                "🛡  智慧保命",
+                "即時監控 P1/P2 血球、護盾、魔力並自動觸發喝水／防禦，另支援雙人同步閃避\n"
+                "注意：需先啟動模擬，且遊戲不可被其他視窗遮住血球區域",
+            ),
+            (
+                "macros",
+                "🎬  巨集中心 v2",
+                "支援雙軌錄製、時間軸編輯與 5 種觸發模式（單次／循環／按住／定時／主控連動）\n"
+                "注意：隨時可按 F12 急停所有巨集",
+            ),
+            (
+                "ritual",
+                "🕯  祭祀選貨 Beta",
+                "連線 poe2scout 即時估價，自動掃描恩賜之物、優先延後高價預兆／傳奇並支援不限次刷新\n"
+                "注意：預設開啟 Dry-Run 安全試跑；切窗、按 F12 或晃動滑鼠超過 40px 立即急停",
+            ),
+            (
+                "craft",
+                "🔨  半自動做裝 Beta",
+                "通貨倉中央格自動點通貨＋解析 Ctrl+Alt+C 前後綴與階層，命中官方詞綴條件立刻停手\n"
+                "注意：執行前務必設定防燒光上限，建議先開安全試讀測試條件",
+            ),
+            (
+                "waystone",
+                "🗺  換界石分類 Beta",
+                "5 階段全自動換界石流水線：地圖倉取未腐化 T15 → 通貨倉 Shift 連點滿 6 詞（高級開預兆＋混沌×1）→ 瓦爾 → 評分 → Ctrl+Shift 分頁放 WayStones 資料夾\n"
+                "注意：請先將倉庫右側頁籤清單釘選鎖定（🔒）並確認點位校準",
+            ),
+            (
+                "controllers",
+                "🎮  控制器映射",
+                "設定鍵盤與實體手把對應 P1/P2 虛擬手把按鍵，以及實體手把外鍵備忘",
+            ),
+            (
+                "settings",
+                "⚙  設定與教學",
+                "系統環境檢查、ViGEmBus 內建安裝、迷你 HUD、前景保護、流派設定匯入／匯出",
+            ),
         ]
         nav_col = QVBoxLayout()
         nav_col.setSpacing(4)
-        for key, text in nav_items:
+        for key, text, tip in nav_items:
             btn = QPushButton(text)
             btn.setProperty("nav", "true")
+            btn.setToolTip(tip)
             btn.clicked.connect(lambda _c=False, k=key: self._switch_page(k))
             nav_col.addWidget(btn)
             self._nav_btns[key] = btn
@@ -455,16 +527,24 @@ class AppWindow(QMainWindow):
 
         lay.addWidget(make_divider())
 
-        # 底部快捷：切換主控 (P1↔P2) + 迷你 HUD 開關
+        # 底部快捷：切換主控 (P1↔P2) + 迷你 HUD + 新賽季備忘 + 重啟
         self._rail_switch_btn = QPushButton("⇄ 主控：P1 [F9]")
         self._rail_switch_btn.setEnabled(False)
+        self._rail_switch_btn.setToolTip("切換實體手把主控權（P1 ↔ P2），同時自動反轉跟隨方向（預設熱鍵 F9）")
         self._rail_switch_btn.clicked.connect(self._toggle_active_player)
         lay.addWidget(self._rail_switch_btn)
 
         self._rail_hud_btn = QPushButton("🖥 顯示迷你 HUD")
         set_button_variant(self._rail_hud_btn, "ghost")
+        self._rail_hud_btn.setToolTip("開啟／隱藏置頂迷你狀態條（顯示主控、跟隨、保命與巨集狀態）")
         self._rail_hud_btn.clicked.connect(self._toggle_hud_quick)
         lay.addWidget(self._rail_hud_btn)
+
+        memo_btn = QPushButton("📋 新賽季備忘")
+        set_button_variant(memo_btn, "ghost")
+        memo_btn.setToolTip("開啟可自由編輯的新賽季更新檢查清單與記事本（詞綴庫／物價／倉庫點位／Meta 評分）")
+        memo_btn.clicked.connect(self._open_season_memo)
+        lay.addWidget(memo_btn)
 
         restart_btn = QPushButton("↻ 重啟程式")
         set_button_variant(restart_btn, "ghost")
@@ -480,14 +560,26 @@ class AppWindow(QMainWindow):
         self._current_page_key = key
         self._pages.setCurrentIndex(self._page_indices[key])
         for k, btn in self._nav_btns.items():
-            btn.setProperty("active", "true" if k == key else "false")
-            repolish(btn)
+            want = "true" if k == key else "false"
+            if btn.property("active") != want:
+                btn.setProperty("active", want)
+                repolish(btn)
+        if key == "dashboard":
+            self._sync_all_status_views(force_full=True)
         if key == "settings":
             self._settings_page.ensure_diagnostics_loaded()
 
     def _open_hardware_remarks(self) -> None:
         self._switch_page("controllers")
         self._controller_page.open_remarks_tab()
+
+    def _open_season_memo(self) -> None:
+        dlg = SeasonMemoDialog(
+            profile_manager=self._profiles,
+            on_navigate=self._switch_page,
+            parent=self,
+        )
+        dlg.exec()
 
     # ── 模擬啟停生命週期 ──────────────────────────────────────────────
 
@@ -571,7 +663,7 @@ class AppWindow(QMainWindow):
         if self._hud_enabled:
             self._hud.show()
         self._sync_hud_controls()
-        self._sync_all_status_views()
+        self._sync_all_status_views(force_full=True)
 
     def _stop_simulation(self) -> None:
         self._focus_timer.stop()
@@ -613,7 +705,7 @@ class AppWindow(QMainWindow):
         self._follow_page.on_active_player_changed(0)
         self._is_running = False
         self._update_virtual_slot_labels()
-        self._sync_all_status_views()
+        self._sync_all_status_views(force_full=True)
 
     # ── 實體手把掃描、錄製與事件鏈 ────────────────────────────────────
 
@@ -641,15 +733,30 @@ class AppWindow(QMainWindow):
                 self._mapper.paused = False
         return actions
 
+    def _on_select_macro_slot(self, slot: MacroSlotCard) -> None:
+        if slot in self._macro_slots:
+            self._macro_page.select_slot_in_studio(slot, self._macro_slots)
+
     def _on_macro_script_saved(self, saved_path: str) -> None:
-        """雙軌編輯器存檔後，自動熱重載指向同一檔案且未執行的巨集槽位。"""
+        """雙軌工作台存檔後，自動綁定空槽並熱重載所有指向同一檔案的巨集槽位。"""
         target = Path(saved_path).resolve()
         reloaded = False
+
+        # 若左側選中槽尚未綁定腳本，自動把剛存的腳本綁上去
+        sel = self._macro_page.selected_slot
+        if sel is not None and sel in self._macro_slots and not sel.script_path:
+            sel.load_path(str(target))
+            self._on_slot_script_changed(sel, str(target))
+            reloaded = True
+
         for idx, slot in enumerate(self._macro_slots):
-            if not slot.script_path or slot.is_running:
+            if not slot.script_path:
                 continue
             try:
                 if Path(slot.script_path).resolve() == target:
+                    was_running = slot.is_running
+                    if was_running:
+                        slot.stop(play_sound=False)
                     slot.load_path(str(target))
                     if self._is_running and slot.get_hotkey():
                         self._register_slot_hotkey(idx)
@@ -657,7 +764,7 @@ class AppWindow(QMainWindow):
             except Exception:
                 continue
         if reloaded:
-            self._sync_all_status_views()
+            self._sync_all_status_views(force_full=True)
 
     def _rescan_physical(self) -> None:
         probe = probe_physical_devices()
@@ -731,6 +838,7 @@ class AppWindow(QMainWindow):
         self._mapper.on_physical_event(event)
 
     def _on_physical_analog_chain(self, state: AnalogState) -> None:
+        self._phys_left_stick_raw = (int(state.left_x), int(state.left_y))
         if self._macro_recorder.is_recording:
             self._macro_recorder.on_physical_triggers(
                 state.left_trigger, state.right_trigger
@@ -938,7 +1046,7 @@ class AppWindow(QMainWindow):
         self._refresh_session_stats_ui()
 
     def _maybe_trigger_coop_dodge(self, pressed_vbtn: str) -> None:
-        """若啟用雙人同步閃避且主控按下翻滾鍵，排程同步讓副手翻滾躲招。"""
+        """若啟用雙人同步閃避且主控按下翻滾鍵，擷取主控當前左搖桿方向並排程副手同向翻滾躲招。"""
         if not self._coop_dodge_enabled or not self._is_running:
             return
         if pressed_vbtn != self._coop_dodge_trigger_btn:
@@ -947,9 +1055,13 @@ class AppWindow(QMainWindow):
         if (now - self._last_coop_dodge_at) < max(0.2, self._coop_dodge_cd_sec):
             return
         self._last_coop_dodge_at = now
-        self._dispatcher.post(self._execute_coop_dodge_on_main)
+        lx, ly = self._phys_left_stick_raw
+        dodge_vec = compute_dodge_stick_vector(lx, ly)
+        self._dispatcher.post(lambda v=dodge_vec: self._execute_coop_dodge_on_main(v))
 
-    def _execute_coop_dodge_on_main(self) -> None:
+    def _execute_coop_dodge_on_main(
+        self, dodge_vec: tuple[float, float] | None = None
+    ) -> None:
         if not self._is_running or self._manager is None:
             return
         comp = 1 - self._active_player
@@ -958,7 +1070,7 @@ class AppWindow(QMainWindow):
         mgr = self._manager
         self._stats.coop_dodges += 1
 
-        def _do_press() -> None:
+        def _fire_dodge_button() -> None:
             if self._manager is not mgr or not self._is_running:
                 return
             if btn_name in TRIGGER_BUTTON_NAMES:
@@ -984,16 +1096,44 @@ class AppWindow(QMainWindow):
                     lambda: mgr.release_button(comp, btn_c) if self._manager is mgr else None,
                 )
 
+        def _finish_dodge_stick() -> None:
+            if self._manager is mgr and self._is_running:
+                try:
+                    mgr.joystick_move(comp, 0.0, 0.0, stick="left")
+                except Exception:
+                    pass
+            self._follow_page.resume_after_macro("__coop_dodge__")
+
+        def _do_press() -> None:
+            if self._manager is not mgr or not self._is_running:
+                return
+            if dodge_vec is not None:
+                # 短暫禮讓自動跟隨（零延遲暫停旗標）並將副手左搖桿推向與主控一致的方向
+                self._follow_page.pause_for_macro("__coop_dodge__")
+                try:
+                    mgr.joystick_move(comp, dodge_vec[0], dodge_vec[1], stick="left")
+                except Exception:
+                    pass
+                # 預留 18ms 讓遊戲吃入副手朝向後再按下翻滾鍵，150ms 後釋放搖桿並恢復跟隨
+                QTimer.singleShot(18, _fire_dodge_button)
+                QTimer.singleShot(150, _finish_dodge_stick)
+            else:
+                _fire_dodge_button()
+
         if delay > 0:
             QTimer.singleShot(delay, _do_press)
         else:
             _do_press()
         self._refresh_session_stats_ui()
 
-    def _on_macro_cycle_start(self, owner_id: str, controllers: set[int]) -> None:
+    def _on_macro_cycle_start(
+        self, owner_id: str, controllers: set[int], pause_follow: bool = True
+    ) -> None:
         self._stats.macro_cycles += 1
         companion_ctrl = 1 - self._active_player
-        if companion_ctrl in controllers:
+        # 僅在巨集確實需要禮讓左搖桿（如含搖桿動作或手動選「暫停跟隨」）時零延遲暫停，絕不砍執行緒；
+        # 純按鍵巨集設為「邊走邊放 / 智慧協同」時完全不干擾自動跟隨！
+        if pause_follow and companion_ctrl in controllers:
             self._follow_page.pause_for_macro(owner_id)
         for ci in controllers:
             self._controller_gate.claim(ci, "macro", owner_id)
@@ -1012,6 +1152,7 @@ class AppWindow(QMainWindow):
         any_running = any(s.is_running for s in self._macro_slots)
         for slot in self._macro_slots:
             slot.stop(play_sound=False)
+        self._follow_page.clear_macro_pauses()
         if any_running:
             play_macro_off()
         self._sync_all_status_views()
@@ -1037,6 +1178,8 @@ class AppWindow(QMainWindow):
         count = min(_MAX_MACRO_SLOTS, max(2, max_idx + 1))
         for _ in range(count):
             self._add_macro_slot()
+        if self._macro_slots:
+            self._on_select_macro_slot(self._macro_slots[0])
 
     def _add_macro_slot(self) -> None:
         if len(self._macro_slots) >= _MAX_MACRO_SLOTS:
@@ -1053,6 +1196,7 @@ class AppWindow(QMainWindow):
             on_macro_cycle_start=self._on_macro_cycle_start,
             on_macro_cycle_end=self._on_macro_cycle_end,
             on_edit_script=self._macro_page.open_script_in_editor,
+            on_select_slot=self._on_select_macro_slot,
             on_status_changed=self._sync_all_status_views,
         )
         card.on_hotkey_changed = lambda k, s=card: self._on_slot_hotkey_changed(s, k)
@@ -1086,7 +1230,7 @@ class AppWindow(QMainWindow):
             self._register_slot_hotkey(idx)
 
         self._refresh_macro_slot_count()
-        self._sync_all_status_views()
+        self._sync_all_status_views(force_full=True)
 
     def _remove_macro_slot(self, slot: MacroSlotCard) -> None:
         if slot not in self._macro_slots:
@@ -1122,7 +1266,12 @@ class AppWindow(QMainWindow):
             self._register_all_hotkeys()
             self._follow_page.slot.reregister_follow_hotkey_if_active()
         self._refresh_macro_slot_count()
-        self._sync_all_status_views()
+        if self._macro_page.selected_slot is slot:
+            if self._macro_slots:
+                self._on_select_macro_slot(self._macro_slots[0])
+            else:
+                self._macro_page.clear_selected_slot()
+        self._sync_all_status_views(force_full=True)
 
     def _on_slot_hotkey_changed(self, slot: MacroSlotCard, key_str: str | None) -> None:
         if slot not in self._macro_slots:
@@ -1263,6 +1412,7 @@ class AppWindow(QMainWindow):
         self._sync_all_status_views()
 
     def _rebuild_macro_slots_from_profile(self) -> None:
+        self._macro_page.clear_selected_slot()
         for slot in list(self._macro_slots):
             slot.deactivate()
             slot.hide()
@@ -1576,7 +1726,12 @@ class AppWindow(QMainWindow):
             txt = f"控制器 {i + 1}（已啟動）" if self._is_running else f"控制器 {i + 1}"
             self._controller_page.update_slot_label(i, txt)
 
-    def _sync_all_status_views(self) -> None:
+    def _sync_all_status_views(self, *, force_full: bool = False) -> None:
+        win_visible = self.isVisible() and not self.isMinimized()
+        hud_visible = self._hud.isVisible()
+        if not force_full and not win_visible and not hud_visible:
+            return
+
         route_hk_disp = (
             format_hotkey_display(self._phys_route_hotkey)
             if self._phys_route_hotkey
@@ -1588,71 +1743,36 @@ class AppWindow(QMainWindow):
             else ""
         )
 
-        # 1. 左側導覽列
-        if self._is_running:
-            self._rail_status_lbl.setText("● 運行中")
-            self._rail_status_lbl.setStyleSheet(
-                "color: #4ADE80; font-weight: 700; font-size: 12px;"
+        # 1. 左側導覽列（僅狀態變更或視窗可見時更新，避免每秒重跑 QSS）
+        if force_full or win_visible:
+            if self._last_rail_running is not self._is_running:
+                self._last_rail_running = self._is_running
+                if self._is_running:
+                    self._rail_status_lbl.setText("● 運行中")
+                    self._rail_status_lbl.setStyleSheet(
+                        "color: #4ADE80; font-weight: 700; font-size: 12px;"
+                    )
+                    self._start_btn.setText("⏹  停止模擬")
+                    set_button_variant(self._start_btn, "danger")
+                else:
+                    self._rail_status_lbl.setText("● 已停止")
+                    self._rail_status_lbl.setStyleSheet(
+                        "color: #F87171; font-weight: 700; font-size: 12px;"
+                    )
+                    self._start_btn.setText("▶  啟動模擬")
+                    set_button_variant(self._start_btn, "gold")
+
+            self._rail_switch_btn.setEnabled(self._is_running)
+            hk_suffix = f" [{route_hk_disp}]" if route_hk_disp else ""
+            active_lbl = "P2" if self._active_player == 1 else "P1"
+            sw_txt = f"⇄ 主控：{active_lbl}{hk_suffix}"
+            if self._rail_switch_btn.text() != sw_txt:
+                self._rail_switch_btn.setText(sw_txt)
+            set_button_variant(
+                self._rail_switch_btn, "gold" if self._active_player == 1 else ""
             )
-            self._start_btn.setText("⏹  停止模擬")
-            set_button_variant(self._start_btn, "danger")
-        else:
-            self._rail_status_lbl.setText("● 已停止")
-            self._rail_status_lbl.setStyleSheet(
-                "color: #F87171; font-weight: 700; font-size: 12px;"
-            )
-            self._start_btn.setText("▶  啟動模擬")
-            set_button_variant(self._start_btn, "gold")
 
-        self._rail_switch_btn.setEnabled(self._is_running)
-        hk_suffix = f" [{route_hk_disp}]" if route_hk_disp else ""
-        active_lbl = "P2" if self._active_player == 1 else "P1"
-        self._rail_switch_btn.setText(f"⇄ 主控：{active_lbl}{hk_suffix}")
-        set_button_variant(
-            self._rail_switch_btn, "gold" if self._active_player == 1 else ""
-        )
-
-        # 2. 儀表板控制器所有權
-        def _owner_txt(ci: int) -> str:
-            if not self._is_running:
-                return "未啟動"
-            owner = self._controller_gate.owner(ci)
-            if owner is not None:
-                kind, oid = owner
-                if kind == "macro":
-                    return f"巨集執行 ({oid})"
-                if kind == "follow":
-                    return f"跟隨中 ({self._follow_page.slot.direction_short})"
-            if ci == self._active_player:
-                return "實體手把主控"
-            if self._follow_page.slot.is_paused_for_macro:
-                return "跟隨禮讓中"
-            return "副手待命"
-
-        p1_kb = len(self._profiles.get_bindings(0))
-        p1_ph = len(self._profiles.get_physical_bindings(0))
-        p2_kb = len(self._profiles.get_bindings(1))
-        p2_ph = len(self._profiles.get_physical_bindings(1))
-        self._dashboard.update_controllers(
-            p1_owner=_owner_txt(0),
-            p2_owner=_owner_txt(1),
-            p1_meta=f"鍵盤 {p1_kb} 綁定 · 實體 {p1_ph} 綁定",
-            p2_meta=f"鍵盤 {p2_kb} 綁定 · 實體 {p2_ph} 綁定",
-            active_player=self._active_player,
-            route_hotkey_text=route_hk_disp,
-            sim_running=self._is_running,
-        )
-
-        # 3. 儀表板統一跟隨卡 & HUD 跟隨摘要
         fslot = self._follow_page.slot
-        self._dashboard.update_follow_card(
-            sim_running=self._is_running,
-            running=fslot.is_follow_running,
-            paused_for_macro=fslot.is_paused_for_macro,
-            active_player=self._active_player,
-            info_text=fslot.status_summary_line(),
-            hotkey_text=fslot.hotkey_display,
-        )
         follow_active = fslot.is_follow_running
         if fslot.is_follow_running:
             follow_hud = f"跟隨 {fslot.status_summary_line().lstrip('● ')}"
@@ -1661,27 +1781,7 @@ class AppWindow(QMainWindow):
         else:
             follow_hud = f"跟隨 {fslot.direction_short} 待命"
 
-        # 4. 同步實體手把外鍵備忘至各熱鍵列、巨集槽與自動跟隨
-        remark_map = self._profiles.get_hotkey_remark_map()
-        remarks_list = self._profiles.get_hardware_remarks()
-
-        def _rem_for(spec: str | None) -> str:
-            if not spec:
-                return ""
-            return remark_map.get(spec.strip().lower(), "")
-
-        self._macro_page.row_global_stop.set_remark(_rem_for(self._global_stop_hotkey))
-        self._macro_page.row_phys_route.set_remark(_rem_for(self._phys_route_hotkey))
-        self._macro_page.row_companion_interact.set_remark(
-            _rem_for(self._companion_interact_hotkey)
-        )
-        fslot.set_hotkey_remark(_rem_for(fslot.hotkey_spec))
-        for slot in self._macro_slots:
-            slot.set_remark(_rem_for(slot.get_hotkey()))
-
-        # 5. 儀表板巨集卡 & HUD 巨集摘要
         macro_items = [s.summary_dict() for s in self._macro_slots]
-        self._dashboard.update_macro_summary(macro_items, sim_running=self._is_running)
         active_macros: list[str] = []
         for m in macro_items:
             if not m["running"]:
@@ -1692,15 +1792,77 @@ class AppWindow(QMainWindow):
             else:
                 active_macros.append(f"#{m['index'] + 1}")
         macro_hud = f"巨集: {' '.join(active_macros)}" if active_macros else "巨集: 待命"
+        surv_hud, surv_alert = self._survival_page.summary_for_hud()
 
-        # 6. 熱鍵速查 & 實體手把外鍵備忘 & 智慧保命摘要
-        interact_hk_disp = (
-            format_hotkey_display(self._companion_interact_hotkey)
-            if self._companion_interact_hotkey
-            else ""
-        )
-        self._dashboard.update_hotkey_cheat_sheet(
-            [
+        # 2～6. 儀表板與備忘同步（僅當總覽頁可見或 force_full 時執行，並對子列表做變更比對）
+        dash_visible = force_full or (win_visible and self._current_page_key == "dashboard")
+        if dash_visible:
+            def _owner_txt(ci: int) -> str:
+                if not self._is_running:
+                    return "未啟動"
+                owner = self._controller_gate.owner(ci)
+                if owner is not None:
+                    kind, oid = owner
+                    if kind == "macro":
+                        return f"巨集執行 ({oid})"
+                    if kind == "follow":
+                        return f"跟隨中 ({fslot.direction_short})"
+                if ci == self._active_player:
+                    return "實體手把主控"
+                if fslot.is_paused_for_macro:
+                    return "跟隨禮讓中"
+                return "副手待命"
+
+            p1_kb = len(self._profiles.get_bindings(0))
+            p1_ph = len(self._profiles.get_physical_bindings(0))
+            p2_kb = len(self._profiles.get_bindings(1))
+            p2_ph = len(self._profiles.get_physical_bindings(1))
+            self._dashboard.update_controllers(
+                p1_owner=_owner_txt(0),
+                p2_owner=_owner_txt(1),
+                p1_meta=f"鍵盤 {p1_kb} 綁定 · 實體 {p1_ph} 綁定",
+                p2_meta=f"鍵盤 {p2_kb} 綁定 · 實體 {p2_ph} 綁定",
+                active_player=self._active_player,
+                route_hotkey_text=route_hk_disp,
+                sim_running=self._is_running,
+            )
+            self._dashboard.update_follow_card(
+                sim_running=self._is_running,
+                running=fslot.is_follow_running,
+                paused_for_macro=fslot.is_paused_for_macro,
+                active_player=self._active_player,
+                info_text=fslot.status_summary_line(),
+                hotkey_text=fslot.hotkey_display,
+            )
+
+            remark_map = self._profiles.get_hotkey_remark_map()
+            remarks_list = self._profiles.get_hardware_remarks()
+
+            def _rem_for(spec: str | None) -> str:
+                if not spec:
+                    return ""
+                return remark_map.get(spec.strip().lower(), "")
+
+            self._macro_page.row_global_stop.set_remark(_rem_for(self._global_stop_hotkey))
+            self._macro_page.row_phys_route.set_remark(_rem_for(self._phys_route_hotkey))
+            self._macro_page.row_companion_interact.set_remark(
+                _rem_for(self._companion_interact_hotkey)
+            )
+            fslot.set_hotkey_remark(_rem_for(fslot.hotkey_spec))
+            for slot in self._macro_slots:
+                slot.set_remark(_rem_for(slot.get_hotkey()))
+
+            macros_sig = (self._is_running, tuple(tuple(sorted(m.items())) for m in macro_items))
+            if force_full or macros_sig != self._last_dash_macros_sig:
+                self._last_dash_macros_sig = macros_sig
+                self._dashboard.update_macro_summary(macro_items, sim_running=self._is_running)
+
+            interact_hk_disp = (
+                format_hotkey_display(self._companion_interact_hotkey)
+                if self._companion_interact_hotkey
+                else ""
+            )
+            hk_rows = [
                 ("切換主控 (P1↔P2)", route_hk_disp or "未設定", _rem_for(self._phys_route_hotkey)),
                 ("自動跟隨開關", fslot.hotkey_display, _rem_for(fslot.hotkey_spec)),
                 ("副手互動 (A)", interact_hk_disp or "未設定", _rem_for(self._companion_interact_hotkey)),
@@ -1708,34 +1870,45 @@ class AppWindow(QMainWindow):
                 ("半自動做裝", self._craft_page.hotkey_display, _rem_for(self._craft_page.hotkey_spec)),
                 ("全局停止巨集", stop_hk_disp or "未設定", _rem_for(self._global_stop_hotkey)),
             ]
-        )
-        self._dashboard.update_hardware_remarks(remarks_list)
+            hk_sig = tuple(hk_rows)
+            if force_full or hk_sig != self._last_dash_hk_sig:
+                self._last_dash_hk_sig = hk_sig
+                self._dashboard.update_hotkey_cheat_sheet(hk_rows)
 
-        surv_hud, surv_alert = self._survival_page.summary_for_hud()
-        self._dashboard.update_survival_status(
-            sim_running=self._is_running,
-            monitoring=self._survival_page.is_monitoring,
-            summary_text=surv_hud,
-            alert_active=surv_alert,
-        )
+            rem_sig = tuple((r.get("physical", ""), r.get("key", ""), r.get("note", "")) for r in remarks_list)
+            if force_full or rem_sig != self._last_dash_remarks_sig:
+                self._last_dash_remarks_sig = rem_sig
+                self._dashboard.update_hardware_remarks(remarks_list)
 
-        # 7. 迷你置頂 HUD
-        hint_parts = [f"{fslot.hotkey_display}跟隨"]
-        if route_hk_disp:
-            hint_parts.append(f"{route_hk_disp}切主控")
-        if stop_hk_disp:
-            hint_parts.append(f"{stop_hk_disp}急停")
-        self._hud.update_state(
-            sim_running=self._is_running,
-            active_player=self._active_player,
-            follow_summary=follow_hud,
-            follow_active=follow_active,
-            macro_summary=macro_hud,
-            macro_active=bool(active_macros),
-            survival_summary=surv_hud,
-            survival_alert=surv_alert,
-            hotkey_hint=" · ".join(hint_parts),
-        )
+            self._dashboard.update_survival_status(
+                sim_running=self._is_running,
+                monitoring=self._survival_page.is_monitoring,
+                summary_text=surv_hud,
+                alert_active=surv_alert,
+            )
+
+        # 7. 迷你置頂 HUD（僅當 HUD 可見時更新）
+        if hud_visible:
+            hint_parts = [f"{fslot.hotkey_display}跟隨"]
+            if route_hk_disp:
+                hint_parts.append(f"{route_hk_disp}切主控")
+            if stop_hk_disp:
+                hint_parts.append(f"{stop_hk_disp}急停")
+            self._hud.update_state(
+                sim_running=self._is_running,
+                active_player=self._active_player,
+                follow_summary=follow_hud,
+                follow_active=follow_active,
+                macro_summary=macro_hud,
+                macro_active=bool(active_macros),
+                survival_summary=surv_hud,
+                survival_alert=surv_alert,
+                hotkey_hint=" · ".join(hint_parts),
+            )
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_all_status_views(force_full=True)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._ritual_page.stop_bot()

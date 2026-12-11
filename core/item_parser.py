@@ -429,6 +429,12 @@ class ModCondition:
         if self.is_regex:
             if not re.search(self.pattern, mod.text, re.IGNORECASE):
                 return False
+        elif "#" in self.pattern:
+            # 支援 GGG 官方詞綴佔位符 '#'（例如「增加#%精魂」精準匹配「增加41%精魂」）
+            parts = [re.sub(r"\\ ", r"\\s*", re.escape(p)) for p in self.pattern.split("#")]
+            rx = r"\s*[+-]?\d+(?:\.\d+)?\s*".join(parts)
+            if not re.search(rx, mod.text, re.IGNORECASE):
+                return False
         else:
             if self.pattern.lower() not in mod.text.lower():
                 return False

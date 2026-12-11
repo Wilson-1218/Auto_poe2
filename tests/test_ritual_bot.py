@@ -79,6 +79,16 @@ def test_price_db_cache_roundtrip_and_zh_lookup(tmp_path: Path) -> None:
     assert p_omen is not None and p_omen.price_exalted == 50.0
     assert p_helm is not None and p_helm.price_exalted == 3.0
 
+    # 驗證 API 目錄輸出（依 Divine 價高→低）與反向中文化
+    catalog = db2.list_catalog_items()
+    assert len(catalog) == 3
+    assert catalog[0].name_en == "Headhunter"
+    assert catalog[0].name_zh == "獵首"
+    assert catalog[0].group == "unique"
+    assert catalog[1].name_en == "Omen of Dextral Exaltation"
+    assert catalog[1].group == "ritual"
+    assert db2.translate_to_chinese("Headhunter") == "獵首"
+
 
 def test_evaluate_ritual_item_defer_first_vs_final_page(tmp_path: Path) -> None:
     db = _make_mock_price_db(tmp_path)

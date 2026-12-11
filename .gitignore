@@ -46,5 +46,6 @@ User_remarks/
 drivers/*.exe
 drivers/*.part
 
-# 線上物價快取（啟動／更新時自動生成）
+# 線上物價與詞綴快取（啟動／更新時自動生成）
 config/poe2_price_cache.json
+config/poe2_mod_cache.json

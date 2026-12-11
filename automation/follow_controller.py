@@ -49,6 +49,8 @@ STATUS_TEXT: dict[str, str] = {
     "recovering_stuck": "卡牆脫困中",
     "at_target":        "已到達目標",
     "paused_menu":      "介面開啟（已暫停）",
+    "paused_macro":     "巨集禮讓中（暫停）",
+    "paused_focus":     "非遊戲視窗（暫停）",
     "coasting":         "維持方向（短暫失明）",
     "no_target":        "找不到目標",
     "no_self":          "找不到自身",
@@ -63,6 +65,8 @@ STATUS_COLOR: dict[str, tuple[str, str]] = {
     "recovering_stuck": ("#5A4A10", "#F0C840"),
     "at_target":        ("#1A5A9A", "#3A9AE0"),
     "paused_menu":      ("#3B3A54", "#A78BFA"),
+    "paused_macro":     ("#3B3A54", "#F3D18E"),
+    "paused_focus":     ("#3B3A54", "#94A3B8"),
     "coasting":         ("#1A4A35", "#44DD88"),
     "no_target":        ("#8A5A00", "#D4920A"),
     "no_self":          ("#8A5A00", "#D4920A"),
@@ -138,7 +142,7 @@ class FollowController:
         self.lookahead_px: int = 18
 
         # ── 失明保護與逾時 ───────────────────────────────────────────
-        self.lost_timeout_sec: float = 30.0
+        self.lost_timeout_sec: float = 0.0         # 預設 0（永不自停，失明歸零搖桿待命並於重見後自動恢復）
         self.coast_stick_sec: float = 0.8
         self.auto_pause_on_menu: bool = False      # 開啟全螢幕介面（倉庫／天賦／輿圖）自動暫停
 
@@ -173,6 +177,8 @@ class FollowController:
         self._leader_dir: Optional[Tuple[float, float]] = None
         self._menu_absent_streak: int = 0
         self._holding_at_target: bool = False
+        self._external_paused: bool = False
+        self._external_pause_reason: str = "paused_macro"
 
         self._last_blink_at: Optional[float] = None
         self._blink_release_at: Optional[float] = None
@@ -237,8 +243,42 @@ class FollowController:
             self._holding_at_target = False
             self._reset_stuck_state()
 
+    @property
+    def is_externally_paused(self) -> bool:
+        with self._role_lock:
+            return self._external_paused
+
+    def set_external_pause(self, paused: bool, *, reason: str = "paused_macro") -> None:
+        """
+        執行緒安全的零延遲外部暫停／恢復（供巨集禮讓與前景視窗保護使用）。
+        不停止執行緒、不重建 SharedFollowVision，徹底杜絕快速連發巨集時的停止競態條件。
+        """
+        with self._role_lock:
+            new_p = bool(paused)
+            if new_p:
+                self._external_pause_reason = reason if reason in STATUS_TEXT else "paused_macro"
+            if new_p and not self._external_paused:
+                self._external_paused = True
+                self._release_blink_immediate()
+                self._reset_stick()
+                self._last_stick_xy = None
+                self._smoothed_stick_xy = None
+                self._coast_started_at = None
+                self._holding_at_target = False
+                self._reset_stuck_state()
+            elif not new_p and self._external_paused:
+                self._external_paused = False
+                self._last_process_at = None
+                self._holding_at_target = False
+                self._reset_stuck_state()
+        sv = self.shared_vision
+        if sv is not None and hasattr(sv, "set_paused"):
+            sv.set_paused(bool(paused) and reason == "paused_focus")
+
     def stop(self, *, join: bool = False, join_timeout: float = 1.0) -> None:
         self._stop_evt.set()
+        with self._role_lock:
+            self._external_paused = False
         self._release_blink_immediate()
         self._reset_runtime_state()
         self._reset_stick()
@@ -282,6 +322,10 @@ class FollowController:
         if shared is not None:
             shared.set_minimap_region(self.minimap_region)
             shared.set_minimap_palette(self.minimap_palette)
+            if hasattr(shared, "set_target_fps"):
+                shared.set_target_fps(self.update_fps)
+            if hasattr(shared, "set_paused"):
+                shared.set_paused(False)
             shared.attach()
         else:
             local_vision = HybridFollowVision(
@@ -292,6 +336,7 @@ class FollowController:
 
         self._reset_runtime_state()
         lost_since: Optional[float] = None
+        idle_at_target_since: Optional[float] = None
         prof_env = os.environ.get("AUTO_POE2_PROFILE_FOLLOW", "").strip().lower()
         profile_follow = prof_env in ("1", "true", "yes")
         report_active = self.reporter is not None and getattr(
@@ -303,6 +348,22 @@ class FollowController:
         try:
             while not self._stop_evt.is_set():
                 t0 = time.perf_counter()
+                with self._role_lock:
+                    ext_paused = self._external_paused
+                    ext_reason = self._external_pause_reason
+                if ext_paused:
+                    lost_since = None
+                    paused_st = FollowState(
+                        source="pause",
+                        status=ext_reason,
+                        fps=0.0,
+                        blink_enabled=self.blink_enabled,
+                    )
+                    if self.on_update:
+                        self.on_update(paused_st)
+                    self._stop_evt.wait(min(interval, 0.05))
+                    continue
+
                 try:
                     ta0 = time.perf_counter()
                     if shared is not None:
@@ -407,6 +468,13 @@ class FollowController:
                     if self.on_update:
                         self.on_update(fstate)
 
+                    # 副手穩定停步到位超過 1.5 秒時自動微降頻省電，一拉開距離立刻全速恢復
+                    if fstate.status == "at_target":
+                        if idle_at_target_since is None:
+                            idle_at_target_since = time.perf_counter()
+                    else:
+                        idle_at_target_since = None
+
                     if profile_follow and prof_acc["frames"] > 0:
                         nowp = time.perf_counter()
                         if nowp - prof_last_print >= 5.0:
@@ -435,11 +503,19 @@ class FollowController:
                     if self.on_error:
                         self.on_error(str(exc))
 
-                sleep_t = interval - (time.perf_counter() - t0)
+                cur_interval = 1.0 / max(self.update_fps, 1.0)
+                if (
+                    idle_at_target_since is not None
+                    and (time.perf_counter() - idle_at_target_since) >= 1.5
+                ):
+                    cur_interval = min(0.20, cur_interval * 1.8)
+                sleep_t = cur_interval - (time.perf_counter() - t0)
                 if sleep_t > 0:
                     self._stop_evt.wait(sleep_t)
         finally:
             if shared is not None:
+                if hasattr(shared, "set_paused"):
+                    shared.set_paused(False)
                 shared.detach()
 
         if self.reporter is not None and getattr(self.reporter, "active", False):

@@ -182,6 +182,68 @@ WAYSTONE_TAB_12X8_1080 = GridSpec(
     anchor="left",
 )
 
+# 釘選倉庫頁下拉清單預設 1080p 座標（實測 Stock_preview/*.png 校準，可由 UI 一鍵校準覆寫）
+STASH_DROPDOWN_TABS_1080: dict[str, tuple[int, int]] = {
+    "currency": (760, 102),
+    "waystone_map": (760, 290),
+    "ritual": (760, 412),
+    "waystone_folder": (760, 582),
+}
+
+# 地圖倉內 T1～T16 階級按鈕 1080p 中心座標（2 列 × 8 欄，實測 waystone.png 校準）
+WAYSTONE_TIER_SLOTS_1080: dict[int, tuple[int, int]] = {
+    **{t: (87 + (t - 1) * 70, 182) for t in range(1, 9)},
+    **{t: (87 + (t - 9) * 70, 247) for t in range(9, 17)},
+}
+
+# 地圖倉內階級子頁 1～6 按鈕 1080p 中心座標（實測 waystone.png 校準）
+WAYSTONE_MAP_SUBTABS_1080: tuple[tuple[int, int], ...] = tuple(
+    (184 + i * 60, 319) for i in range(6)
+)
+
+# WayStones 資料夾內子頁 1～6 按鈕 1080p 中心座標（實測 folder.png 校準）
+WAYSTONE_FOLDER_SUBTABS_1080: tuple[tuple[int, int], ...] = tuple(
+    (183 + i * 59, 144) for i in range(6)
+)
+
+# 祭祀倉庫頁預兆格 1080p 中心座標（優先列出混沌換界石四預兆槽位，再列其餘預兆槽作為改版備援）
+RITUAL_STASH_OMEN_SLOTS_1080: tuple[tuple[int, int], ...] = (
+    # 第 4 列右側（混沌石區下方 4 格：混沌數量／稀有度／怪物／效用之兆）
+    (344, 424),
+    (406, 424),
+    (468, 424),
+    (530, 424),
+    # 第 3 列右側（混沌石區上方 3 格）
+    (344, 366),
+    (406, 366),
+    (468, 366),
+    # 其餘預兆槽位（備援掃描）
+    (222, 266),
+    (369, 266),
+    (431, 266),
+    (132, 366),
+    (194, 366),
+    (256, 366),
+    (38, 424),
+    (163, 424),
+    (225, 424),
+    (148, 509),
+    (210, 509),
+    (297, 509),
+    (359, 509),
+    (447, 509),
+    (509, 509),
+    (148, 594),
+    (210, 594),
+    (132, 694),
+    (194, 694),
+    (256, 694),
+    (344, 694),
+    (406, 694),
+    (468, 694),
+    (530, 694),
+)
+
 # 通貨倉 1080p 常用做裝通貨與中央置放格中心座標（實測 currency.png 校準，新季若有變動可直接更新此表）
 CURRENCY_TAB_SLOTS_1080: dict[str, tuple[int, int]] = {
     "transmute_1": (63, 178),

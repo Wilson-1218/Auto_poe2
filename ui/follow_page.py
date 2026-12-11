@@ -12,6 +12,7 @@ PySide6 Qt6 自動跟隨 v2 頁面（單一統一跟隨槽 + 隨 F9 主控自動
 from __future__ import annotations
 
 import logging
+import time
 from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, QTimer
@@ -71,6 +72,32 @@ from vision.shared_follow_vision import SharedFollowVision
 logger = logging.getLogger(__name__)
 
 _BLINK_BUTTON_CHOICES: tuple[str, ...] = ("A", "B", "X", "Y")
+_BODY_UNIT_PX_1080 = 100.0
+_MINIMAP_WALL_TO_BODY = 8.5 / _BODY_UNIT_PX_1080
+
+
+def format_screen_body_dist(
+    px: int | float, *, with_tier: bool = False, with_screen_pct: bool = False
+) -> str:
+    """將 1080p 像素距離換算為直觀的「身位」（1 身位 ≈ 1 個角色高度 = 100px）。"""
+    v = float(px)
+    bodies = v / _BODY_UNIT_PX_1080
+    if with_tier:
+        tag = "貼身" if v <= 80 else ("近距" if v <= 170 else ("中距" if v <= 260 else "遠距"))
+        return f"{bodies:.1f} 身位 ({tag})"
+    if with_screen_pct:
+        pct = int(round(v / 1080.0 * 100.0))
+        return f"{bodies:.1f} 身位 ({pct}%屏)"
+    return f"{bodies:.1f} 身位"
+
+
+def format_wall_margin_body(mm_px: int) -> str:
+    """將小地圖軟牆安全距換算為直觀文字＋等效身位。"""
+    if mm_px <= 0:
+        return "貼牆 (0)"
+    bodies = mm_px * _MINIMAP_WALL_TO_BODY
+    tag = "窄距" if mm_px <= 5 else ("標準" if mm_px <= 11 else "寬鬆")
+    return f"{tag} ({bodies:.1f}身位)"
 
 
 class FollowSlotWidget(QWidget):
@@ -113,6 +140,9 @@ class FollowSlotWidget(QWidget):
         self._preview_counter: int = 0
         self._loading: bool = False
         self._last_state: Optional[FollowState] = None
+        self._last_badge_key: tuple[str, str] = ("", "")
+        self._last_parent_notify_at: float = 0.0
+        self._last_notified_status: str = ""
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -175,15 +205,17 @@ class FollowSlotWidget(QWidget):
         return self._last_state
 
     def status_summary_line(self) -> str:
-        if self._was_running_before_macro:
-            return f"⏸ {self.direction_short} · 巨集暫時禮讓中（播完自動恢復）"
         if not self.is_follow_running:
             return f"○ 待命 · {self.direction_short}（控制器 {self.controller_index + 1}）"
+        if self._macro_pause_owners:
+            if "__focus__" in self._macro_pause_owners:
+                return f"⏸ {self.direction_short} · 非遊戲視窗暫停中（切回即續）"
+            return f"⏸ {self.direction_short} · 巨集暫時禮讓中（播完即續）"
         st = self._last_state
         if st is None:
             return f"● {self.direction_short} · 啟動中…"
         txt = STATUS_TEXT.get(st.status, st.status)
-        return f"● {self.direction_short} · {txt} · {st.source.upper()} · {st.distance:.0f}px"
+        return f"● {self.direction_short} · {txt} · {st.source.upper()} · {st.distance / _BODY_UNIT_PX_1080:.1f} 身位"
 
     def set_shared_vision(self, shared: Optional[SharedFollowVision]) -> None:
         self._shared_vision = shared
@@ -210,28 +242,51 @@ class FollowSlotWidget(QWidget):
         self._notify_parent()
 
     def pause_for_macro(self, owner_id: str) -> None:
-        """當巨集輪次作用於目前副手控制器時暫停跟隨，並記住恢復旗標。"""
-        if self._ctrl is None:
+        """
+        當巨集輪次或前景保護需要短暫讓路時，直接設定零延遲外部暫停旗標
+        （不停止執行緒、不重建視覺擷取，杜絕快速連發巨集造成跟隨意外中止）。
+        """
+        if self._ctrl is None or not self._ctrl.is_running:
             return
-        if self._ctrl.is_running:
-            self._was_running_before_macro = True
-            self._macro_pause_owners.add(owner_id)
-            self._ctrl.stop(join=True)
-            if self._controller_gate is not None:
-                self._controller_gate.release(self.controller_index, "follow", "follow_0")
-            self._refresh_start_btn()
-            self._set_status_badge("stopped", extra="（巨集禮讓中）")
-            self._notify_parent()
-        elif self._was_running_before_macro:
-            self._macro_pause_owners.add(owner_id)
+        self._macro_pause_owners.add(owner_id)
+        reason = "paused_focus" if "__focus__" in self._macro_pause_owners else "paused_macro"
+        self._ctrl.set_external_pause(True, reason=reason)
+        if self._controller_gate is not None:
+            self._controller_gate.release(self.controller_index, "follow", "follow_0")
+        self._set_status_badge(reason)
+        self._notify_parent()
 
     def resume_after_macro(self, owner_id: str) -> None:
-        """當所有禮讓來源巨集結束後，自動在目前副手控制器上恢復跟隨。"""
+        """當所有禮讓來源（巨集／前景保護）皆解除後，即時於下一幀恢復跟隨。"""
+        if owner_id not in self._macro_pause_owners:
+            return
         self._macro_pause_owners.discard(owner_id)
-        if not self._macro_pause_owners and self._was_running_before_macro:
-            self._was_running_before_macro = False
-            if self._ctrl is not None and not self._ctrl.is_running:
-                self._start_follow(play_sound=False)
+        if self._ctrl is None or not self._ctrl.is_running:
+            return
+        if not self._macro_pause_owners:
+            if self._controller_gate is not None:
+                self._controller_gate.claim(self.controller_index, "follow", "follow_0")
+            self._ctrl.set_external_pause(False)
+            self._notify_parent()
+        else:
+            reason = "paused_focus" if "__focus__" in self._macro_pause_owners else "paused_macro"
+            self._ctrl.set_external_pause(True, reason=reason)
+            self._set_status_badge(reason)
+            self._notify_parent()
+
+    def clear_macro_pauses(self) -> None:
+        """急停所有巨集時清除全部巨集禮讓旗標（保留前景保護狀態），避免殘留鎖定。"""
+        had_focus = "__focus__" in self._macro_pause_owners
+        self._macro_pause_owners = {"__focus__"} if had_focus else set()
+        if self._ctrl is not None and self._ctrl.is_running:
+            if not self._macro_pause_owners:
+                if self._controller_gate is not None:
+                    self._controller_gate.claim(self.controller_index, "follow", "follow_0")
+                self._ctrl.set_external_pause(False)
+            else:
+                self._ctrl.set_external_pause(True, reason="paused_focus")
+                self._set_status_badge("paused_focus")
+            self._notify_parent()
 
     def on_simulation_start(self) -> None:
         mgr = self._get_manager()
@@ -402,6 +457,9 @@ class FollowSlotWidget(QWidget):
         sl.setContentsMargins(14, 12, 14, 12)
         sl.setSpacing(8)
         sl.addWidget(make_label("移動、站位與尋路參數", "h2"))
+        sl.addWidget(
+            make_label("1080p 基準：1 身位 ≈ 1 個角色高度（100px），半個畫面約 5.4 身位", "muted")
+        )
 
         stance_row = QHBoxLayout()
         stance_row.setSpacing(8)
@@ -414,19 +472,34 @@ class FollowSlotWidget(QWidget):
         sl.addLayout(stance_row)
 
         self._sliders: dict[str, tuple[QSlider, QLabel, Callable[[int], str]]] = {}
-        self._add_slider(sl, "stop_dist", "停步距離（1080p px）", 40, 350, 130, lambda v: f"{v} px")
-        self._add_slider(sl, "stance_off", "後方安全偏移距離", 80, 360, 180, lambda v: f"{v} px")
+        self._add_slider(
+            sl, "stop_dist", "停步距離（身位）", 40, 350, 130,
+            lambda v: format_screen_body_dist(v, with_tier=True),
+        )
+        self._sliders["stop_dist"][0].setToolTip("副手距離主控小於此身位即停步（1 身位 ≈ 1 角色高度 = 100px）")
+        self._add_slider(
+            sl, "stance_off", "後方安全偏移距離", 80, 360, 180,
+            lambda v: format_screen_body_dist(v, with_screen_pct=True),
+        )
+        self._sliders["stance_off"][0].setToolTip("「後方安全站位」模式下，副手與主控拉開的身後偏移距離")
         self._add_slider(sl, "fps", "跟隨刷新率（Hz）", 5, 20, 12, lambda v: f"{v} Hz")
         self._add_slider(sl, "mag", "左搖桿推桿幅度", 30, 100, 100, lambda v: f"{v/100:.2f}")
         self._add_slider(sl, "smooth", "方向平滑時間（秒）", 0, 25, 8, lambda v: f"{v/100:.2f} s")
-        self._add_slider(sl, "margin", "A* 軟牆安全距離", 0, 18, 8, lambda v: f"{v} px")
+        self._add_slider(
+            sl, "margin", "A* 軟牆避障安全距", 0, 18, 8,
+            format_wall_margin_body,
+        )
+        self._sliders["margin"][0].setToolTip("繞牆尋路時與牆壁保持的最小間距（值越大越不容易卡牆角，但窄門通過較保守）")
         self._add_slider(
             sl, "coast", "雙源失明維持", 0, 15, 8,
             lambda v: f"{v/10:.1f} s" if v > 0 else "關閉",
         )
         self._add_slider(
-            sl, "timeout", "失追自動停止逾時", 0, 120, 30,
-            lambda v: f"{v} s" if v > 0 else "關閉",
+            sl, "timeout", "失追自動停止逾時", 0, 120, 0,
+            lambda v: f"{v} s" if v > 0 else "關閉（永不自停）",
+        )
+        self._sliders["timeout"][0].setToolTip(
+            "建議設為 0（關閉）：短暫失追時僅歸零搖桿待命，重見角色立刻自動恢復；若設 >0 秒則連續失追超過該秒數後會自動停止跟隨"
         )
         left_col.addWidget(slider_card)
 
@@ -439,18 +512,22 @@ class FollowSlotWidget(QWidget):
 
         cb_row = QHBoxLayout()
         self._stuck_cb = QCheckBox("卡牆自動側移脫困")
+        self._stuck_cb.setToolTip("偵測到副手持續移動卻未拉近距離時，自動往側邊繞行脫困")
         self._stuck_cb.toggled.connect(lambda _: self._on_ui_changed())
         cb_row.addWidget(self._stuck_cb)
 
         self._invert_cb = QCheckBox("反轉 Y 軸")
+        self._invert_cb.setToolTip("若副手上下移動方向相反時勾選（一般保持關閉）")
         self._invert_cb.toggled.connect(lambda _: self._on_ui_changed())
         cb_row.addWidget(self._invert_cb)
 
         self._debug_cb = QCheckBox("置頂偵錯窗")
+        self._debug_cb.setToolTip("顯示小地圖即時紅／藍定位框與向量，方便調參或排查小地圖配色")
         self._debug_cb.toggled.connect(self._on_debug_toggled)
         cb_row.addWidget(self._debug_cb)
 
         self._report_cb = QCheckBox("回報模式")
+        self._report_cb.setToolTip("於終端輸出詳細偵測數值紀錄（平常關閉以節省效能）")
         self._report_cb.toggled.connect(lambda _: self._on_ui_changed())
         cb_row.addWidget(self._report_cb)
         cb_row.addStretch()
@@ -458,6 +535,7 @@ class FollowSlotWidget(QWidget):
 
         menu_row = QHBoxLayout()
         self._menu_pause_cb = QCheckBox("開啟全螢幕介面（倉庫／天賦／輿圖／過場）自動暫停跟隨")
+        self._menu_pause_cb.setToolTip("偵測不到小地圖時自動放開左搖桿，避免開倉庫或讀取畫面時人物亂走")
         self._menu_pause_cb.toggled.connect(lambda _: self._on_ui_changed())
         menu_row.addWidget(self._menu_pause_cb)
         menu_row.addStretch()
@@ -465,6 +543,7 @@ class FollowSlotWidget(QWidget):
 
         blink_row = QHBoxLayout()
         self._blink_cb = QCheckBox("路徑感知遠距閃現")
+        self._blink_cb.setToolTip("副手與主控距離超過右側門檻且前方暢通時，自動按指定位移技追上")
         self._blink_cb.toggled.connect(lambda _: self._on_ui_changed())
         blink_row.addWidget(self._blink_cb)
 
@@ -478,7 +557,9 @@ class FollowSlotWidget(QWidget):
         self._blink_dist_sl = QSlider(Qt.Orientation.Horizontal)
         self._blink_dist_sl.setRange(250, 800)
         self._blink_dist_sl.setValue(450)
-        self._blink_dist_lbl = make_label("450px", "mono")
+        self._blink_dist_sl.setToolTip("副手與主控距離超過此身位（約畫面比例）且前方無牆時觸發閃現追趕")
+        self._blink_dist_lbl = make_label(format_screen_body_dist(450, with_screen_pct=True), "mono")
+        self._blink_dist_lbl.setMinimumWidth(116)
         self._blink_dist_sl.valueChanged.connect(self._on_blink_slider)
         blink_row.addWidget(self._blink_dist_sl, 1)
         blink_row.addWidget(self._blink_dist_lbl)
@@ -593,7 +674,7 @@ class FollowSlotWidget(QWidget):
         sl.setRange(lo, hi)
         sl.setValue(val)
         val_lbl = make_label(fmt(val), "mono")
-        val_lbl.setFixedWidth(64)
+        val_lbl.setFixedWidth(124)
         val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         sl.valueChanged.connect(lambda v, k=key: self._on_slider_val(k, v))
         row.addWidget(sl, 1)
@@ -608,7 +689,9 @@ class FollowSlotWidget(QWidget):
             self._schedule_save()
 
     def _on_blink_slider(self) -> None:
-        self._blink_dist_lbl.setText(f"{self._blink_dist_sl.value()}px")
+        self._blink_dist_lbl.setText(
+            format_screen_body_dist(self._blink_dist_sl.value(), with_screen_pct=True)
+        )
         self._blink_cd_lbl.setText(f"{self._blink_cd_sl.value() / 10:.1f}s")
         if not self._loading:
             self._schedule_save()
@@ -652,7 +735,7 @@ class FollowSlotWidget(QWidget):
             self._sliders["smooth"][0].setValue(int(round(float(cfg.get("stick_smoothing_sec", 0.08)) * 100)))
             self._sliders["margin"][0].setValue(int(cfg.get("wall_margin_px", 8)))
             self._sliders["coast"][0].setValue(int(round(float(cfg.get("coast_stick_sec", 0.8)) * 10)))
-            self._sliders["timeout"][0].setValue(int(cfg.get("lost_timeout_sec", 30)))
+            self._sliders["timeout"][0].setValue(int(cfg.get("lost_timeout_sec", 0)))
 
             self._stuck_cb.setChecked(bool(cfg.get("stuck_recovery_enabled", True)))
             self._invert_cb.setChecked(bool(cfg.get("invert_y", False)))
@@ -720,6 +803,7 @@ class FollowSlotWidget(QWidget):
         if self._shared_vision is not None:
             self._shared_vision.set_minimap_region(self._minimap_region)
             self._shared_vision.set_minimap_palette(self._selected_palette_key())
+            self._shared_vision.set_target_fps(float(cfg["follow_update_fps"]))
         self._notify_parent()
 
     def _apply_to_controller(self, ctrl: FollowController) -> None:
@@ -918,6 +1002,9 @@ class FollowSlotWidget(QWidget):
             self._reporter = None
             self._ctrl.reporter = None
 
+        self._macro_pause_owners.clear()
+        self._was_running_before_macro = False
+        self._ctrl.set_external_pause(False)
         self._preview_counter = 0
         self._ctrl.include_preview_frame = True
         self._ctrl.start(controller=self.controller_index)
@@ -958,6 +1045,10 @@ class FollowSlotWidget(QWidget):
             set_button_variant(self._start_btn, "success")
 
     def _set_status_badge(self, status: str, extra: str = "") -> None:
+        key = (status, extra)
+        if key == self._last_badge_key:
+            return
+        self._last_badge_key = key
         txt = STATUS_TEXT.get(status, status) + extra
         bg = STATUS_COLOR.get(status, STATUS_COLOR["stopped"])[0]
         self._status_badge.setText(f" {txt} ")
@@ -974,11 +1065,12 @@ class FollowSlotWidget(QWidget):
         if self._ctrl is not None:
             self._ctrl.include_preview_frame = bool(tab_vis or dbg_open)
 
-        self._set_status_badge(state.status)
-        self._source_lbl.setText(f"訊號：{state.source.upper()}")
-        self._stats_lbl.setText(
-            f"FPS: {state.fps:.1f} | {state.distance:.0f}px | {state.analyze_ms:.1f}ms"
-        )
+        if tab_vis:
+            self._set_status_badge(state.status)
+            self._source_lbl.setText(f"訊號：{state.source.upper()}")
+            self._stats_lbl.setText(
+                f"FPS: {state.fps:.1f} | {state.distance / _BODY_UNIT_PX_1080:.1f} 身位 | {state.analyze_ms:.1f}ms"
+            )
 
         self._preview_counter += 1
         if state.frame_bgr is not None and follow_preview_needs_decoded_bgr(
@@ -991,12 +1083,19 @@ class FollowSlotWidget(QWidget):
             if dbg_open and self._debug_win is not None:
                 self._debug_win.update_state(state)
 
-        self._notify_parent()
+        # 狀態切換即時通知；穩定跟隨中節流至 4 Hz 減少主執行緒重繪開銷
+        now_m = time.monotonic()
+        if state.status != self._last_notified_status or (now_m - self._last_parent_notify_at) >= 0.25:
+            self._last_notified_status = state.status
+            self._last_parent_notify_at = now_m
+            self._notify_parent()
 
     def _on_follow_finished(self) -> None:
+        self._macro_pause_owners.clear()
+        self._was_running_before_macro = False
         self._refresh_start_btn()
-        if self._was_running_before_macro:
-            self._set_status_badge("stopped", extra="（巨集禮讓中）")
+        if self._last_state is not None and self._last_state.status == "lost_timeout":
+            self._set_status_badge("lost_timeout")
         else:
             self._set_status_badge("stopped")
         self._notify_parent()
@@ -1078,6 +1177,9 @@ class FollowPage(QWidget):
 
     def resume_after_macro(self, owner_id: str) -> None:
         self._slot.resume_after_macro(owner_id)
+
+    def clear_macro_pauses(self) -> None:
+        self._slot.clear_macro_pauses()
 
     def toggle_follow(self) -> None:
         self._slot.toggle_follow()
