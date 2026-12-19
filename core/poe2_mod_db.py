@@ -90,6 +90,10 @@ class Poe2ModDatabase:
     def count(self) -> int:
         return len(self._entries)
 
+    def all_entries(self) -> list[ModEntry]:
+        """回傳全部已載入的官方詞綴條目清單副本。"""
+        return list(self._entries)
+
     def load_cache(self) -> bool:
         if not self.cache_path.is_file():
             return False

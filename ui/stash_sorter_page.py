@@ -12,8 +12,11 @@ PySide6 Qt6 倉庫清點與分類（Beta · 鍵鼠自動化）雙分頁介面：
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -61,6 +64,7 @@ from automation.stash_sorter_bot import (
     StashSortRule,
     build_plan_a_rules,
     default_plan_a_rules,
+    default_plan_b_5tab_params,
 )
 from core.display_utils import resolve_capture_rect
 from core.grid_layout import STASH_24X24_1080
@@ -68,8 +72,21 @@ from core.hotkey_capture import KeyboardCaptureSession
 from core.hotkey_manager import HotkeyManager
 from core.hotkey_spec import format_hotkey_display, normalize_hotkey_spec
 from core.hotkey_validator import find_hotkey_conflicts
+from core.item_appraiser import (
+    appraisal_rules_path,
+    load_appraisal_config,
+    reload_active_appraisal_config,
+)
 from core.paths import app_base_dir
 from core.poe2_price_db import Poe2PriceDatabase
+from core.poe2_trade_pricer import (
+    BackgroundTradePriceQueue,
+    Poe2TradePricer,
+    TradePriceResult,
+    analyze_trade_price_history,
+    format_calibration_report_markdown,
+    select_low_score_exploration_samples,
+)
 from core.profile_manager import ProfileManager
 from core.screen_capture import mss_raw_to_bgr
 from core.stash_catalog import CATALOG_GROUPS, CatalogEntry, StashCatalog
@@ -110,6 +127,23 @@ _STATUS_BADGE: dict[str, tuple[str, str]] = {
     "failed_take": ("⚠ 取出失敗", "#FBBF24"),
 }
 
+_GRADE_COLORS: dict[str, str] = {
+    "S": "#FACC15",
+    "A": "#4ADE80",
+    "B": "#60A5FA",
+    "C": "#94A0B8",
+}
+
+_APPRAISAL_ACTIONS: tuple[str, ...] = (
+    "高潛力待查價",
+    "機會石底材",
+    "高階做裝胚",
+    "留售／自用",
+    "3合1重鑄",
+    "拆品質／工匠",
+    "拆富豪／賣店",
+)
+
 
 class _NumericTableItem(QTableWidgetItem):
     """支援數值排序（物等／市價）的表格儲存格。"""
@@ -147,6 +181,10 @@ def summarize_rule_conditions(rule: StashSortRule) -> str:
         parts.append(f"洞≥{rule.min_sockets}")
     if rule.min_price_ex > 0:
         parts.append(f"估價≥{rule.min_price_ex:.0f}Ex")
+    if rule.min_score > 0:
+        parts.append(f"評分≥{rule.min_score}")
+    if rule.grades:
+        parts.append("評級:" + "/".join(rule.grades))
     if rule.base_keywords:
         parts.append("關鍵字:" + ",".join(rule.base_keywords[:3]))
     if rule.corrupted_filter == "only_corrupted":
@@ -243,9 +281,16 @@ class StashRuleEditorDialog(QDialog):
         extra_row.addWidget(self._min_sock)
         extra_row.addWidget(make_label("市價≥", "muted"))
         extra_row.addWidget(self._min_ex)
+        self._min_score = QSpinBox()
+        self._min_score.setRange(0, 120)
+        self._min_score.setSpecialValueText("不限")
+        self._min_score.setSuffix("分")
+        self._min_score.setValue(r.min_score)
+        extra_row.addWidget(make_label("評分≥", "muted"))
+        extra_row.addWidget(self._min_score)
         extra_wrap = QWidget()
         extra_wrap.setLayout(extra_row)
-        form.addRow("品質／插槽／估價：", extra_wrap)
+        form.addRow("品質／插槽／估價／評分：", extra_wrap)
 
         self._kw_edit = QLineEdit(", ".join(r.base_keywords))
         self._kw_edit.setPlaceholderText("留空不限；逗號分隔基底或名稱關鍵字，如：重革腰帶, 珠光項鍊")
@@ -300,6 +345,7 @@ class StashRuleEditorDialog(QDialog):
             min_quality=int(self._min_qual.value()),
             min_sockets=int(self._min_sock.value()),
             min_price_ex=float(self._min_ex.value()),
+            min_score=int(self._min_score.value()),
             base_keywords=keywords,
             corrupted_filter=str(self._corr_combo.currentData() or "any"),
             ignore_affinity=self._ignore_aff_cb.isChecked(),
@@ -335,6 +381,20 @@ class StashSorterPage(QWidget):
         self._checked_entry_ids: set[int] = set()
         self._cat_populating: bool = False
         self._pending_pick_targets: list[CatalogEntry] = []
+
+        self._trade_queue = BackgroundTradePriceQueue(
+            catalog=self._catalog,
+            pricer=Poe2TradePricer(price_db=self._price_db),
+            on_item_priced=lambda ent, res: self._dispatcher.post(
+                lambda e=ent, r=res: self._on_trade_item_priced(e, r)
+            ),
+            on_progress=lambda d, t, m: self._dispatcher.post(
+                lambda done=d, tot=t, msg=m: self._on_trade_progress(done, tot, msg)
+            ),
+            on_finished=lambda ok_n, tot, ab: self._dispatcher.post(
+                lambda s=ok_n, t=tot, a=ab: self._on_trade_finished(s, t, a)
+            ),
+        )
 
         self._hk_mgr = HotkeyManager()
         self._hk_session: Optional[KeyboardCaptureSession] = None
@@ -381,6 +441,7 @@ class StashSorterPage(QWidget):
         return format_hotkey_display(self._hotkey_str) if self._hotkey_str else "未設定"
 
     def shutdown_hotkeys(self) -> None:
+        self._trade_queue.stop()
         self._set_exclusive_pause(False)
         if self._hk_session is not None:
             self._hk_session.cancel()
@@ -613,9 +674,17 @@ class StashSorterPage(QWidget):
         rhdr.addWidget(make_label("🗂 分類規則優先順序（由上而下命中即歸類）", "h2"))
         rhdr.addStretch()
 
-        preset_btn = QPushButton("↻ 重置方案 A")
+        preset_b_btn = QPushButton("🌟 5頁智慧模式")
+        set_button_variant(preset_b_btn, "ghost")
+        preset_b_btn.setToolTip(
+            "套用方案 2+3 五頁配置：Temp2 高潛力待查價(≥48分) · Temp3 81+白底/胚 · Temp4 珠寶 · Temp5 飾品 · Temp6 拆解回收"
+        )
+        preset_b_btn.clicked.connect(self._apply_plan_b_5tab_preset)
+        rhdr.addWidget(preset_b_btn)
+
+        preset_btn = QPushButton("↻ 4頁方案 A")
         set_button_variant(preset_btn, "ghost")
-        preset_btn.setToolTip("載入預設方案 A：Temp3 白底/高物等 · Temp4 珠寶 · Temp5 飾品 · Temp6 拆解回收")
+        preset_btn.setToolTip("載入預設 4 頁方案 A：Temp3 白底/高物等 · Temp4 珠寶 · Temp5 飾品 · Temp6 拆解回收")
         preset_btn.clicked.connect(self._reset_plan_a)
         rhdr.addWidget(preset_btn)
 
@@ -625,7 +694,7 @@ class StashSorterPage(QWidget):
         rhdr.addWidget(add_btn)
         rl.addLayout(rhdr)
 
-        # 快速可調參數列（白底物等／非白高物等／飾品物等／高價直收／白底關鍵字）
+        # 快速可調參數列（白底物等／非白高物等／飾品物等／高價直收／Temp2 潛力分流／白底關鍵字）
         param_row1 = QHBoxLayout()
         param_row1.setSpacing(6)
         param_row1.addWidget(make_label("白底物等≥", "muted"))
@@ -661,6 +730,20 @@ class StashSorterPage(QWidget):
         param_row1.addWidget(self._p_high_ex)
         param_row1.addStretch()
         rl.addLayout(param_row1)
+
+        param_row_t2 = QHBoxLayout()
+        param_row_t2.setSpacing(6)
+        self._p_temp2_cb = QCheckBox("🌟 啟用 Temp2 高潛力待查價頁（本地初篩達標先集中進 Temp2，再背景低速查 Trade2）")
+        self._p_temp2_cb.setChecked(False)
+        param_row_t2.addWidget(self._p_temp2_cb)
+        param_row_t2.addWidget(make_label("潛力分≥", "muted"))
+        self._p_pot_score = QSpinBox()
+        self._p_pot_score.setRange(20, 100)
+        self._p_pot_score.setValue(48)
+        self._p_pot_score.setToolTip("本地詞綴協同評分達此門檻（48=A級以上、70=S級）自動分流進 Temp2 待背景查價")
+        param_row_t2.addWidget(self._p_pot_score)
+        param_row_t2.addStretch()
+        rl.addLayout(param_row_t2)
 
         param_row2 = QHBoxLayout()
         param_row2.setSpacing(6)
@@ -839,6 +922,22 @@ class StashSorterPage(QWidget):
         self._cat_rar_combo.currentIndexChanged.connect(lambda _: self._apply_catalog_filter())
         row2.addWidget(self._cat_rar_combo)
 
+        row2.addWidget(make_label("評級：", "muted"))
+        self._cat_grade_combo = QComboBox()
+        self._cat_grade_combo.addItem("全部", "")
+        for gk, gl in (("S", "S 級（頂級）"), ("A", "A 級（高潛力）"), ("B", "B 級（可用）"), ("C", "C 級（拆/重鑄）")):
+            self._cat_grade_combo.addItem(gl, gk)
+        self._cat_grade_combo.currentIndexChanged.connect(lambda _: self._apply_catalog_filter())
+        row2.addWidget(self._cat_grade_combo)
+
+        row2.addWidget(make_label("建議：", "muted"))
+        self._cat_action_combo = QComboBox()
+        self._cat_action_combo.addItem("全部處置", "")
+        for act in _APPRAISAL_ACTIONS:
+            self._cat_action_combo.addItem(act, act)
+        self._cat_action_combo.currentIndexChanged.connect(lambda _: self._apply_catalog_filter())
+        row2.addWidget(self._cat_action_combo)
+
         row2.addWidget(make_label("物等≥", "muted"))
         self._cat_ilvl_spin = QSpinBox()
         self._cat_ilvl_spin.setRange(0, 100)
@@ -875,30 +974,52 @@ class StashSorterPage(QWidget):
         self._cat_summary_lbl.setWordWrap(True)
         shdr.addWidget(self._cat_summary_lbl, 1)
 
-        reload_btn = QPushButton("↻ 重載檔案")
+        reload_btn = QPushButton("↻ 重載倉存")
         set_button_variant(reload_btn, "ghost")
         reload_btn.clicked.connect(self._reload_catalog_from_disk)
         shdr.addWidget(reload_btn)
 
-        copy_cat_btn = QPushButton("📋 複製篩選結果")
+        reapp_btn = QPushButton("🔄 熱重載評分")
+        set_button_variant(reapp_btn, "ghost")
+        reapp_btn.setToolTip(
+            "重新讀取 config/item_appraisal_rules.json 並立即重算全倉 S/A/B/C 評分與處置建議（免重開程式）"
+        )
+        reapp_btn.clicked.connect(self._hot_reload_appraisal_rules)
+        shdr.addWidget(reapp_btn)
+
+        edit_w_btn = QPushButton("📝 評分權重檔")
+        set_button_variant(edit_w_btn, "ghost")
+        edit_w_btn.setToolTip("開啟 config/item_appraisal_rules.json（改完按「🔄 熱重載評分」立即生效）")
+        edit_w_btn.clicked.connect(self._open_appraisal_rules_file)
+        shdr.addWidget(edit_w_btn)
+
+        cal_btn = QPushButton("📊 校準報告")
+        set_button_variant(cal_btn, "ghost")
+        cal_btn.setToolTip(
+            "分析 logs/trade_price_history.jsonl 中的漏網之魚與虛高偏差，匯出並複製 Markdown 報告供 AI Agent 幫你調整權重"
+        )
+        cal_btn.clicked.connect(self._export_calibration_report)
+        shdr.addWidget(cal_btn)
+
+        copy_cat_btn = QPushButton("📋 複製")
         set_button_variant(copy_cat_btn, "ghost")
         copy_cat_btn.clicked.connect(self._copy_catalog_filtered)
         shdr.addWidget(copy_cat_btn)
 
-        exp_cat_btn = QPushButton("💾 匯出 Markdown")
+        exp_cat_btn = QPushButton("💾 匯出")
         set_button_variant(exp_cat_btn, "ghost")
         exp_cat_btn.clicked.connect(self._export_catalog_filtered)
         shdr.addWidget(exp_cat_btn)
 
-        clr_cat_btn = QPushButton("🗑 清空倉存")
+        clr_cat_btn = QPushButton("🗑 清空")
         set_button_variant(clr_cat_btn, "ghost")
         clr_cat_btn.clicked.connect(self._clear_catalog_prompt)
         shdr.addWidget(clr_cat_btn)
         ll.addLayout(shdr)
 
-        # 反向從倉庫挑貨操作列
+        # 反向從倉庫挑貨 + 背景 Trade2 低速查價操作列
         pbar = QHBoxLayout()
-        pbar.setSpacing(8)
+        pbar.setSpacing(6)
         sel_all_btn = QPushButton("☑ 全選篩選")
         set_button_variant(sel_all_btn, "ghost")
         sel_all_btn.clicked.connect(self._select_all_catalog_filtered)
@@ -909,9 +1030,38 @@ class StashSorterPage(QWidget):
         sel_none_btn.clicked.connect(self._clear_catalog_selection)
         pbar.addWidget(sel_none_btn)
 
-        self._pick_dry_cb = QCheckBox("👁 僅定位試跑（只確認物品所在格，不取出）")
+        self._pick_dry_cb = QCheckBox("👁 僅定位試跑")
+        self._pick_dry_cb.setToolTip("只移動滑鼠確認目標物品所在格位，不實際取出至背包")
         self._pick_dry_cb.setChecked(False)
         pbar.addWidget(self._pick_dry_cb)
+
+        self._trade_q_btn = QPushButton("🌐 背景低速查價 (Temp2/潛力)")
+        set_button_variant(self._trade_q_btn, "ghost")
+        self._trade_q_btn.setToolTip(
+            "方案 3 防限流背景查價：每件間隔 11.5 秒慢慢查詢官方 Trade2 直購價並寫入 logs/trade_price_history.jsonl"
+        )
+        self._trade_q_btn.clicked.connect(self._on_start_bg_trade_pricing)
+        pbar.addWidget(self._trade_q_btn)
+
+        self._explore_low_cb = QCheckBox("🎲 20%抽查低分件")
+        self._explore_low_cb.setChecked(True)
+        self._explore_low_cb.setToolTip(
+            "背景查價時自動混入約 20% 尚未查價的 B／高物等 C 級裝備，防止新賽季冷門神詞漏網，並累積校準樣本供 Agent 優化權重"
+        )
+        pbar.addWidget(self._explore_low_cb)
+
+        self._trade_stop_btn = QPushButton("⏹ 停查")
+        set_button_variant(self._trade_stop_btn, "danger")
+        self._trade_stop_btn.setEnabled(False)
+        self._trade_stop_btn.clicked.connect(self._on_stop_bg_trade_pricing)
+        pbar.addWidget(self._trade_stop_btn)
+
+        self._open_trade_url_btn = QPushButton("🔗 市集頁")
+        set_button_variant(self._open_trade_url_btn, "ghost")
+        self._open_trade_url_btn.setToolTip("於瀏覽器開啟目前選中物品的官方 Trade2 查價結果頁")
+        self._open_trade_url_btn.setEnabled(False)
+        self._open_trade_url_btn.clicked.connect(self._on_open_selected_trade_url)
+        pbar.addWidget(self._open_trade_url_btn)
 
         pbar.addStretch()
 
@@ -924,9 +1074,28 @@ class StashSorterPage(QWidget):
         pbar.addWidget(self._pick_btn)
         ll.addLayout(pbar)
 
-        self._cat_table = QTableWidget(0, 10)
+        self._trade_q_lbl = make_label(
+            "🌐 背景 Trade2 查價待命：建議開啟 5 頁模式將高潛力裝備集中放進 Temp2，再於背景每 ~12 秒安全查價（絕不觸發限流）。",
+            "muted",
+        )
+        self._trade_q_lbl.setWordWrap(True)
+        ll.addWidget(self._trade_q_lbl)
+
+        self._cat_table = QTableWidget(0, 11)
         self._cat_table.setHorizontalHeaderLabels(
-            ["選", "分頁", "格位", "分類", "種類", "稀有度", "物等", "物品名稱／基底", "估價(Ex)", "主要詞綴"]
+            [
+                "選",
+                "分頁",
+                "格位",
+                "評級／處置",
+                "種類",
+                "稀有度",
+                "物等",
+                "物品名稱／基底",
+                "市價／Trade2",
+                "估價(Ex)",
+                "主要詞綴",
+            ]
         )
         self._cat_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._cat_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -937,25 +1106,20 @@ class StashSorterPage(QWidget):
         self._cat_table.itemSelectionChanged.connect(self._on_catalog_row_selected)
         self._cat_table.itemChanged.connect(self._on_catalog_item_changed)
         ch = self._cat_table.horizontalHeader()
-        ch.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        ch.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        ch.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        ch.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        ch.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        ch.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        ch.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        for ci in (0, 1, 2, 3, 4, 5, 6, 8, 9):
+            ch.setSectionResizeMode(ci, QHeaderView.ResizeMode.Fixed)
         ch.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
-        ch.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
-        ch.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
-        self._cat_table.setColumnWidth(0, 34)
-        self._cat_table.setColumnWidth(1, 68)
-        self._cat_table.setColumnWidth(2, 56)
-        self._cat_table.setColumnWidth(3, 72)
-        self._cat_table.setColumnWidth(4, 66)
-        self._cat_table.setColumnWidth(5, 66)
-        self._cat_table.setColumnWidth(6, 46)
-        self._cat_table.setColumnWidth(7, 225)
-        self._cat_table.setColumnWidth(8, 70)
+        ch.setSectionResizeMode(10, QHeaderView.ResizeMode.Stretch)
+        self._cat_table.setColumnWidth(0, 32)
+        self._cat_table.setColumnWidth(1, 62)
+        self._cat_table.setColumnWidth(2, 52)
+        self._cat_table.setColumnWidth(3, 132)
+        self._cat_table.setColumnWidth(4, 62)
+        self._cat_table.setColumnWidth(5, 60)
+        self._cat_table.setColumnWidth(6, 44)
+        self._cat_table.setColumnWidth(7, 200)
+        self._cat_table.setColumnWidth(8, 132)
+        self._cat_table.setColumnWidth(9, 64)
         ll.addWidget(self._cat_table, 1)
 
         # 底部選取物品完整詞綴檢視列
@@ -1056,6 +1220,8 @@ class StashSorterPage(QWidget):
             tab=str(self._cat_tab_combo.currentData() or ""),
             group=str(self._cat_group_combo.currentData() or ""),
             rarity=str(self._cat_rar_combo.currentData() or ""),
+            grade=str(self._cat_grade_combo.currentData() or ""),
+            action=str(self._cat_action_combo.currentData() or ""),
             min_ilvl=int(self._cat_ilvl_spin.value()),
             min_price_ex=float(self._cat_ex_spin.value()),
         )
@@ -1086,12 +1252,21 @@ class StashSorterPage(QWidget):
                 mod_snip = " / ".join(e.mods[:2])
                 if len(e.mods) > 2:
                     mod_snip += f" …(+{len(e.mods) - 2})"
+                grade_badge = f"{e.appraisal_grade}({e.appraisal_score}) {e.appraisal_action}"
+                trade_txt = e.trade_price_text or (
+                    f"≈{e.price_ex:.1f} Ex" if e.price_ex >= 0.5 else "—"
+                )
 
                 tooltip_lines = [
                     f"[{e.tab.upper()}] {title}",
                     f"種類：{e.item_class}（{e.category_group}） · 稀有度：{_RARITY_LABELS.get(e.rarity, e.rarity)} · 物等：{e.item_level or '—'}",
+                    f"方案 2 評級：{grade_badge}",
                 ]
-                if e.price_ex >= 0.1:
+                if e.appraisal_reasons:
+                    tooltip_lines.append("評分依據：" + " · ".join(e.appraisal_reasons))
+                if e.trade_price_text:
+                    tooltip_lines.append(f"Trade2 市價：{e.trade_price_text}")
+                elif e.price_ex >= 0.1:
                     tooltip_lines.append(f"估價：≈ {e.price_ex:.1f} Ex ({e.price_div:.3f} Div)")
                 if e.mods:
                     tooltip_lines.append("────────")
@@ -1116,11 +1291,12 @@ class StashSorterPage(QWidget):
                     chk_it,
                     QTableWidgetItem(e.tab.upper()),
                     QTableWidgetItem(pos),
-                    QTableWidgetItem(e.category_group),
+                    _NumericTableItem(grade_badge, float(e.appraisal_score)),
                     QTableWidgetItem(e.item_class),
                     QTableWidgetItem(_RARITY_LABELS.get(e.rarity, e.rarity)),
                     _NumericTableItem(str(e.item_level or "—"), float(e.item_level)),
                     QTableWidgetItem(title),
+                    QTableWidgetItem(trade_txt),
                     _NumericTableItem(
                         f"{e.price_ex:.1f}" if e.price_ex >= 0.1 else "—",
                         float(e.price_ex),
@@ -1128,16 +1304,19 @@ class StashSorterPage(QWidget):
                     QTableWidgetItem(mod_snip or "—"),
                 ]
                 rar_color = QColor(_RARITY_COLORS.get(e.rarity, "#E2E8F0"))
+                grade_color = QColor(_GRADE_COLORS.get(e.appraisal_grade, "#CBD5E1"))
                 for ci, it in enumerate(items):
                     it.setToolTip(tip)
                     it.setData(Qt.ItemDataRole.UserRole, e)
-                    if ci in (0, 1, 2, 3, 4, 5, 6, 8):
+                    if ci in (0, 1, 2, 4, 5, 6, 8, 9):
                         it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     if ci == 1:
                         it.setForeground(QColor("#F3D18E"))
+                    elif ci == 3:
+                        it.setForeground(grade_color)
                     elif ci in (5, 7):
                         it.setForeground(rar_color)
-                    elif ci == 8 and e.price_ex >= 5.0:
+                    elif ci in (8, 9) and (e.price_ex >= 5.0 or "Div" in trade_txt):
                         it.setForeground(QColor("#4ADE80"))
                     self._cat_table.setItem(row_i, ci, it)
         finally:
@@ -1310,7 +1489,147 @@ class StashSorterPage(QWidget):
                 + (f" · 背包滿略過 {report.inv_full_skipped} 件" if report.inv_full_skipped else "")
             )
 
-    def _on_catalog_row_selected(self) -> None:
+    # ── 背景低速 Trade2 查價佇列（方案 3） ───────────────────────────
+
+    def _collect_trade_queue_targets(self) -> tuple[list[CatalogEntry], dict[int, str]]:
+        """
+        回傳 (待查價清單, sample_sources對照表)：
+          - 有勾選 → 查勾選件（sample_source='manual'）
+          - 否則優先查 Temp2 或全倉 S/A 高潛力件（'potential'），
+            若勾選「🎲 20%抽查低分件」則自動穿插 B/C 抽查樣本（'explore_low'）防漏網之魚！
+        """
+        checked = [e for e in self._catalog.entries if id(e) in self._checked_entry_ids]
+        if checked:
+            return checked, {id(e): "manual" for e in checked}
+
+        t2_unpriced = [
+            e for e in self._catalog.entries if e.tab.lower() == "temp2" and not e.trade_checked_at
+        ]
+        if t2_unpriced:
+            primary = t2_unpriced
+        else:
+            t2_all = [e for e in self._catalog.entries if e.tab.lower() == "temp2"]
+            if t2_all:
+                primary = t2_all
+            else:
+                pot_unpriced = [
+                    e
+                    for e in self._catalog.entries
+                    if e.appraisal_action == "高潛力待查價" and not e.trade_checked_at
+                ]
+                if pot_unpriced:
+                    primary = sorted(pot_unpriced, key=lambda x: x.appraisal_score, reverse=True)
+                else:
+                    primary = sorted(
+                        [e for e in self._catalog.entries if e.appraisal_action == "高潛力待查價"],
+                        key=lambda x: x.appraisal_score,
+                        reverse=True,
+                    )
+
+        sources: dict[int, str] = {id(e): "potential" for e in primary}
+        if not primary or not self._explore_low_cb.isChecked():
+            return primary, sources
+
+        explore = select_low_score_exploration_samples(
+            self._catalog.entries, primary, ratio=0.20, max_samples=8
+        )
+        for e in explore:
+            sources[id(e)] = "explore_low"
+
+        # 穿插混合（每 4 件高潛力穿插 1 件低分抽查），不用等整個佇列跑完才驗到低分樣本
+        merged: list[CatalogEntry] = []
+        exp_iter = iter(explore)
+        for idx, item in enumerate(primary, start=1):
+            merged.append(item)
+            if idx % 4 == 0:
+                nxt = next(exp_iter, None)
+                if nxt is not None:
+                    merged.append(nxt)
+        merged.extend(list(exp_iter))
+        return merged, sources
+
+    def _on_start_bg_trade_pricing(self) -> None:
+        if self._trade_queue.is_running:
+            return
+        targets, sources = self._collect_trade_queue_targets()
+        if not targets:
+            self._trade_q_lbl.setText(
+                "🌐 目前沒有待查價的 Temp2 或高潛力（S/A 級）物品；可先掃描倉庫或手動勾選想查的物品。"
+            )
+            return
+        if self._trade_queue.start(targets, sample_sources=sources):
+            self._trade_q_btn.setEnabled(False)
+            self._trade_stop_btn.setEnabled(True)
+
+    def _hot_reload_appraisal_rules(self) -> None:
+        cfg = reload_active_appraisal_config(ensure_file=True)
+        self._catalog.refresh_all_appraisals(cfg, persist=True)
+        self.refresh_catalog_view()
+        self._trade_q_lbl.setText(
+            f"🔄 已熱重載評分權重（自訂詞 {len(cfg.custom_mod_bonuses)} 條 · S≥{cfg.grade_s_min} / A≥{cfg.grade_a_min}）並重算全倉 {len(self._catalog.entries)} 件！"
+        )
+        self._trade_q_lbl.setStyleSheet("color: #4ADE80; font-size: 12px;")
+
+    def _open_appraisal_rules_file(self) -> None:
+        load_appraisal_config(ensure_file=True)
+        path = appraisal_rules_path()
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            else:
+                webbrowser.open(path.as_uri())
+            self._trade_q_lbl.setText(
+                f"📝 已開啟 {path}；修改儲存後點「🔄 熱重載評分」立即套用至全倉！"
+            )
+        except Exception as exc:
+            self._trade_q_lbl.setText(f"⚠ 無法自動開啟檔案（路徑：{path}）：{exc}")
+
+    def _export_calibration_report(self) -> None:
+        analysis = analyze_trade_price_history()
+        md = format_calibration_report_markdown(analysis)
+        out_dir = Path(app_base_dir()) / "logs" / "stash_runs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"appraisal_calibration_{time.strftime('%Y%m%d_%H%M%S', time.localtime())}.md"
+        out_path.write_text(md, encoding="utf-8")
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(md)
+        self._trade_q_lbl.setText(
+            f"📊 已匯出並複製校準報告（有效樣本 {analysis['total_valid']} 筆 · "
+            f"漏網之魚 {len(analysis['false_negatives'])} 件 · 虛高 {len(analysis['false_positives'])} 件）→ {out_path.name}"
+        )
+        self._trade_q_lbl.setStyleSheet("color: #93C5FD; font-size: 12px;")
+
+    def _on_stop_bg_trade_pricing(self) -> None:
+        if self._trade_queue.is_running:
+            self._trade_queue.stop()
+            self._trade_q_lbl.setText("⏳ 正在安全停止背景 Trade2 查價佇列…")
+
+    def _on_trade_progress(self, _done: int, _total: int, msg: str) -> None:
+        self._trade_q_lbl.setText(msg)
+        self._trade_q_lbl.setStyleSheet("color: #93C5FD; font-size: 12px;")
+
+    def _on_trade_item_priced(self, entry: CatalogEntry, res: TradePriceResult) -> None:
+        self._apply_catalog_filter()
+        if res.ok:
+            self._cat_detail_lbl.setText(
+                f"🌐 [{entry.tab.upper()}] {entry.display_title} → Trade2：{res.display_text}"
+            )
+
+    def _on_trade_finished(self, succeeded: int, total: int, aborted: bool) -> None:
+        self._trade_q_btn.setEnabled(True)
+        self._trade_stop_btn.setEnabled(False)
+        self._apply_catalog_filter()
+        if aborted:
+            self._trade_q_lbl.setText(f"⏹ 背景 Trade2 查價已手動停止（已完成 {succeeded}/{total} 件）。")
+            self._trade_q_lbl.setStyleSheet("color: #FBBF24; font-size: 12px;")
+        else:
+            self._trade_q_lbl.setText(
+                f"✅ 背景 Trade2 查價完成：成功查詢 {succeeded}/{total} 件並已寫入倉存總覽！"
+            )
+            self._trade_q_lbl.setStyleSheet("color: #4ADE80; font-size: 12px;")
+
+    def _on_open_selected_trade_url(self) -> None:
         row = self._cat_table.currentRow()
         if row < 0:
             return
@@ -1318,12 +1637,32 @@ class StashSorterPage(QWidget):
         if it is None:
             return
         entry = it.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(entry, CatalogEntry):
+        if isinstance(entry, CatalogEntry) and entry.trade_url:
+            webbrowser.open(entry.trade_url)
+
+    def _on_catalog_row_selected(self) -> None:
+        row = self._cat_table.currentRow()
+        if row < 0:
+            self._open_trade_url_btn.setEnabled(False)
             return
+        it = self._cat_table.item(row, 0)
+        if it is None:
+            self._open_trade_url_btn.setEnabled(False)
+            return
+        entry = it.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(entry, CatalogEntry):
+            self._open_trade_url_btn.setEnabled(False)
+            return
+        self._open_trade_url_btn.setEnabled(bool(entry.trade_url))
         mods_str = " ｜ ".join(entry.mods) if entry.mods else "（無詞綴）"
         pos = f"({entry.col},{entry.row})" if entry.col >= 0 and entry.row >= 0 else "搬運歸檔"
+        reason_str = (
+            f" · 評分：{entry.appraisal_grade}({entry.appraisal_score}) {entry.appraisal_action}"
+            + (f" [{' / '.join(entry.appraisal_reasons[:3])}]" if entry.appraisal_reasons else "")
+        )
+        trade_str = f" · Trade2：{entry.trade_price_text}" if entry.trade_price_text else ""
         self._cat_detail_lbl.setText(
-            f"[{entry.tab.upper()} {pos}] {entry.display_title} (ilvl {entry.item_level or '—'}) — {mods_str}"
+            f"[{entry.tab.upper()} {pos}] {entry.display_title} (ilvl {entry.item_level or '—'}){reason_str}{trade_str} — {mods_str}"
         )
 
     def _reset_catalog_filters(self) -> None:
@@ -1331,6 +1670,8 @@ class StashSorterPage(QWidget):
         self._cat_tab_combo.setCurrentIndex(0)
         self._cat_group_combo.setCurrentIndex(0)
         self._cat_rar_combo.setCurrentIndex(0)
+        self._cat_grade_combo.setCurrentIndex(0)
+        self._cat_action_combo.setCurrentIndex(0)
         self._cat_ilvl_spin.setValue(0)
         self._cat_ex_spin.setValue(0.0)
 
@@ -1469,6 +1810,8 @@ class StashSorterPage(QWidget):
             high_ilvl_threshold=int(self._p_high_ilvl.value()),
             jewelry_min_ilvl=int(self._p_jew_ilvl.value()),
             high_value_ex=float(self._p_high_ex.value()),
+            enable_temp2_staging=self._p_temp2_cb.isChecked(),
+            potential_min_score=int(self._p_pot_score.value()),
         )
 
     def _write_plan_a_params_to_ui(self, params: PlanAParams) -> None:
@@ -1477,6 +1820,8 @@ class StashSorterPage(QWidget):
         self._p_jew_ilvl.setValue(params.jewelry_min_ilvl)
         self._p_high_ex.setValue(params.high_value_ex)
         self._p_white_kw.setText(", ".join(params.white_base_keywords))
+        self._p_temp2_cb.setChecked(bool(params.enable_temp2_staging))
+        self._p_pot_score.setValue(max(20, int(params.potential_min_score or 48)))
 
     def _apply_plan_a_params(self) -> None:
         self._plan_a_params = self._read_plan_a_params_from_ui()
@@ -1492,11 +1837,24 @@ class StashSorterPage(QWidget):
             else "高物等關閉",
             f"飾品≥{self._plan_a_params.jewelry_min_ilvl}",
         ]
+        if self._plan_a_params.enable_temp2_staging:
+            parts.insert(0, f"Temp2潛力≥{self._plan_a_params.potential_min_score}分")
         if self._plan_a_params.high_value_ex > 0:
             parts.insert(0, f"高市價≥{self._plan_a_params.high_value_ex:g}Ex")
         if self._plan_a_params.white_base_keywords:
             parts.append(f"白底關鍵字:{len(self._plan_a_params.white_base_keywords)}項")
         self._set_status(f"✓ 已套用快速分類參數並更新規則表（{' · '.join(parts)}）。", "#4ADE80")
+
+    def _apply_plan_b_5tab_preset(self) -> None:
+        self._plan_a_params = default_plan_b_5tab_params()
+        self._write_plan_a_params_to_ui(self._plan_a_params)
+        self._rules = build_plan_a_rules(self._plan_a_params)
+        self._refresh_rule_table(0)
+        self._save_settings()
+        self._set_status(
+            "🌟 已套用 5 頁智慧模式：Temp2 高潛力待查價(≥48分) · Temp3 81+白底/做裝胚 · Temp4 珠寶 · Temp5 飾品 · Temp6 拆解回收。",
+            "#4ADE80",
+        )
 
     def _reset_plan_a(self) -> None:
         self._plan_a_params = PlanAParams()

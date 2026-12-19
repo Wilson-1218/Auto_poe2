@@ -40,6 +40,7 @@ from core.grid_layout import (
     scale_grid_to_screen,
     scale_point_to_screen,
 )
+from core.item_appraiser import ItemAppraisal, appraise_parsed_item
 from core.item_parser import ParsedItem, parse_poe2_item
 from core.mk_automation import MKAutomationController, SafetyAbortError
 from core.poe2_price_db import Poe2PriceDatabase, PriceEntry
@@ -118,8 +119,17 @@ _CLASS_MIN_FOOTPRINT: dict[str, tuple[int, int]] = {
     "長杖": (2, 4),
     "細杖": (2, 4),
     "雙手錘": (2, 4),
+    "雙手鎚": (2, 4),
     "雙手劍": (2, 4),
     "雙手斧": (2, 4),
+    "單手錘": (2, 3),
+    "單手鎚": (2, 3),
+    "單手劍": (2, 3),
+    "單手斧": (2, 3),
+    "匕首": (1, 3),
+    "爪": (2, 2),
+    "魔符": (2, 3),
+    "陷阱": (2, 2),
     "長矛": (1, 4),
 }
 
@@ -216,6 +226,8 @@ class StashSortRule:
     min_quality: int = 0
     min_sockets: int = 0
     min_price_ex: float = 0.0
+    min_score: int = 0             # 方案 2 本地評分門檻（0=不限；例：48 代表 A/S 級高潛力）
+    grades: list[str] = field(default_factory=list)  # 例：["S", "A"]
     base_keywords: list[str] = field(default_factory=list)
     corrupted_filter: str = "any"  # "any" | "only_corrupted" | "only_uncorrupted"
     ignore_affinity: bool = True   # True=Ctrl+Shift+左鍵強制放目標頁；False=Ctrl+左鍵走親和力
@@ -226,6 +238,7 @@ class StashSortRule:
         *,
         sockets: int = 0,
         price_ex: float = 0.0,
+        appraisal: Optional[ItemAppraisal] = None,
     ) -> bool:
         if not self.enabled:
             return False
@@ -237,9 +250,9 @@ class StashSortRule:
             rar_l = item.rarity.lower()
             if not any(r.strip().lower() == rar_l for r in self.rarities if r.strip()):
                 return False
-        if self.min_ilvl > 0 and item.item_level < self.min_ilvl:
+        if self.min_ilvl > 0 and (item.item_level or 0) < self.min_ilvl:
             return False
-        if self.max_ilvl > 0 and item.item_level > self.max_ilvl:
+        if self.max_ilvl > 0 and (item.item_level or 0) > self.max_ilvl:
             return False
         if self.min_quality > 0 and item.quality < self.min_quality:
             return False
@@ -247,6 +260,14 @@ class StashSortRule:
             return False
         if self.min_price_ex > 0.0 and price_ex < self.min_price_ex:
             return False
+        if self.min_score > 0:
+            sc = appraisal.score if appraisal is not None else 0
+            if sc < self.min_score:
+                return False
+        if self.grades:
+            gr = (appraisal.grade if appraisal is not None else "").upper()
+            if not any(g.strip().upper() == gr for g in self.grades if g.strip()):
+                return False
         if self.corrupted_filter == "only_corrupted" and not item.corrupted:
             return False
         if self.corrupted_filter == "only_uncorrupted" and item.corrupted:
@@ -269,6 +290,8 @@ class StashSortRule:
             "min_quality": int(self.min_quality),
             "min_sockets": int(self.min_sockets),
             "min_price_ex": float(self.min_price_ex),
+            "min_score": int(self.min_score),
+            "grades": list(self.grades),
             "base_keywords": list(self.base_keywords),
             "corrupted_filter": str(self.corrupted_filter),
             "ignore_affinity": bool(self.ignore_affinity),
@@ -287,6 +310,8 @@ class StashSortRule:
             min_quality=int(raw.get("min_quality", 0) or 0),
             min_sockets=int(raw.get("min_sockets", 0) or 0),
             min_price_ex=float(raw.get("min_price_ex", 0.0) or 0.0),
+            min_score=int(raw.get("min_score", 0) or 0),
+            grades=[str(x).upper() for x in (raw.get("grades") or []) if str(x).strip()],
             base_keywords=[str(x) for x in (raw.get("base_keywords") or []) if str(x).strip()],
             corrupted_filter=str(raw.get("corrupted_filter", "any") or "any"),
             ignore_affinity=bool(raw.get("ignore_affinity", True)),
@@ -295,7 +320,7 @@ class StashSortRule:
 
 @dataclass
 class PlanAParams:
-    """方案 A 可調快速分類參數（修改後一鍵套用即自動重組優先規則表）。"""
+    """方案 A / 5 頁智慧方案可調快速分類參數（修改後一鍵套用即自動重組優先規則表）。"""
 
     white_min_ilvl: int = 0          # 白底底材最低物等（例如設 81 → 只收 ilvl≥81 白底，低於 81 交給回收/原頁）
     white_base_keywords: list[str] = field(default_factory=list)  # 白底指定基底（留空=全部白底）
@@ -304,6 +329,9 @@ class PlanAParams:
     high_ilvl_target_tab: str = "temp3"
     high_value_ex: float = 0.0       # >0 時新增最高優先「高市價直收」規則（例如 20 Ex）
     high_value_target_tab: str = "temp3"
+    enable_temp2_staging: bool = False  # True=啟用 5 頁智慧模式：評分 ≥ potential_min_score 進 Temp2 待背景 Trade2 查價
+    potential_min_score: int = 48    # 預設 48（A/S 級高潛力裝備／珠寶／傳奇）
+    potential_target_tab: str = "temp2"
     jewel_target_tab: str = "temp4"
     jewelry_min_ilvl: int = 65       # 飾品（戒／鍊／腰）最低物等門檻
     jewelry_target_tab: str = "temp5"
@@ -318,6 +346,9 @@ class PlanAParams:
             "high_ilvl_target_tab": str(self.high_ilvl_target_tab or "temp3"),
             "high_value_ex": float(self.high_value_ex),
             "high_value_target_tab": str(self.high_value_target_tab or "temp3"),
+            "enable_temp2_staging": bool(self.enable_temp2_staging),
+            "potential_min_score": int(self.potential_min_score),
+            "potential_target_tab": str(self.potential_target_tab or "temp2"),
             "jewel_target_tab": str(self.jewel_target_tab or "temp4"),
             "jewelry_min_ilvl": int(self.jewelry_min_ilvl),
             "jewelry_target_tab": str(self.jewelry_target_tab or "temp5"),
@@ -339,6 +370,9 @@ class PlanAParams:
             high_ilvl_target_tab=str(raw.get("high_ilvl_target_tab", "temp3") or "temp3"),
             high_value_ex=max(0.0, float(raw.get("high_value_ex", 0.0) or 0.0)),
             high_value_target_tab=str(raw.get("high_value_target_tab", "temp3") or "temp3"),
+            enable_temp2_staging=bool(raw.get("enable_temp2_staging", False)),
+            potential_min_score=max(0, int(raw.get("potential_min_score", 48) or 48)),
+            potential_target_tab=str(raw.get("potential_target_tab", "temp2") or "temp2"),
             jewel_target_tab=str(raw.get("jewel_target_tab", "temp4") or "temp4"),
             jewelry_min_ilvl=max(0, int(raw.get("jewelry_min_ilvl", 65) or 0)),
             jewelry_target_tab=str(raw.get("jewelry_target_tab", "temp5") or "temp5"),
@@ -348,9 +382,10 @@ class PlanAParams:
 
 def build_plan_a_rules(params: Optional[PlanAParams] = None) -> list[StashSortRule]:
     """
-    依可調參數產生方案 A 分類規則表：
+    依可調參數產生分類規則表：
+      - 若 enable_temp2_staging=True（方案 2+3 五頁智慧模式）：先將本地評分 ≥ potential_min_score
+        的非白高潛力裝備／珠寶／傳奇集中送往 Temp2，供背景低速 Trade2 API 逐件查價！
       - 白底（normal）嚴格由 white_min_ilvl 與 white_base_keywords 控制，不達標絕不會被高物等／飾品規則誤收！
-      - 若設定 high_value_ex > 0，優先在最頂層加入高價直收規則。
     """
     p = params or PlanAParams()
     rules: list[StashSortRule] = []
@@ -359,8 +394,19 @@ def build_plan_a_rules(params: Optional[PlanAParams] = None) -> list[StashSortRu
         rules.append(
             StashSortRule(
                 name=f"高市價直收（≥ {p.high_value_ex:g} Ex）",
-                target_tab=p.high_value_target_tab,
+                target_tab=p.potential_target_tab if p.enable_temp2_staging else p.high_value_target_tab,
                 min_price_ex=p.high_value_ex,
+                ignore_affinity=True,
+            )
+        )
+
+    if p.enable_temp2_staging and p.potential_min_score > 0:
+        rules.append(
+            StashSortRule(
+                name=f"🌟 高潛力待查價（評分 ≥ {p.potential_min_score} · 送背景 Trade2）",
+                target_tab=p.potential_target_tab,
+                rarities=["magic", "rare", "unique"],
+                min_score=p.potential_min_score,
                 ignore_affinity=True,
             )
         )
@@ -425,6 +471,18 @@ def build_plan_a_rules(params: Optional[PlanAParams] = None) -> list[StashSortRu
     return rules
 
 
+def default_plan_b_5tab_params() -> PlanAParams:
+    """方案 2+3 五頁智慧配置：Temp2 高潛力待查價 · Temp3 81+白底/做裝胚 · Temp4 珠寶 · Temp5 飾品 · Temp6 拆解回收。"""
+    return PlanAParams(
+        white_min_ilvl=81,
+        high_ilvl_threshold=81,
+        jewelry_min_ilvl=65,
+        enable_temp2_staging=True,
+        potential_min_score=48,
+        potential_target_tab="temp2",
+    )
+
+
 def default_plan_a_rules() -> list[StashSortRule]:
     """
     方案 A 預設規則（實戰用途導向 4 頁：Temp3～Temp6）：
@@ -474,10 +532,14 @@ class StashScannedItem:
     target_tab: str
     ignore_affinity: bool
     status: str = "dry_run"  # "dry_run" | "moved" | "kept" | "failed_full" | "failed_take"
+    appraisal: Optional[ItemAppraisal] = None
 
 
 def scanned_item_to_catalog_entry(rec: StashScannedItem, tab: str) -> CatalogEntry:
-    """將掃描紀錄轉換為持久化倉存總覽條目（保留完整詞綴與估價）。"""
+    """將掃描紀錄轉換為持久化倉存總覽條目（保留完整詞綴、評分與估價）。"""
+    ap = rec.appraisal or appraise_parsed_item(
+        rec.item, sockets=rec.sockets, price_ex=rec.price_exalted
+    )
     return CatalogEntry(
         tab=tab.strip().lower(),
         col=int(rec.col),
@@ -497,6 +559,10 @@ def scanned_item_to_catalog_entry(rec: StashScannedItem, tab: str) -> CatalogEnt
         price_div=float(rec.price_divine or 0.0),
         fingerprint=rec.item.fingerprint,
         updated_at=now_timestamp(),
+        appraisal_score=ap.score,
+        appraisal_grade=ap.grade,
+        appraisal_action=ap.action,
+        appraisal_reasons=list(ap.reasons),
     )
 
 
@@ -588,12 +654,12 @@ class StashSorterBot:
             fn(min_sec, max_sec)
 
     def _park_mouse_neutral(self, screen_rect: dict[str, int]) -> None:
-        """將滑鼠移至倉庫與背包之間的中央上方空隙，避免紫游標或懸停提示框干擾佔格偵測。"""
+        """將滑鼠移至倉庫與背包之間的中央上方空隙，等待 1–2 幀讓懸停提示框徹底消退再截圖。"""
         sl = int(screen_rect.get("left", 0))
         st = int(screen_rect.get("top", 0))
         sw = int(screen_rect.get("width", 1920))
         self._mk.move_to(sl + sw // 2, st + 60, jitter_px=4 if self.config.human_mode else 0)
-        self._mk.sleep_jitter(0.035 if self.config.human_mode else 0.025, jitter_ratio=0.15)
+        self._mk.sleep_jitter(0.085 if self.config.human_mode else 0.045, jitter_ratio=0.12)
 
     def _switch_to_tab(
         self,
@@ -683,8 +749,9 @@ class StashSorterBot:
                 div_val = price.price_divine * max(1, item.stack_size)
                 ex_val = price.price_exalted * max(1, item.stack_size)
 
+        appraisal = appraise_parsed_item(item, sockets=sockets, price_ex=ex_val)
         for rule in self.config.rules:
-            if rule.matches(item, sockets=sockets, price_ex=ex_val):
+            if rule.matches(item, sockets=sockets, price_ex=ex_val, appraisal=appraisal):
                 return (
                     rule.name,
                     rule.target_tab,
@@ -766,10 +833,10 @@ class StashSorterBot:
 
             self._park_mouse_neutral(screen_rect)
             init_frame = self._grab_frame(screen_rect)
-            # 保護快照：記錄執行前背包原本已佔用的格子（例如第 0 欄常用通貨），全程絕不觸碰
-            protected_inv = set(
-                detect_occupied_cells(init_frame, inv_grid, frame_origin=frame_origin)
-            )
+            # 保護快照：取前置與切換後兩張畫面背包佔格的交集，徹底免疫單幀特效／提示框閃爍，同時 100% 鎖定真實通貨格
+            pre_inv = set(detect_occupied_cells(pre_frame, inv_grid, frame_origin=frame_origin))
+            init_inv = set(detect_occupied_cells(init_frame, inv_grid, frame_origin=frame_origin))
+            protected_inv = (pre_inv & init_inv) if pre_inv else init_inv
             if protected_inv:
                 self._emit(f"🛡 已鎖定保護背包原有 {len(protected_inv)} 格物品（搬運全程絕不誤動）。")
 
@@ -972,6 +1039,7 @@ class StashSorterBot:
                 rule_name, tgt_tab, ignore_aff, price, div_val, ex_val = self.classify_item(
                     parsed, sockets=sockets
                 )
+                appraisal = appraise_parsed_item(parsed, sockets=sockets, price_ex=ex_val)
                 init_status = (
                     "dry_run"
                     if self.config.dry_run
@@ -990,6 +1058,7 @@ class StashSorterBot:
                     target_tab=tgt_tab,
                     ignore_affinity=ignore_aff,
                     status=init_status,
+                    appraisal=appraisal,
                 )
                 results.append(rec)
                 report.records.append(rec)
@@ -1219,6 +1288,9 @@ class StashSorterBot:
                     break
 
                 remaining = next_remaining
+            # 不同目標分頁之間留一段自然換頁喘息，避免跨頁連續高頻點擊觸發 POE2 伺服器節流
+            if self.config.batch_cooldown_sec > 0:
+                self._mk.sleep_jitter(max(0.65, self.config.batch_cooldown_sec * 1.4))
 
     def _deposit_new_inventory_items(
         self,
@@ -1260,7 +1332,7 @@ class StashSorterBot:
             )
 
         no_progress_streak = 0
-        for _pass in range(4):
+        for _pass in range(6):
             self._park_mouse_neutral(screen_rect)
             frame = self._grab_frame(screen_rect)
             inv_occ = set(detect_occupied_cells(frame, inv_grid, frame_origin=frame_origin))
@@ -1288,8 +1360,8 @@ class StashSorterBot:
                 self._mk.sleep_jitter(max(0.095, self.config.action_delay_sec))
                 self._park_mouse_neutral(screen_rect)
 
-            # 預留 0.14s 讓伺服器同步最後一格存入結果再判是否滿倉
-            self._mk.sleep_jitter(0.14, jitter_ratio=0.05)
+            # 預留 0.16s 讓伺服器同步最後一格存入結果再判是否滿倉
+            self._mk.sleep_jitter(0.16, jitter_ratio=0.05)
             after_f = self._grab_frame(screen_rect)
             after_cnt = len(
                 set(detect_occupied_cells(after_f, inv_grid, frame_origin=frame_origin))
@@ -1299,10 +1371,11 @@ class StashSorterBot:
                 break
             if after_cnt >= before_cnt:
                 no_progress_streak += 1
-                if no_progress_streak >= 2:
+                if no_progress_streak >= 3:
                     break
-                # 若剛遇 POE2 伺服器短暫防洗頻節流（連搬 50+ 件後常見），喘息 0.55s 再重試一次
-                self._mk.sleep_jitter(0.55, jitter_ratio=0.08)
+                # 漸進式退避（0.9s -> 1.6s）：避開 POE2 連搬 80+ 件後的伺服器防洗頻短暫節流，絕不誤判空倉為滿倉
+                backoff = 0.90 if no_progress_streak == 1 else 1.60
+                self._mk.sleep_jitter(backoff, jitter_ratio=0.08)
             else:
                 no_progress_streak = 0
 

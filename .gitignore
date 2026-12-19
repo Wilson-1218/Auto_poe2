@@ -51,6 +51,7 @@ config/poe2_price_cache.json
 config/poe2_mod_cache.json
 config/machine_calibration.json
 config/stash_catalog.json
+config/item_appraisal_rules.json
 
 # 執行日誌、崩潰紀錄與本地生成的診斷壓縮包
 logs/

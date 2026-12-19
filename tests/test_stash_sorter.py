@@ -843,5 +843,312 @@ def test_stash_sorter_page_tunable_params_and_catalog_checkbox_selection(tmp_pat
     assert "(1)" in page._pick_btn.text()
     page._clear_catalog_selection()
     assert "(0)" in page._pick_btn.text()
+
+    # 測試 5 頁智慧模式一鍵切換（啟用 Temp2 高潛力待查價）
+    page._apply_plan_b_5tab_preset()
+    assert page._p_temp2_cb.isChecked() is True
+    assert any(r.target_tab == "temp2" and r.min_score >= 48 for r in page._rules)
     page.shutdown_hotkeys()
     app.processEvents()
+
+
+def test_item_appraiser_plan_2_grades_and_5tab_temp2_routing() -> None:
+    from automation.stash_sorter_bot import build_plan_a_rules, default_plan_b_5tab_params
+    from core.item_appraiser import appraise_item_fields
+
+    # 1. S 級神項鍊（+2技能 + 124生命 + ilvl82）→ 高潛力待查價，5頁模式下送 Temp2
+    amu = appraise_item_fields(
+        item_class="項鍊",
+        rarity="rare",
+        base_type="蒼藍項鍊",
+        item_level=82,
+        mods=["+124 最大生命", "全部法術技能等級 +2"],
+    )
+    assert amu.grade == "S"
+    assert amu.needs_trade_check is True
+    assert amu.action == "高潛力待查價"
+
+    # 2. 白底重革腰帶（機會石底材）→ 機會石底材
+    belt = appraise_item_fields(
+        item_class="腰帶",
+        rarity="normal",
+        base_type="重革腰帶",
+        item_level=81,
+    )
+    assert belt.action == "機會石底材"
+    assert belt.grade == "S"
+
+    # 3. 3 有效詞珠寶 → A/S 級高潛力；1 詞珠寶 → C 級 3合1重鑄
+    good_jewel = appraise_item_fields(
+        item_class="珠寶",
+        rarity="rare",
+        base_type="藍寶石",
+        mods=["增加 18% 暴擊傷害加成", "增加 6% 施放速度", "增加 12% 最大能量護盾"],
+    )
+    assert good_jewel.grade in ("S", "A")
+    assert good_jewel.needs_trade_check is True
+
+    bad_jewel = appraise_item_fields(
+        item_class="珠寶",
+        rarity="magic",
+        base_type="紅寶石",
+        mods=["+10 力量"],
+    )
+    assert bad_jewel.grade == "C"
+    assert bad_jewel.action == "3合1重鑄"
+
+    # 4. 低等帶品質手套 → 拆品質／工匠；無品質低等手套 → 拆富豪／賣店
+    qual_glove = appraise_item_fields(
+        item_class="手套",
+        rarity="rare",
+        base_type="鉚接長手套",
+        item_level=30,
+        quality=15,
+        mods=["+10 最大生命"],
+    )
+    assert qual_glove.grade == "C"
+    assert qual_glove.action == "拆品質／工匠"
+
+    # 5. 驗證 5 頁智慧模式將高潛力項鍊路由至 Temp2，低等手套路由至 Temp6
+    rules_5 = build_plan_a_rules(default_plan_b_5tab_params())
+    bot = StashSorterBot(config=StashSorterConfig(rules=rules_5))
+    good_amu_raw = (
+        "物品種類: 項鍊\n稀有度: 稀有\n蛇牙 花符\n蒼藍項鍊\n--------\n"
+        "物品等級: 82\n--------\n+124 最大生命\n全部法術技能等級 +2\n"
+    )
+    p_amu = parse_poe2_item(good_amu_raw)
+    p_low = parse_poe2_item(SAMPLE_LOW_GLOVES)
+    assert p_amu is not None and p_low is not None
+    assert bot.classify_item(p_amu)[1] == "temp2"
+    assert bot.classify_item(p_low)[1] == "temp6"
+
+
+def test_trade2_pricer_helpers_and_background_queue_updates_catalog(tmp_path) -> None:
+    import time
+    from core.poe2_mod_db import ModEntry, Poe2ModDatabase
+    from core.poe2_trade_pricer import (
+        BackgroundTradePriceQueue,
+        ModStatIndex,
+        TradePriceResult,
+        build_trade2_query,
+        currency_to_exalted,
+        extract_mod_min_value,
+        normalize_mod_template,
+        parse_rate_limit_headers,
+    )
+    from core.stash_catalog import CatalogEntry, StashCatalog
+
+    assert normalize_mod_template("+124 最大生命") == "#最大生命"
+    assert normalize_mod_template("附加 12 至 28 火焰傷害") == "附加#至#火焰傷害"
+    assert extract_mod_min_value("全部法術技能等級 +2") == 2.0
+    assert extract_mod_min_value("+100 最大生命") == 80.0
+    assert currency_to_exalted(2.0, "divine", divine_to_ex=200.0) == 400.0
+    assert parse_rate_limit_headers("5:10:60,30:300:1800", "1:10:0,1:300:0") == 0.0
+    assert parse_rate_limit_headers("5:10:60,30:300:1800", "4:10:0,29:300:0") > 0.0
+
+    # 測試官方詞綴 stat_id 映射與 Trade2 Query 組裝
+    mdb = Poe2ModDatabase(cache_path=tmp_path / "mods.json")
+    mdb._entries = [
+        ModEntry("explicit.stat_life", "+#最大生命", "explicit", "隨機屬性"),
+        ModEntry("explicit.stat_spell_lvl", "全部法術技能等級+#", "explicit", "隨機屬性"),
+    ]
+    idx = ModStatIndex(mdb)
+    idx.ensure_loaded(allow_network_sync=False)
+
+    ent = CatalogEntry(
+        tab="temp2",
+        col=0,
+        row=0,
+        item_class="項鍊",
+        rarity="rare",
+        name="蛇牙 花符",
+        base_type="蒼藍項鍊",
+        display_title="蛇牙 花符 · 蒼藍項鍊",
+        item_level=82,
+        mods=["+124 最大生命", "全部法術技能等級 +2"],
+    )
+    payload, _notes = build_trade2_query(ent, idx, max_stat_filters=2)
+    sf_ids = {f["id"] for f in payload["query"]["stats"][0]["filters"]}
+    assert sf_ids == {"explicit.stat_life", "explicit.stat_spell_lvl"}
+    assert payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"] == "accessory.amulet"
+
+    # 測試背景查價佇列寫回倉存清單
+    cat = StashCatalog(path=tmp_path / "cat.json")
+    cat.replace_tab_entries("temp2", [ent])
+
+    class _StubPricer:
+        min_search_interval_sec = 0.01
+
+        def price_entry(self, _entry, *, stop_event=None) -> TradePriceResult:
+            return TradePriceResult(
+                ok=True,
+                total_listings=12,
+                sample_count=6,
+                median_ex=42.0,
+                median_div=0.21,
+                display_text="~42 Ex (30–55 · 12筆)",
+                trade_url="https://pathofexile.tw/trade2/search/poe2/test/abc",
+            )
+
+    done_flag: list[tuple[int, int, bool]] = []
+    hist_path = tmp_path / "trade_price_history.jsonl"
+    q = BackgroundTradePriceQueue(
+        catalog=cat,
+        pricer=_StubPricer(),  # type: ignore[arg-type]
+        history_log_path=hist_path,
+        on_finished=lambda ok_n, tot, ab: done_flag.append((ok_n, tot, ab)),
+    )
+    assert q.start([ent], sample_sources={id(ent): "potential"}) is True
+    deadline = time.monotonic() + 3.0
+    while q.is_running and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert done_flag == [(1, 1, False)]
+    reloaded = StashCatalog(path=tmp_path / "cat.json")
+    assert reloaded.load() == 1
+    assert reloaded.entries[0].price_ex == 42.0
+    assert reloaded.entries[0].trade_price_text == "~42 Ex (30–55 · 12筆)"
+    assert "pathofexile.tw" in reloaded.entries[0].trade_url
+    assert hist_path.is_file()
+
+
+def test_hot_reload_appraisal_rules_exploration_sampling_and_calibration_report(tmp_path) -> None:
+    from core.item_appraiser import (
+        AppraisalConfig,
+        CustomModBonus,
+        appraise_item_fields,
+        load_appraisal_config,
+        save_appraisal_config,
+    )
+    from core.poe2_trade_pricer import (
+        TradePriceResult,
+        analyze_trade_price_history,
+        append_trade_history,
+        format_calibration_report_markdown,
+        select_low_score_exploration_samples,
+    )
+    from core.stash_catalog import CatalogEntry
+
+    # 1. 外部 JSON 權重與自訂新賽季熱門詞（免改程式碼即時生效）
+    rules_file = tmp_path / "item_appraisal_rules.json"
+    base_ap = appraise_item_fields(
+        item_class="胸甲",
+        rarity="rare",
+        base_type="冠軍胸甲",
+        item_level=78,
+        mods=["反射 180 物理荊棘傷害"],
+        config=AppraisalConfig(),
+    )
+    assert base_ap.grade == "C"
+
+    tuned_cfg = AppraisalConfig(
+        league_note="測試新賽季荊棘流加權",
+        custom_mod_bonuses=(
+            CustomModBonus(
+                keyword="荊棘傷害",
+                points=55,
+                item_classes=("胸甲",),
+                min_value=100.0,
+                note="當季荊棘神詞",
+            ),
+        ),
+    )
+    save_appraisal_config(tuned_cfg, rules_file)
+    reloaded_cfg = load_appraisal_config(rules_file)
+    boosted_ap = appraise_item_fields(
+        item_class="胸甲",
+        rarity="rare",
+        base_type="冠軍胸甲",
+        item_level=78,
+        mods=["反射 180 物理荊棘傷害"],
+        config=reloaded_cfg,
+    )
+    assert boosted_ap.grade == "A"
+    assert any("當季荊棘神詞" in r for r in boosted_ap.reasons)
+
+    # 2. 20% 低分分層抽查（跳過已查價與白裝，優先抽 B 級與高物等 C 級）
+    primary = [
+        CatalogEntry(
+            tab="temp2",
+            col=i,
+            row=0,
+            item_class="項鍊",
+            rarity="rare",
+            name=f"S{i}",
+            base_type="蒼藍項鍊",
+            display_title=f"S{i}",
+            item_level=82,
+            mods=["+124 最大生命", "+2 全部法術技能等級"],
+        )
+        for i in range(5)
+    ]
+    b_item = CatalogEntry(
+        tab="temp5",
+        col=0,
+        row=0,
+        item_class="戒指",
+        rarity="rare",
+        name="B戒",
+        base_type="三相戒指",
+        display_title="B戒",
+        item_level=75,
+        mods=["+85 最大生命", "+42% 火焰抗性", "+20% 冰冷抗性"],
+    )
+    c_item = CatalogEntry(
+        tab="temp6",
+        col=0,
+        row=0,
+        item_class="胸甲",
+        rarity="rare",
+        name="C甲",
+        base_type="冠軍胸甲",
+        display_title="C甲",
+        item_level=76,
+        mods=["反射 180 物理荊棘傷害"],
+    )
+    white_ignored = CatalogEntry(
+        tab="temp3",
+        col=0,
+        row=0,
+        item_class="腰帶",
+        rarity="normal",
+        name="重革腰帶",
+        base_type="重革腰帶",
+        display_title="重革腰帶",
+        item_level=81,
+        mods=[],
+    )
+    samples = select_low_score_exploration_samples(
+        primary + [b_item, c_item, white_ignored],
+        primary,
+        ratio=0.40,
+        seed=42,
+    )
+    assert white_ignored not in samples
+    assert len(samples) == 2
+
+    # 3. 寫入 JSONL 並產出 Agent 校準報告（同時抓出 1 件虛高 FP 與 1 件漏網之魚 FN）
+    log_file = tmp_path / "history.jsonl"
+    fp_ent = primary[0]
+    fp_ent.refresh_appraisal(AppraisalConfig())
+    append_trade_history(
+        fp_ent,
+        TradePriceResult(ok=True, total_listings=15, sample_count=8, median_ex=1.5, display_text="~1.5 Ex (15筆)"),
+        sample_source="potential",
+        log_path=log_file,
+    )
+    c_item.refresh_appraisal(AppraisalConfig())
+    append_trade_history(
+        c_item,
+        TradePriceResult(ok=True, total_listings=6, sample_count=6, median_ex=85.0, display_text="~85 Ex (6筆)"),
+        sample_source="explore_low",
+        log_path=log_file,
+    )
+
+    analysis = analyze_trade_price_history(log_file)
+    assert analysis["total_valid"] == 2
+    assert len(analysis["false_positives"]) == 1
+    assert len(analysis["false_negatives"]) == 1
+    md = format_calibration_report_markdown(analysis)
+    assert "漏網之魚" in md
+    assert "虛高高估" in md
+    assert "反射 180 物理荊棘傷害" in md

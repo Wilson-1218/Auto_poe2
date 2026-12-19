@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from core.item_appraiser import AppraisalConfig, appraise_item_fields
 from core.paths import app_base_dir
 
 logger = logging.getLogger(__name__)
@@ -154,6 +155,15 @@ class CatalogEntry:
     price_div: float = 0.0
     fingerprint: str = ""
     updated_at: str = ""
+    # 方案 2 本地評分與處置建議
+    appraisal_score: int = 0
+    appraisal_grade: str = ""
+    appraisal_action: str = ""
+    appraisal_reasons: list[str] = field(default_factory=list)
+    # 方案 3 官方 Trade2 背景查價結果
+    trade_price_text: str = ""
+    trade_url: str = ""
+    trade_checked_at: str = ""
 
     @property
     def category_group(self) -> str:
@@ -162,6 +172,26 @@ class CatalogEntry:
     @property
     def mods_text(self) -> str:
         return "\n".join(self.mods)
+
+    def refresh_appraisal(self, config: Optional[AppraisalConfig] = None) -> None:
+        """重新計算本地部位＋詞綴評分（< 0.1ms），更新分數、評級與處置建議。"""
+        ap = appraise_item_fields(
+            item_class=self.item_class,
+            rarity=self.rarity,
+            base_type=self.base_type,
+            display_title=self.display_title,
+            item_level=self.item_level,
+            quality=self.quality,
+            sockets=self.sockets,
+            corrupted=self.corrupted,
+            mods=self.mods,
+            price_ex=self.price_ex,
+            config=config,
+        )
+        self.appraisal_score = ap.score
+        self.appraisal_grade = ap.grade
+        self.appraisal_action = ap.action
+        self.appraisal_reasons = list(ap.reasons)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -183,11 +213,18 @@ class CatalogEntry:
             "price_div": round(float(self.price_div), 4),
             "fingerprint": self.fingerprint,
             "updated_at": self.updated_at,
+            "appraisal_score": int(self.appraisal_score),
+            "appraisal_grade": self.appraisal_grade,
+            "appraisal_action": self.appraisal_action,
+            "appraisal_reasons": list(self.appraisal_reasons),
+            "trade_price_text": self.trade_price_text,
+            "trade_url": self.trade_url,
+            "trade_checked_at": self.trade_checked_at,
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> CatalogEntry:
-        return cls(
+        ent = cls(
             tab=str(raw.get("tab", "temp1") or "temp1").lower(),
             col=int(raw.get("col", 0) or 0),
             row=int(raw.get("row", 0) or 0),
@@ -206,7 +243,19 @@ class CatalogEntry:
             price_div=float(raw.get("price_div", 0.0) or 0.0),
             fingerprint=str(raw.get("fingerprint", "") or ""),
             updated_at=str(raw.get("updated_at", "") or ""),
+            appraisal_score=int(raw.get("appraisal_score", 0) or 0),
+            appraisal_grade=str(raw.get("appraisal_grade", "") or ""),
+            appraisal_action=str(raw.get("appraisal_action", "") or ""),
+            appraisal_reasons=[
+                str(r) for r in (raw.get("appraisal_reasons") or []) if str(r).strip()
+            ],
+            trade_price_text=str(raw.get("trade_price_text", "") or ""),
+            trade_url=str(raw.get("trade_url", "") or ""),
+            trade_checked_at=str(raw.get("trade_checked_at", "") or ""),
         )
+        if not ent.appraisal_grade:
+            ent.refresh_appraisal()
+        return ent
 
 
 def now_timestamp() -> str:
@@ -288,8 +337,19 @@ class StashCatalog:
             e.tab = tab_k
             if not e.updated_at:
                 e.updated_at = ts
+            if not e.appraisal_grade:
+                e.refresh_appraisal()
             self.entries.append(e)
         self.tab_updated_at[tab_k] = ts
+        if persist:
+            self.save()
+
+    def refresh_all_appraisals(
+        self, config: Optional[AppraisalConfig] = None, *, persist: bool = False
+    ) -> None:
+        """批次重算所有倉存物品的本地評分與處置建議。"""
+        for e in self.entries:
+            e.refresh_appraisal(config)
         if persist:
             self.save()
 
@@ -418,22 +478,28 @@ class StashCatalog:
         group: str = "",
         item_class: str = "",
         rarity: str = "",
+        grade: str = "",
+        action: str = "",
         min_ilvl: int = 0,
         min_price_ex: float = 0.0,
         corrupted_filter: str = "any",
     ) -> list[CatalogEntry]:
         """
         多維度即時檢索倉存清單。
-        keyword 支援以空白分隔多個 AND 關鍵字（同時比對品名、基底、物品種類、分頁名與完整詞綴）。
+        keyword 支援以空白分隔多個 AND 關鍵字（同時比對品名、基底、物品種類、分頁名、評分理由與完整詞綴）。
         """
         tokens = [t.strip().lower() for t in (keyword or "").split() if t.strip()]
         tab_l = (tab or "").strip().lower()
         group_s = (group or "").strip()
         cls_l = (item_class or "").strip().lower()
         rar_l = (rarity or "").strip().lower()
+        grade_u = (grade or "").strip().upper()
+        action_s = (action or "").strip()
 
         out: list[CatalogEntry] = []
         for e in self.entries:
+            if not e.appraisal_grade:
+                e.refresh_appraisal()
             if tab_l and e.tab.lower() != tab_l:
                 continue
             if group_s and e.category_group != group_s:
@@ -441,6 +507,10 @@ class StashCatalog:
             if cls_l and e.item_class.lower() != cls_l:
                 continue
             if rar_l and e.rarity.lower() != rar_l:
+                continue
+            if grade_u and e.appraisal_grade.upper() != grade_u:
+                continue
+            if action_s and e.appraisal_action != action_s:
                 continue
             if min_ilvl > 0 and e.item_level < min_ilvl:
                 continue
@@ -458,6 +528,10 @@ class StashCatalog:
                         e.base_type,
                         e.item_class,
                         e.tab,
+                        e.appraisal_grade,
+                        e.appraisal_action,
+                        " ".join(e.appraisal_reasons),
+                        e.trade_price_text,
                         e.mods_text,
                     )
                 ).lower()

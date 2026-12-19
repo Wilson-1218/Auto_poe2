@@ -179,7 +179,7 @@ class StashPickerBot:
         st = int(screen_rect.get("top", 0))
         sw = int(screen_rect.get("width", 1920))
         self._mk.move_to(sl + sw // 2, st + 60, jitter_px=4 if self.config.human_mode else 0)
-        self._mk.sleep_jitter(0.035 if self.config.human_mode else 0.025, jitter_ratio=0.15)
+        self._mk.sleep_jitter(0.085 if self.config.human_mode else 0.045, jitter_ratio=0.12)
 
     def _resolve_tab_point(
         self, tab_key: str, screen_rect: dict[str, int]

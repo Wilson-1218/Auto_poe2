@@ -379,8 +379,8 @@ def normalize_ocr_tab_key(raw_text: str) -> Optional[str]:
     ):
         if alias in compact:
             return key
-    # 保留合法自訂分頁名稱（英數或中文字）
-    if len(compact) >= 2:
+    # 保留合法自訂分頁名稱（純英數、底線、連字號或中文，過濾工具提示亂碼）
+    if len(compact) >= 2 and re.fullmatch(r"[a-z0-9_\-\u4e00-\u9fff]+", compact):
         return compact
     return None
 
