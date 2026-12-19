@@ -43,6 +43,8 @@ class DualTrackTimelineWidget(QWidget):
 
         self._drag_idx: int | None = None
         self._drag_offset_x: float = 0.0
+        self._drag_last_ms: int | None = None
+        self._drag_locked_scale: float | None = None
         self._scale_ms: float = 1000.0
 
     def set_timeline(
@@ -97,7 +99,14 @@ class DualTrackTimelineWidget(QWidget):
 
         spans = compute_action_spans(self._actions)
         max_end = max((e for _, e in spans), default=0)
-        self._scale_ms = float(max(600, int(((max_end + 250) // 250 + 1) * 250)))
+        auto_scale = float(max(600, int(((max_end + 250) // 250 + 1) * 250)))
+        if self._drag_idx is not None and self._drag_locked_scale is not None:
+            # 拖曳期間鎖定時間軸比例避免色塊在游標下跳動；僅在接近右界時平滑擴展、不回縮
+            if max_end > self._drag_locked_scale * 0.92:
+                self._drag_locked_scale = max(self._drag_locked_scale, auto_scale)
+            self._scale_ms = self._drag_locked_scale
+        else:
+            self._scale_ms = auto_scale
 
         # 繪製刻度尺與垂直網格線
         step_ms = 250 if self._scale_ms <= 2500 else (500 if self._scale_ms <= 6000 else 1000)
@@ -145,7 +154,7 @@ class DualTrackTimelineWidget(QWidget):
             self._block_rects.append((idx, rect))
 
             selected = idx == self._selected_idx
-            fill = QColor(col.red(), col.green(), col.blue(), 175 if selected else 115)
+            fill = QColor(col.red(), col.green(), col.blue(), 220 if selected else 135)
             border = QColor("#FFFFFF") if selected else col
             painter.setPen(QPen(border, 2.0 if selected else 1.2))
             painter.setBrush(QBrush(fill))
@@ -154,6 +163,8 @@ class DualTrackTimelineWidget(QWidget):
             txt = act.button or act.type
             if target == "both":
                 txt = f"雙人 {txt}"
+            if self._drag_idx == idx:
+                txt = f"{txt} @{s_ms}ms"
             painter.setPen(QColor("#0B0E14") if selected else QColor("#F8FAFC"))
             painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
             painter.drawText(rect.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, txt)
@@ -176,6 +187,8 @@ class DualTrackTimelineWidget(QWidget):
                 self._selected_idx = idx
                 self._drag_idx = idx
                 self._drag_offset_x = pt.x() - rect.left()
+                self._drag_last_ms = None
+                self._drag_locked_scale = self._scale_ms
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 self.action_selected.emit(idx)
                 self.update()
@@ -185,7 +198,9 @@ class DualTrackTimelineWidget(QWidget):
         pt = event.position()
         if self._drag_idx is not None and event.buttons() & Qt.MouseButton.LeftButton:
             new_ms = self._x_to_ms(pt.x() - self._drag_offset_x)
-            self.action_moved.emit(self._drag_idx, new_ms)
+            if new_ms != self._drag_last_ms:
+                self._drag_last_ms = new_ms
+                self.action_moved.emit(self._drag_idx, new_ms)
             return
         hovered = any(rect.contains(pt) for _, rect in self._block_rects)
         self.setCursor(
@@ -195,4 +210,7 @@ class DualTrackTimelineWidget(QWidget):
     def mouseReleaseEvent(self, _event: QMouseEvent) -> None:
         if self._drag_idx is not None:
             self._drag_idx = None
+            self._drag_last_ms = None
+            self._drag_locked_scale = None
             self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()

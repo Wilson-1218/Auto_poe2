@@ -21,6 +21,7 @@ _SECTION_SEP = "--------"
 
 _RARITY_NORMALIZE: dict[str, str] = {
     "普通": "normal",
+    "中": "normal",  # POE2 繁中客戶端將白裝稀有度翻譯為「中」
     "normal": "normal",
     "魔法": "magic",
     "magic": "magic",

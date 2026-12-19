@@ -144,3 +144,54 @@ def test_vital_globe_detector_real_1080p_poe2_screenshot() -> None:
     v2 = analyze_globe_in_frame(img, player_index=1)
     assert v1.hud_visible and v1.is_ci_globe and v1.es_pct >= 90.0
     assert v2.hud_visible and not v2.is_ci_globe and v2.life_pct <= 10.0
+
+
+def test_survival_monitor_ignores_stale_shared_vision_when_follow_stopped(monkeypatch) -> None:
+    """跟隨停止後 SharedFollowVision 若停機或影格過期，SurvivalMonitor 必須退回即時截圖而非誤讀舊幀！"""
+    from automation import survival_monitor as sm_mod
+
+    full_frame = _make_synthetic_1080p(p1_life_frac=1.0, p2_life_frac=1.0, p2_mana_frac=1.0)
+    stale_dead_frame = _make_synthetic_1080p(p1_life_frac=0.05, p2_life_frac=0.05, p2_mana_frac=0.05)
+
+    class _StaleSV:
+        is_active = False
+        latest_timestamp = 0.0
+
+        def get_latest(self, timeout: float = 0.05):
+            return stale_dead_frame, None
+
+    class _FakeRaw:
+        def __init__(self, bgr: np.ndarray) -> None:
+            self.height, self.width = bgr.shape[:2]
+            bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
+            self.bgra = bgra.tobytes()
+
+    class _FakeSct:
+        def grab(self, reg: dict[str, int]) -> _FakeRaw:
+            l_x, t_y = reg["left"], reg["top"]
+            crop = full_frame[t_y : t_y + reg["height"], l_x : l_x + reg["width"]]
+            return _FakeRaw(crop)
+
+    monkeypatch.setattr(
+        sm_mod,
+        "resolve_capture_rect",
+        lambda *_a, **_k: {"left": 0, "top": 0, "width": 1920, "height": 1080},
+    )
+    mon = SurvivalMonitor(MagicMock(), get_active_player=lambda: 0)
+    mon.shared_vision = _StaleSV()  # type: ignore[assignment]
+    p1, p2 = mon._grab_both_vitals(_FakeSct())  # type: ignore[arg-type]
+    assert p1.hud_visible and p1.life_pct >= 95.0
+    assert p2.hud_visible and p2.life_pct >= 95.0
+
+
+@pytest.mark.skipif(
+    not Path("User_remarks/screenshot_new2.png").is_file(),
+    reason="本機實機截圖不在 CI repo 中",
+)
+def test_vital_globe_detector_real_screenshot_new2() -> None:
+    img = cv2.imdecode(np.fromfile("User_remarks/screenshot_new2.png", dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert img is not None
+    v1 = analyze_globe_in_frame(img, player_index=0)
+    v2 = analyze_globe_in_frame(img, player_index=1)
+    assert v1.hud_visible and v1.life_pct >= 95.0 and v1.es_pct >= 90.0 and v1.mana_pct >= 88.0
+    assert v2.hud_visible and v2.life_pct >= 95.0 and v2.es_pct >= 90.0 and v2.mana_pct >= 88.0

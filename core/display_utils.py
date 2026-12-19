@@ -193,12 +193,34 @@ def resolve_capture_rect(
       - "monitor:<N>" : 鎖定指定實體螢幕（1-based）
     """
     tgt = (target or "auto").strip().lower()
+    mons = monitors if monitors is not None else list_monitors()
     if tgt == "auto":
         win_rect = find_game_window_rect(game_keyword)
         if win_rect is not None:
+            # 夾限在實際實體螢幕邊界內：避免視窗最大化時 Windows 回報 1936×1119 等超界矩形導致 mss 截出全黑幀
+            if mons:
+                wx1 = win_rect["left"]
+                wy1 = win_rect["top"]
+                wx2 = wx1 + win_rect["width"]
+                wy2 = wy1 + win_rect["height"]
+                best_inter: Optional[tuple[int, dict[str, int]]] = None
+                for m in mons:
+                    ix1 = max(wx1, m.left)
+                    iy1 = max(wy1, m.top)
+                    ix2 = min(wx2, m.left + m.width)
+                    iy2 = min(wy2, m.top + m.height)
+                    iw, ih = ix2 - ix1, iy2 - iy1
+                    if iw >= 640 and ih >= 360:
+                        area = iw * ih
+                        if best_inter is None or area > best_inter[0]:
+                            best_inter = (
+                                area,
+                                {"left": ix1, "top": iy1, "width": iw, "height": ih},
+                            )
+                if best_inter is not None:
+                    return best_inter[1]
             return win_rect
 
-    mons = monitors if monitors is not None else list_monitors()
     if tgt.startswith("monitor:"):
         try:
             idx = int(tgt.split(":", 1)[1])

@@ -52,6 +52,11 @@ class VanillaMinimapDetector:
     WALL_HSV_LOWER = np.array([90, 28, 95], dtype=np.uint8)
     WALL_HSV_UPPER = np.array([138, 220, 255], dtype=np.uint8)
 
+    # 金黃牆補丁自動偵測（實測 screenshot_new2.png：牆線 H∈[26,29], 連通像素 > 4000px；原版 <= 52px）
+    GOLD_WALL_HSV_LOWER = np.array([23, 105, 100], dtype=np.uint8)
+    GOLD_WALL_HSV_UPPER = np.array([35, 255, 255], dtype=np.uint8)
+    GOLD_WALL_AUTO_MIN_PIXELS: int = 350
+
     TEMPLATE_THRESHOLD: float = 0.55
     WALL_MIN_COMPONENT_AREA: int = 35
 
@@ -345,22 +350,48 @@ class VanillaMinimapDetector:
         p1_pos: Optional[Point],
         p2_pos: Optional[Point],
     ) -> np.ndarray:
-        wall = cv2.inRange(hsv, self._wall_lo, self._wall_hi)
-        # 挖掉 P1 / P2 標記圓形區域，避免角色本身成為假牆
-        if p1_pos is not None:
-            cv2.circle(wall, p1_pos, 9, 0, -1)
-        if p2_pos is not None:
-            cv2.circle(wall, p2_pos, 9, 0, -1)
-        wall = cv2.morphologyEx(wall, cv2.MORPH_CLOSE, self._close_kernel)
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
-            wall, connectivity=8
-        )
-        cleaned = np.zeros_like(wall)
-        min_area = self._wall_min_area
-        for i in range(1, num_labels):
-            if int(stats[i, cv2.CC_STAT_AREA]) >= min_area:
-                cleaned[labels == i] = 255
-        return cleaned
+        # 原版配色模式自動相容「金黃牆補丁」：若小地圖出現大量連通金黃牆線（>= 350px，排除零星黃色 NPC），
+        # 自動切換以金黃牆線建立 A* 障礙遮罩，避免漏抓內牆或把外圈探索青光當作牆壁。
+        use_gold = False
+        if self._palette.key == "vanilla":
+            gold_raw = cv2.inRange(hsv, self.GOLD_WALL_HSV_LOWER, self.GOLD_WALL_HSV_UPPER)
+            if p1_pos is not None:
+                cv2.circle(gold_raw, p1_pos, 9, 0, -1)
+            if p2_pos is not None:
+                cv2.circle(gold_raw, p2_pos, 9, 0, -1)
+            gold_closed = cv2.morphologyEx(gold_raw, cv2.MORPH_CLOSE, self._close_kernel)
+            g_num, g_labels, g_stats, _ = cv2.connectedComponentsWithStats(
+                gold_closed, connectivity=8
+            )
+            gold_cleaned = np.zeros_like(gold_closed)
+            gold_area = 0
+            for i in range(1, g_num):
+                a = int(g_stats[i, cv2.CC_STAT_AREA])
+                if a >= 20:
+                    gold_cleaned[g_labels == i] = 255
+                    gold_area += a
+            if gold_area >= self.GOLD_WALL_AUTO_MIN_PIXELS:
+                use_gold = True
+                return gold_cleaned
+
+        if not use_gold:
+            wall = cv2.inRange(hsv, self._wall_lo, self._wall_hi)
+            # 挖掉 P1 / P2 標記圓形區域，避免角色本身成為假牆
+            if p1_pos is not None:
+                cv2.circle(wall, p1_pos, 9, 0, -1)
+            if p2_pos is not None:
+                cv2.circle(wall, p2_pos, 9, 0, -1)
+            wall = cv2.morphologyEx(wall, cv2.MORPH_CLOSE, self._close_kernel)
+            num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+                wall, connectivity=8
+            )
+            cleaned = np.zeros_like(wall)
+            min_area = self._wall_min_area
+            for i in range(1, num_labels):
+                if int(stats[i, cv2.CC_STAT_AREA]) >= min_area:
+                    cleaned[labels == i] = 255
+            return cleaned
+        return np.zeros(hsv.shape[:2], dtype=np.uint8)
 
     def save_template_from_center(
         self, mm_bgr: np.ndarray, center: Point, *, is_p1: bool

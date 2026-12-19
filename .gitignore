@@ -49,3 +49,9 @@ drivers/*.part
 # 線上物價與詞綴快取（啟動／更新時自動生成）
 config/poe2_price_cache.json
 config/poe2_mod_cache.json
+config/machine_calibration.json
+config/stash_catalog.json
+
+# 執行日誌、崩潰紀錄與本地生成的診斷壓縮包
+logs/
+bug_reports/

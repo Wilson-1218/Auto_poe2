@@ -7,10 +7,14 @@ PySide6 Qt6 控制器按鍵映射頁：
 
 from __future__ import annotations
 
+import threading
+import webbrowser
 from typing import Callable
 
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -28,6 +32,16 @@ from core.constants import (
     PHYSICAL_BUTTON_DISPLAY,
 )
 from core.gamepad_preset_manager import GamepadPresetManager
+from core.hidhide_manager import (
+    HIDHIDE_RELEASES_PAGE,
+    HIDHIDE_VERSION,
+    HidDeviceInfo,
+    apply_hide_for_poe2,
+    detect_poe2_exe_paths,
+    disable_hidhide_cloak,
+    download_and_install_hidhide,
+    get_hidhide_status,
+)
 from core.hotkey_capture import KeyboardCaptureSession
 from core.profile_manager import CONTROLLER_COUNT, ProfileManager
 from ui.gamepad_diagram import InteractiveGamepadWidget
@@ -69,6 +83,9 @@ class ControllerPage(QWidget):
         self._rem_session: KeyboardCaptureSession | None = None
         self._preset_list: list[dict] = []
         self._slot_texts: list[str] = [f"控制器 {i + 1}" for i in range(CONTROLLER_COUNT)]
+        self._hidhide_loaded: bool = False
+        self._hidhide_busy: bool = False
+        self._hidhide_dev_cbs: list[tuple[QCheckBox, HidDeviceInfo]] = []
 
         self._build_ui()
         self.reload_from_profile()
@@ -134,6 +151,14 @@ class ControllerPage(QWidget):
         self._sub_rem_btn.setProperty("seg", "true")
         self._sub_rem_btn.clicked.connect(lambda: self._select_sub_mode(2))
         sub_l.addWidget(self._sub_rem_btn)
+
+        self._sub_hide_btn = QPushButton("🙈 對 POE2 隱藏手把")
+        self._sub_hide_btn.setProperty("seg", "true")
+        self._sub_hide_btn.setToolTip(
+            "透過官方 HidHide 核心過濾驅動，僅對 POE2 隱藏實體手把（Auto_POE2 與其他遊戲不受影響）"
+        )
+        self._sub_hide_btn.clicked.connect(lambda: self._select_sub_mode(3))
+        sub_l.addWidget(self._sub_hide_btn)
         sub_row.addWidget(sub_seg)
         sub_row.addStretch()
         root.addLayout(sub_row)
@@ -142,6 +167,7 @@ class ControllerPage(QWidget):
         self._sub_stack.addWidget(self._build_physical_view())
         self._sub_stack.addWidget(self._build_keyboard_view())
         self._sub_stack.addWidget(self._build_remarks_view())
+        self._sub_stack.addWidget(self._build_hidhide_view())
         root.addWidget(self._sub_stack, 1)
 
         self._select_controller(0)
@@ -376,9 +402,13 @@ class ControllerPage(QWidget):
         self._sub_phys_btn.setProperty("active", "true" if sub_idx == 0 else "false")
         self._sub_kb_btn.setProperty("active", "true" if sub_idx == 1 else "false")
         self._sub_rem_btn.setProperty("active", "true" if sub_idx == 2 else "false")
+        self._sub_hide_btn.setProperty("active", "true" if sub_idx == 3 else "false")
         repolish(self._sub_phys_btn)
         repolish(self._sub_kb_btn)
         repolish(self._sub_rem_btn)
+        repolish(self._sub_hide_btn)
+        if sub_idx == 3 and not self._hidhide_loaded:
+            self._refresh_hidhide_ui()
 
     def open_remarks_tab(self) -> None:
         """從外部（如總覽儀表板）直接跳轉至手把外鍵備忘分頁。"""
@@ -668,3 +698,301 @@ class ControllerPage(QWidget):
             )
             rl.addWidget(del_btn)
             self._rem_list_layout.insertWidget(idx, row_card)
+
+    # ── HidHide：僅對 POE2 隱藏實體手把 ───────────────────────────────
+
+    def _build_hidhide_view(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+
+        # 1. 狀態與驅動安裝卡
+        st_card = make_card("true")
+        sl = QVBoxLayout(st_card)
+        sl.setContentsMargins(16, 14, 16, 14)
+        sl.setSpacing(8)
+
+        sh = QHBoxLayout()
+        sh.setSpacing(8)
+        sh.addWidget(make_label("🙈 對 POE2 隱藏實體手把（官方 Nefarius HidHide）", "h2"))
+        sh.addStretch()
+
+        self._hh_install_btn = QPushButton(f"⚡ 一鍵安裝 HidHide v{HIDHIDE_VERSION}")
+        set_button_variant(self._hh_install_btn, "gold")
+        self._hh_install_btn.setToolTip(
+            "下載並以系統管理員身分安裝官方開源過濾驅動 HidHide（與 ViGEmBus 同作者，首次安裝需重開機一次）"
+        )
+        self._hh_install_btn.clicked.connect(self._on_install_hidhide)
+        sh.addWidget(self._hh_install_btn)
+
+        dl_page_btn = QPushButton("🌐 官方頁面")
+        set_button_variant(dl_page_btn, "ghost")
+        dl_page_btn.clicked.connect(lambda: webbrowser.open(HIDHIDE_RELEASES_PAGE))
+        sh.addWidget(dl_page_btn)
+
+        refresh_btn = QPushButton("🔄 重新掃描")
+        set_button_variant(refresh_btn, "ghost")
+        refresh_btn.clicked.connect(self._refresh_hidhide_ui)
+        sh.addWidget(refresh_btn)
+        sl.addLayout(sh)
+
+        self._hh_status_lbl = make_label("正在偵測本機 HidHide 狀態…", "muted")
+        self._hh_status_lbl.setWordWrap(True)
+        sl.addWidget(self._hh_status_lbl)
+
+        desc = make_label(
+            "原理：透過 Windows 核心 HID 過濾驅動 HidHide（反向黑名單模式 --inv-on），只對 Path of Exile 2 "
+            "隱藏實體手把，POE2 就只會看到 Auto_POE2 建立的 P1/P2 虛擬手把；Auto_POE2 與其他遊戲完全不受影響。",
+            "muted",
+        )
+        desc.setWordWrap(True)
+        sl.addWidget(desc)
+        lay.addWidget(st_card)
+
+        # 2. 隱藏模式與 POE2 主程式路徑設定卡
+        cfg_card = make_card("true")
+        cl = QVBoxLayout(cfg_card)
+        cl.setContentsMargins(16, 12, 16, 12)
+        cl.setSpacing(10)
+
+        m_row = QHBoxLayout()
+        m_row.setSpacing(8)
+        m_row.addWidget(make_label("隱藏策略：", "muted"))
+        self._hh_mode_combo = QComboBox()
+        self._hh_mode_combo.setMinimumHeight(30)
+        self._hh_mode_combo.addItem(
+            "僅對 POE2 隱藏（推薦 · 反向黑名單，不影響 Auto_POE2 與其他遊戲）", True
+        )
+        self._hh_mode_combo.addItem(
+            "對全部程式隱藏，僅放行 Auto_POE2（標準白名單）", False
+        )
+        m_row.addWidget(self._hh_mode_combo, 1)
+        cl.addLayout(m_row)
+
+        p_row = QHBoxLayout()
+        p_row.setSpacing(8)
+        p_row.addWidget(make_label("POE2 主程式：", "muted"))
+        self._hh_poe_edit = QLineEdit()
+        self._hh_poe_edit.setMinimumHeight(30)
+        self._hh_poe_edit.setPlaceholderText(
+            r"例如：C:\Program Files (x86)\Steam\steamapps\common\Path of Exile 2\PathOfExileSteam.exe"
+        )
+        p_row.addWidget(self._hh_poe_edit, 1)
+
+        auto_poe_btn = QPushButton("🔍 自動偵測")
+        set_button_variant(auto_poe_btn, "ghost")
+        auto_poe_btn.setToolTip("自動掃描正在執行的 POE2 遊戲行程或常見 Steam／官方安裝路徑")
+        auto_poe_btn.clicked.connect(self._on_detect_poe2_exe)
+        p_row.addWidget(auto_poe_btn)
+
+        browse_poe_btn = QPushButton("📂 瀏覽…")
+        set_button_variant(browse_poe_btn, "ghost")
+        browse_poe_btn.clicked.connect(self._on_browse_poe2_exe)
+        p_row.addWidget(browse_poe_btn)
+        cl.addLayout(p_row)
+        lay.addWidget(cfg_card)
+
+        # 3. 實體手把裝置勾選清單
+        dev_card = make_card("true")
+        dl = QVBoxLayout(dev_card)
+        dl.setContentsMargins(16, 12, 16, 12)
+        dl.setSpacing(8)
+        dl.addWidget(make_label("🎮 選擇要對 POE2 隱藏的實體手把（請勿勾選 ViGEm 虛擬手把）", "h2"))
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        self._hh_dev_layout = QVBoxLayout(body)
+        self._hh_dev_layout.setContentsMargins(4, 4, 4, 4)
+        self._hh_dev_layout.setSpacing(6)
+        self._hh_dev_layout.addStretch()
+        scroll.setWidget(body)
+        dl.addWidget(scroll, 1)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(10)
+        self._hh_apply_btn = QPushButton("🙈 一鍵對 POE2 隱藏勾選手把")
+        set_button_variant(self._hh_apply_btn, "gold")
+        self._hh_apply_btn.setMinimumHeight(34)
+        self._hh_apply_btn.clicked.connect(self._on_apply_hidhide)
+        act_row.addWidget(self._hh_apply_btn)
+
+        self._hh_disable_btn = QPushButton("👁 取消隱藏（恢復全部可見）")
+        set_button_variant(self._hh_disable_btn, "ghost")
+        self._hh_disable_btn.setMinimumHeight(34)
+        self._hh_disable_btn.clicked.connect(self._on_disable_hidhide)
+        act_row.addWidget(self._hh_disable_btn)
+        act_row.addStretch()
+        dl.addLayout(act_row)
+
+        dl.addWidget(
+            make_label(
+                "提示：套用或取消隱藏後，若 POE2 正在執行中，請重插一次實體手把（或重開 POE2）即生效。",
+                "muted",
+            )
+        )
+        lay.addWidget(dev_card, 1)
+        return page
+
+    def _clear_hh_dev_list(self) -> None:
+        self._hidhide_dev_cbs.clear()
+        while self._hh_dev_layout.count() > 1:
+            child = self._hh_dev_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _refresh_hidhide_ui(self) -> None:
+        self._hidhide_loaded = True
+        st = get_hidhide_status()
+        self._clear_hh_dev_list()
+
+        if not self._hh_poe_edit.text().strip():
+            # 先從已註冊清單抓，再自動偵測本機 POE2
+            reg_poe = [p for p in st.registered_apps if "pathofexile" in p.lower()]
+            if reg_poe:
+                self._hh_poe_edit.setText(reg_poe[0])
+            else:
+                detected = detect_poe2_exe_paths()
+                if detected:
+                    self._hh_poe_edit.setText(detected[0])
+
+        if not st.installed:
+            self._hh_status_lbl.setText(
+                "⚠ 尚未安裝 HidHide 驅動。點擊右上「⚡ 一鍵安裝 HidHide」即可自動下載並安裝（首次安裝後需重開機一次）。"
+            )
+            self._hh_install_btn.setVisible(True)
+            self._hh_apply_btn.setEnabled(False)
+            self._hh_disable_btn.setEnabled(False)
+            self._hh_dev_layout.insertWidget(
+                0,
+                make_label("安裝 HidHide 驅動並重開機後，此處會自動列出你接上的實體手把。", "muted"),
+            )
+            return
+
+        self._hh_install_btn.setVisible(False)
+        self._hh_apply_btn.setEnabled(st.service_running)
+        self._hh_disable_btn.setEnabled(st.service_running)
+
+        if not st.service_running:
+            self._hh_status_lbl.setText(
+                f"⚠ 已找到 HidHideCLI，但 HidHide 核心服務尚未運行（{st.error or '請重開機完成驅動載入'}）。"
+            )
+        elif st.error:
+            self._hh_status_lbl.setText(f"⚠ {st.error}")
+        elif st.cloak_on:
+            mode_txt = "僅對 POE2 隱藏（反向模式）" if st.inverse_mode else "白名單模式"
+            self._hh_status_lbl.setText(
+                f"✅ HidHide 運行中 · 目前狀態：🙈 已啟用隱藏（{mode_txt}，共隱藏 {len(st.hidden_devices)} 個裝置）"
+            )
+        else:
+            self._hh_status_lbl.setText(
+                "✅ HidHide 驅動已就緒 · 目前狀態：👁 尚未啟用隱藏（勾選下方實體手把後點「一鍵隱藏」即可）"
+            )
+
+        if not st.gaming_devices:
+            self._hh_dev_layout.insertWidget(
+                0,
+                make_label("尚未偵測到遊戲手把裝置，請插上實體手把後按「🔄 重新掃描」。", "muted"),
+            )
+            return
+
+        for idx, dev in enumerate(st.gaming_devices):
+            tag = " [虛擬手把 · 勿隱藏]" if dev.is_likely_virtual else (" [已隱藏]" if dev.is_hidden else "")
+            state_txt = "" if dev.present else "（目前未連接／休眠）"
+            sub_cnt = len(dev.all_instance_paths)
+            path_preview = (
+                f"{dev.instance_path}（＋{sub_cnt - 1} 個子介面）"
+                if sub_cnt > 1
+                else dev.instance_path
+            )
+            label = f"{dev.friendly_name}{tag}{state_txt}  —  {path_preview}"
+            cb = QCheckBox(label)
+            cb.setToolTip("將同時隱藏以下裝置介面：\n" + "\n".join(dev.all_instance_paths))
+            cb.setChecked(dev.is_hidden or (dev.present and not dev.is_likely_virtual))
+            if dev.is_likely_virtual:
+                cb.setChecked(False)
+            self._hh_dev_layout.insertWidget(idx, cb)
+            self._hidhide_dev_cbs.append((cb, dev))
+
+    def _on_detect_poe2_exe(self) -> None:
+        detected = detect_poe2_exe_paths()
+        if not detected:
+            QMessageBox.information(
+                self,
+                "未自動偵測到 POE2",
+                "請先開啟 Path of Exile 2 遊戲再按一次「🔍 自動偵測」，\n"
+                "或點擊「📂 瀏覽…」手動選擇 PathOfExileSteam.exe / PathOfExile.exe。",
+            )
+            return
+        self._hh_poe_edit.setText(detected[0])
+
+    def _on_browse_poe2_exe(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "選擇 Path of Exile 2 主程式（PathOfExile*.exe）",
+            self._hh_poe_edit.text().strip() or r"C:\Program Files (x86)\Steam\steamapps\common",
+            "執行檔 (*.exe)",
+        )
+        if path:
+            self._hh_poe_edit.setText(path)
+
+    def _on_apply_hidhide(self) -> None:
+        chosen: list[str] = []
+        seen: set[str] = set()
+        for cb, dev in self._hidhide_dev_cbs:
+            if not cb.isChecked():
+                continue
+            for p in dev.all_instance_paths:
+                if p.upper() not in seen:
+                    seen.add(p.upper())
+                    chosen.append(p)
+        inv_mode = bool(self._hh_mode_combo.currentData())
+        poe_exe = self._hh_poe_edit.text().strip()
+        res = apply_hide_for_poe2(
+            device_instances=chosen,
+            poe2_exe_paths=[poe_exe] if poe_exe else [],
+            inverse_only_poe2=inv_mode,
+        )
+        if res.ok:
+            QMessageBox.information(self, "HidHide 隱藏已啟用", res.message)
+        else:
+            QMessageBox.warning(self, "套用失敗", res.message)
+        self._refresh_hidhide_ui()
+
+    def _on_disable_hidhide(self) -> None:
+        res = disable_hidhide_cloak()
+        if res.ok:
+            QMessageBox.information(self, "已取消隱藏", res.message)
+        else:
+            QMessageBox.warning(self, "操作失敗", res.message)
+        self._refresh_hidhide_ui()
+
+    def _on_install_hidhide(self) -> None:
+        if self._hidhide_busy:
+            return
+        self._hidhide_busy = True
+        self._hh_install_btn.setEnabled(False)
+        self._hh_status_lbl.setText("正在準備下載官方 HidHide 安裝程式…")
+
+        def _worker() -> None:
+            res = download_and_install_hidhide(
+                on_progress=lambda msg: self._dispatcher.post(
+                    lambda m=msg: self._hh_status_lbl.setText(m)
+                )
+            )
+            self._dispatcher.post(lambda r=res: self._finish_hidhide_install(r))
+
+        threading.Thread(target=_worker, daemon=True, name="HidHideInstaller").start()
+
+    def _finish_hidhide_install(self, res) -> None:
+        self._hidhide_busy = False
+        self._hh_install_btn.setEnabled(True)
+        if res.ok:
+            QMessageBox.information(self, "HidHide 安裝完成", res.message)
+        elif not res.cancelled:
+            QMessageBox.warning(self, "HidHide 安裝未完成", res.message)
+        self._refresh_hidhide_ui()

@@ -12,7 +12,7 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
-from core.logging_config import setup_logging
+from core.logging_config import install_crash_handlers, set_crash_callback, setup_logging
 from ui.app_window import AppWindow
 from ui.qt_utils import load_app_icon
 from ui.theme import APP_STYLESHEET
@@ -65,6 +65,7 @@ def _parse_initial_page(argv: list[str]) -> str | None:
 
 def main() -> None:
     setup_logging()
+    install_crash_handlers()
     _enable_windows_dpi_awareness()
     _set_windows_app_id()
     app = QApplication(sys.argv)
@@ -76,8 +77,12 @@ def main() -> None:
         app.setWindowIcon(icon)
 
     window = AppWindow(initial_page=_parse_initial_page(sys.argv))
+    set_crash_callback(window.notify_unhandled_crash)
     window.show()
-    sys.exit(app.exec())
+    try:
+        sys.exit(app.exec())
+    finally:
+        set_crash_callback(None)
 
 
 if __name__ == "__main__":

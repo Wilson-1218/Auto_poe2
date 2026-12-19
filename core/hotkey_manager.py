@@ -70,38 +70,35 @@ class HotkeyManager:
 
             unhooks: list[Callable[[], None]] = []
             try:
-                if on_release is None:
-                    handler = keyboard.add_hotkey(norm, callback, suppress=False)
-                    unhooks.append(lambda h=handler: keyboard.remove_hotkey(h))
+                # 全面去除 Windows OS 長按連發（key repeat）：必須放開再按才會再次觸發
+                held = {"down": False}
+                main_key = norm.split("+")[-1].strip() if "+" in norm else norm
+
+                if "+" in norm:
+                    def _on_combo() -> None:
+                        if not held["down"]:
+                            held["down"] = True
+                            callback()
+
+                    h_dn = keyboard.add_hotkey(norm, _on_combo, suppress=False)
+                    unhooks.append(lambda h=h_dn: keyboard.remove_hotkey(h))
                 else:
-                    # 按住連發模式：去除 OS key repeat，精準分派按下／放開邊緣
-                    held = {"down": False}
-                    main_key = norm.split("+")[-1].strip() if "+" in norm else norm
+                    def _on_press(_evt: Any) -> None:
+                        if not held["down"]:
+                            held["down"] = True
+                            callback()
 
-                    if "+" in norm:
-                        def _on_combo() -> None:
-                            if not held["down"]:
-                                held["down"] = True
-                                callback()
+                    h_dn = keyboard.on_press_key(main_key, _on_press, suppress=False)
+                    unhooks.append(lambda h=h_dn: keyboard.unhook(h))
 
-                        h_dn = keyboard.add_hotkey(norm, _on_combo, suppress=False)
-                        unhooks.append(lambda h=h_dn: keyboard.remove_hotkey(h))
-                    else:
-                        def _on_press(_evt: Any) -> None:
-                            if not held["down"]:
-                                held["down"] = True
-                                callback()
-
-                        h_dn = keyboard.on_press_key(main_key, _on_press, suppress=False)
-                        unhooks.append(lambda h=h_dn: keyboard.unhook(h))
-
-                    def _on_up(_evt: Any) -> None:
-                        if held["down"]:
-                            held["down"] = False
+                def _on_up(_evt: Any) -> None:
+                    if held["down"]:
+                        held["down"] = False
+                        if on_release is not None:
                             on_release()
 
-                    h_up = keyboard.on_release_key(main_key, _on_up, suppress=False)
-                    unhooks.append(lambda h=h_up: keyboard.unhook(h))
+                h_up = keyboard.on_release_key(main_key, _on_up, suppress=False)
+                unhooks.append(lambda h=h_up: keyboard.unhook(h))
 
                 self._keyboard[norm] = (unhooks, callback, on_release)
                 return True

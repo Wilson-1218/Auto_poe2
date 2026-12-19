@@ -1,20 +1,19 @@
 """
 ui/macro_page.py
-PySide6 Qt6 巨集中心 v3（方案 A · 左右雙欄戰術工作室 Studio Split）：
-  - 頂部單列精簡全局熱鍵條（急停 / 切換主控 / 副手互動 + 一鍵急停）
-  - 左欄（巨集槽位總管，最多 8 槽）：即時亮燈、觸發模式與跟隨協同徽章、一鍵啟停、點擊任一槽立即在右欄編輯
-  - 右欄（雙軌時間軸工作台）：
-      • 屬性、5 種觸發模式、獨立「跟隨協同策略（邊走邊放 / 智慧協同 / 零延遲暫停左搖桿）」
-      • 實體手把分軌疊錄（支援靜音遊戲）與內建實戰範本
-      • 互動式 P1 / P2 雙軌並行時間軸畫布 + 行內即時編輯動作列（支援步複製、拖曳排序、時間排序）
-      • 「💾 儲存並熱套用」：免切頁、免重選檔案，存檔瞬間自動熱更新左側槽位！
-  - 自動跟隨保護：絕不砍掉 FollowController 與視覺擷取執行緒；純按鍵巨集預設「邊走邊放」零停頓。
+PySide6 Qt6 巨集中心 v3（清爽 2 欄巨集槽總管 ＋ 獨立彈出式雙軌時間軸工作台）：
+  - 頂部 1 列精簡全局熱鍵摘要條 ＋ 「⌨ 設定全域熱鍵」彈窗（告別下拉選單截字）
+  - 主畫面：寬敞 2 欄巨集槽卡片牆（最多 8 槽），每張卡清楚呈現燈號、觸發模式、跟隨協同策略、熱鍵、手把組合鍵與「✎ 編輯」
+  - 彈出式雙軌時間軸工作台（MacroEditorDialog）：
+      • 點任一槽位「✎ 編輯」或頂部「🎹 開啟編輯器」即彈出 1080×740 寬敞工作視窗
+      • 支援屬性、5 種觸發模式、獨立「跟隨協同策略」、實體手把分軌疊錄、時間軸拖曳與步驟行內編輯
+      • 「💾 儲存並熱套用」：存檔瞬間自動熱更新對應槽位，不中斷自動跟隨執行緒！
 """
 
 from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -24,9 +23,11 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -39,7 +40,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
-    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -81,6 +81,7 @@ from ui.qt_utils import (
 )
 
 _MAX_MACRO_SLOTS = 8
+_MACRO_TOGGLE_COOLDOWN_SEC = 0.35  # 巨集開關短冷卻（避免長按連發或背鍵微抖動造成連續開關）
 
 _ACTION_LABELS: dict[str, str] = {
     "button_press": "按壓",
@@ -110,7 +111,7 @@ _TARGET_SHORT_MAP: dict[str, str] = {
 
 
 class GlobalHotkeyRow(QWidget):
-    """精簡橫排全局熱鍵元件（可置於頂部全局熱鍵條，節省垂直空間）。"""
+    """全局熱鍵設定列（置於全域熱鍵設定彈窗內，完整寬度絕不截字）。"""
 
     def __init__(
         self,
@@ -120,60 +121,89 @@ class GlobalHotkeyRow(QWidget):
         on_changed: Callable[[str | None], None],
         on_capture_start: Callable[[], None],
         on_capture_end: Callable[[], None],
+        on_display_updated: Callable[[], None] | None = None,
+        hint: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._title = title
         self._dispatcher = dispatcher
         self._on_changed = on_changed
         self._on_capture_start = on_capture_start
         self._on_capture_end = on_capture_end
+        self._on_display_updated = on_display_updated
         self._spec: str | None = None
+        self._remark_text: str = ""
         self._session: KeyboardCaptureSession | None = None
         self._suppress = False
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(5)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 4, 0, 4)
+        outer.setSpacing(6)
 
-        lbl = make_label(title, "muted")
+        lay = QHBoxLayout()
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        lbl = make_label(title, "h2")
+        lbl.setFixedWidth(104)
         lay.addWidget(lbl)
 
         self._btn = QPushButton("未設")
-        self._btn.setMinimumWidth(68)
+        self._btn.setMinimumWidth(96)
+        self._btn.setMinimumHeight(32)
         self._btn.setToolTip(f"點擊後按下鍵盤按鍵設定「{title}」熱鍵")
         self._btn.clicked.connect(self._start_capture)
         lay.addWidget(self._btn)
 
         self._clr = QPushButton("✕")
-        self._clr.setFixedSize(26, 26)
+        self._clr.setFixedSize(30, 30)
         self._clr.setToolTip(f"清除「{title}」熱鍵")
         set_button_variant(self._clr, "icon")
         self._clr.clicked.connect(self._clear)
         lay.addWidget(self._clr)
 
         self._pad = QComboBox()
-        self._pad.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self._pad.setMinimumContentsLength(5)
-        self._pad.setMaximumWidth(122)
+        self._pad.setMinimumWidth(200)
+        self._pad.setMinimumHeight(32)
         self._pad.setToolTip(f"也可直接從手把按鈕綁定「{title}」")
         for spec_val, disp in pad_hotkey_dropdown_items():
             self._pad.addItem(disp, spec_val)
         self._pad.currentIndexChanged.connect(self._on_pad_changed)
-        lay.addWidget(self._pad)
+        lay.addWidget(self._pad, 1)
+        outer.addLayout(lay)
 
+        sub = QHBoxLayout()
+        sub.setContentsMargins(112, 0, 0, 0)
+        sub.setSpacing(8)
+        if hint:
+            hint_lbl = make_label(hint, "muted")
+            hint_lbl.setMinimumHeight(18)
+            sub.addWidget(hint_lbl)
         self._remark_lbl = make_label("", "gold")
+        self._remark_lbl.setMinimumHeight(18)
         self._remark_lbl.setVisible(False)
-        lay.addWidget(self._remark_lbl)
+        sub.addWidget(self._remark_lbl)
+        sub.addStretch()
+        outer.addLayout(sub)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def get_value(self) -> str | None:
+        return self._spec
+
+    def get_remark(self) -> str:
+        return self._remark_text
 
     def set_remark(self, text: str | None) -> None:
-        if text:
-            self._remark_lbl.setText(f"🎮{text}")
+        self._remark_text = str(text).strip() if text else ""
+        if self._remark_text:
+            self._remark_lbl.setText(f"🎮 {self._remark_text}")
             self._remark_lbl.setVisible(True)
         else:
             self._remark_lbl.setText("")
             self._remark_lbl.setVisible(False)
+        if self._on_display_updated is not None:
+            self._on_display_updated()
 
     def set_value(self, spec: str | None) -> None:
         self._spec = normalize_hotkey_spec(spec) if spec else None
@@ -194,6 +224,8 @@ class GlobalHotkeyRow(QWidget):
             self._pad.setCurrentIndex(idx if idx >= 0 else 0)
         finally:
             self._suppress = False
+        if self._on_display_updated is not None:
+            self._on_display_updated()
 
     def _start_capture(self) -> None:
         if self._session is not None and self._session.active:
@@ -229,7 +261,7 @@ class GlobalHotkeyRow(QWidget):
 
 
 class MacroSlotCard(QFrame):
-    """左欄巨集槽位戰術卡：顯示即時燈號、觸發模式、跟隨協同策略與快速控制，點擊即載入右欄工作台。"""
+    """巨集槽位戰術卡（2 欄寬敞版）：顯示燈號、模式、跟隨協同策略、熱鍵與「✎ 編輯」彈窗入口。"""
 
     def __init__(
         self,
@@ -245,6 +277,7 @@ class MacroSlotCard(QFrame):
         on_macro_cycle_end: Callable[[str, set[int]], None] | None = None,
         on_edit_script: Callable[[str], None] | None = None,
         on_select_slot: Callable[[MacroSlotCard], None] | None = None,
+        on_open_editor: Callable[[MacroSlotCard], None] | None = None,
         on_status_changed: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -260,6 +293,7 @@ class MacroSlotCard(QFrame):
         self._on_macro_cycle_end = on_macro_cycle_end
         self._on_edit_script = on_edit_script
         self._on_select_slot = on_select_slot
+        self._on_open_editor = on_open_editor
         self._on_status_changed = on_status_changed
 
         self._engine: MacroEngine | None = None
@@ -280,13 +314,15 @@ class MacroSlotCard(QFrame):
         self._countdown_rem: float = 0.0
         self._armed_waiting: bool = False
         self._last_status_dot: str = "idle"
+        self._last_toggle_ts: float = 0.0
+        self._toggle_cooldown_sec: float = _MACRO_TOGGLE_COOLDOWN_SEC
 
         self.on_hotkey_changed: Callable[[str | None], None] | None = None
         self.on_script_path_changed: Callable[[str | None], None] | None = None
         self.on_target_changed: Callable[[str | None], None] | None = None
 
         self.setProperty("card", "elev")
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._build_ui()
         self._apply_selection_style()
 
@@ -294,6 +330,17 @@ class MacroSlotCard(QFrame):
         if event.button() == Qt.MouseButton.LeftButton and self._on_select_slot is not None:
             self._on_select_slot(self)
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._open_editor_popup()
+        super().mouseDoubleClickEvent(event)
+
+    def _open_editor_popup(self) -> None:
+        if self._on_open_editor is not None:
+            self._on_open_editor(self)
+        elif self._on_select_slot is not None:
+            self._on_select_slot(self)
 
     def set_selected(self, selected: bool) -> None:
         if self._selected == selected:
@@ -304,20 +351,20 @@ class MacroSlotCard(QFrame):
     def _apply_selection_style(self) -> None:
         if self._selected:
             self.setStyleSheet(
-                "MacroSlotCard { background-color: #212531; border: 1px solid #D8A956; border-radius: 9px; }"
+                "MacroSlotCard { background-color: #1F2430; border: 1px solid #D8A956; border-radius: 10px; }"
             )
         else:
             self.setStyleSheet(
-                "MacroSlotCard { background-color: #191E28; border: 1px solid #262D3B; border-radius: 9px; }"
+                "MacroSlotCard { background-color: #181D27; border: 1px solid #262D3B; border-radius: 10px; }"
                 "MacroSlotCard:hover { border-color: #3E485E; }"
             )
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 10, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(9)
 
-        # Row 1: 狀態燈 + 編號名稱 + 播放/暫停/停止 + 刪除
+        # Row 1: 狀態燈 + 編號名稱 + ✎ 編輯 + 播放/暫停/停止 + 刪除
         r1 = QHBoxLayout()
         r1.setSpacing(6)
 
@@ -326,11 +373,17 @@ class MacroSlotCard(QFrame):
         r1.addWidget(self._dot_lbl)
 
         self._title_lbl = make_label(f"#{self._slot_index + 1} 未載入腳本", "h2")
-        self._title_lbl.setMinimumWidth(90)
+        self._title_lbl.setMinimumWidth(110)
         r1.addWidget(self._title_lbl, 1)
 
+        edit_btn = QPushButton("✎ 編輯")
+        set_button_variant(edit_btn, "ghost")
+        edit_btn.setToolTip("開啟彈出式「雙軌時間軸工作台」編輯此巨集（雙擊卡片亦可開啟）")
+        edit_btn.clicked.connect(self._open_editor_popup)
+        r1.addWidget(edit_btn)
+
         self._play_btn = QPushButton("▶")
-        self._play_btn.setFixedSize(28, 26)
+        self._play_btn.setFixedSize(30, 28)
         set_button_variant(self._play_btn, "success")
         self._play_btn.setStyleSheet("padding: 0px; font-size: 12px;")
         self._play_btn.setToolTip("啟動／執行此巨集槽")
@@ -339,7 +392,7 @@ class MacroSlotCard(QFrame):
         r1.addWidget(self._play_btn)
 
         self._pause_btn = QPushButton("⏸")
-        self._pause_btn.setFixedSize(28, 26)
+        self._pause_btn.setFixedSize(30, 28)
         set_button_variant(self._pause_btn, "icon")
         self._pause_btn.setToolTip("暫停／繼續執行")
         self._pause_btn.setEnabled(False)
@@ -347,7 +400,7 @@ class MacroSlotCard(QFrame):
         r1.addWidget(self._pause_btn)
 
         self._stop_btn = QPushButton("⏹")
-        self._stop_btn.setFixedSize(28, 26)
+        self._stop_btn.setFixedSize(30, 28)
         set_button_variant(self._stop_btn, "danger")
         self._stop_btn.setStyleSheet("padding: 0px; font-size: 12px;")
         self._stop_btn.setToolTip("停止此巨集槽")
@@ -356,16 +409,16 @@ class MacroSlotCard(QFrame):
         r1.addWidget(self._stop_btn)
 
         del_btn = QPushButton("✕")
-        del_btn.setFixedSize(26, 26)
+        del_btn.setFixedSize(28, 28)
         del_btn.setToolTip("移除此巨集槽")
         set_button_variant(del_btn, "icon")
         del_btn.clicked.connect(lambda: self._on_remove(self))
         r1.addWidget(del_btn)
         root.addLayout(r1)
 
-        # Row 2: 狀態徽章（目標軌 / 觸發模式 / 跟隨協同 / 狀態文字）
+        # Row 2: 狀態徽章（目標軌 / 觸發模式 / 跟隨協同 / 狀態文字 / 外鍵備忘）
         r2 = QHBoxLayout()
-        r2.setSpacing(5)
+        r2.setSpacing(7)
         self._target_badge = make_label("P1", "p1_badge")
         r2.addWidget(self._target_badge)
 
@@ -378,58 +431,53 @@ class MacroSlotCard(QFrame):
 
         self._status_lbl = make_label("待命", "muted")
         r2.addWidget(self._status_lbl, 1)
+
+        self._remark_lbl = make_label("", "gold")
+        self._remark_lbl.setVisible(False)
+        r2.addWidget(self._remark_lbl)
         root.addLayout(r2)
 
-        # Row 3: 緊湊熱鍵 + 目標覆寫 + 換檔
+        # Row 3: 寬敞熱鍵設定 + 手把組合鍵 + 目標覆寫 + 載入檔案（絕不截字）
         r3 = QHBoxLayout()
-        r3.setSpacing(4)
+        r3.setSpacing(6)
 
         self._hk_btn = QPushButton("熱鍵")
-        self._hk_btn.setMinimumWidth(62)
+        self._hk_btn.setMinimumWidth(74)
         self._hk_btn.setToolTip("點擊設定鍵盤觸發熱鍵")
         self._hk_btn.clicked.connect(self._start_hk_capture)
         r3.addWidget(self._hk_btn)
 
         self._hk_clr = QPushButton("✕")
-        self._hk_clr.setFixedSize(24, 24)
+        self._hk_clr.setFixedSize(26, 26)
         self._hk_clr.setToolTip("清除熱鍵")
         set_button_variant(self._hk_clr, "icon")
         self._hk_clr.clicked.connect(self._clear_hk)
         r3.addWidget(self._hk_clr)
 
         self._pad_combo = QComboBox()
-        self._pad_combo.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self._pad_combo.setMinimumContentsLength(4)
-        self._pad_combo.setMaximumWidth(86)
+        self._pad_combo.setMinimumWidth(148)
         self._pad_combo.setToolTip("也可直接從實體手把按鈕觸發")
         for spec_val, disp in pad_hotkey_dropdown_items():
             self._pad_combo.addItem(disp, spec_val)
         self._pad_combo.currentIndexChanged.connect(self._on_pad_hk_changed)
-        r3.addWidget(self._pad_combo)
+        r3.addWidget(self._pad_combo, 1)
 
         self._target_combo = QComboBox()
-        self._target_combo.setMaximumWidth(84)
-        self._target_combo.setToolTip("覆寫執行對象（選「依腳本」則跟隨右側工作台設定）")
+        self._target_combo.setMinimumWidth(90)
+        self._target_combo.setToolTip("覆寫執行對象（選「依腳本」則跟隨腳本本身設定）")
         for val, lbl in _SLOT_TARGET_CHOICES:
             self._target_combo.addItem(lbl, val)
         self._target_combo.currentIndexChanged.connect(self._on_target_combo_changed)
         r3.addWidget(self._target_combo)
 
-        load_btn = QPushButton("📂")
-        load_btn.setFixedSize(26, 26)
+        load_btn = QPushButton("📂 載入")
+        set_button_variant(load_btn, "ghost")
         load_btn.setToolTip("為此槽位選擇既有 JSON 腳本檔案")
-        set_button_variant(load_btn, "icon")
         load_btn.clicked.connect(self._pick_script)
         r3.addWidget(load_btn)
         root.addLayout(r3)
 
-        # Row 4: 外鍵備忘 + 迷你進度條
-        self._remark_lbl = make_label("", "gold")
-        self._remark_lbl.setVisible(False)
-        root.addWidget(self._remark_lbl)
-
+        # Row 4: 迷你進度條
         self._prog = QProgressBar()
         self._prog.setTextVisible(False)
         self._prog.setFixedHeight(4)
@@ -596,6 +644,10 @@ class MacroSlotCard(QFrame):
             if not self._engine.is_running:
                 self._on_play()
             return
+        now = time.monotonic()
+        if (now - self._last_toggle_ts) < self._toggle_cooldown_sec:
+            return
+        self._last_toggle_ts = now
         if self._engine.is_running:
             self.stop(play_sound=True)
         else:
@@ -855,6 +907,7 @@ class MacroTimelineEditor(QWidget):
         self._current_path: Path | None = None
         self._bound_slot_idx: int | None = None
         self._selected_idx: int = -1
+        self._row_start_spins: list[QSpinBox] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -870,7 +923,7 @@ class MacroTimelineEditor(QWidget):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        self._header_lbl = make_label("✎ 工作台：尚未選擇巨集槽（點左側任一槽即可即時編輯）", "h2")
+        self._header_lbl = make_label("✎ 雙軌工作台：可從主頁點「✎ 編輯」載入槽位，或直接建立新腳本", "h2")
         hdr.addWidget(self._header_lbl, 1)
 
         open_btn = QPushButton("📂 匯入")
@@ -1308,9 +1361,28 @@ class MacroTimelineEditor(QWidget):
             self._refresh_timeline_only()
 
     def _on_timeline_moved(self, idx: int, new_start_ms: int) -> None:
-        if 0 <= idx < len(self._actions):
-            self._actions[idx].start_ms = max(0, int(new_start_ms))
-            self._rebuild_views()
+        if not (0 <= idx < len(self._actions)):
+            return
+        clamped = max(0, int(new_start_ms))
+        if self._actions[idx].start_ms == clamped:
+            return
+        self._actions[idx].start_ms = clamped
+        # 拖曳期間絕不整表重建 QListWidget，改為原地更新時間軸與對應 SpinBox（零卡頓）
+        self._refresh_timeline_only()
+        spans = compute_action_spans(self._actions)
+        for i, (sp, (s_ms, _)) in enumerate(zip(self._row_start_spins, spans)):
+            if sp.value() != s_ms:
+                sp.blockSignals(True)
+                try:
+                    sp.setValue(max(0, int(s_ms)))
+                finally:
+                    sp.blockSignals(False)
+            if i == idx and self._list.currentRow() != idx:
+                self._list.blockSignals(True)
+                try:
+                    self._list.setCurrentRow(idx)
+                finally:
+                    self._list.blockSignals(False)
 
     def _on_rows_reordered(self, *_args) -> None:
         reordered: list[MacroAction] = []
@@ -1339,12 +1411,15 @@ class MacroTimelineEditor(QWidget):
         self._list.blockSignals(True)
         try:
             self._list.clear()
+            self._row_start_spins = []
             for idx, (act, (s_ms, _)) in enumerate(zip(self._actions, spans)):
                 item = QListWidgetItem()
                 item.setData(Qt.ItemDataRole.UserRole, act)
                 item.setSizeHint(QSize(0, 44))
                 self._list.addItem(item)
-                self._list.setItemWidget(item, self._make_row(idx, act, s_ms, def_target))
+                row_w, start_sp = self._make_row(idx, act, s_ms, def_target)
+                self._row_start_spins.append(start_sp)
+                self._list.setItemWidget(item, row_w)
             if 0 <= self._selected_idx < self._list.count():
                 self._list.setCurrentRow(self._selected_idx)
         finally:
@@ -1352,7 +1427,7 @@ class MacroTimelineEditor(QWidget):
 
     def _make_row(
         self, idx: int, act: MacroAction, start_ms: int, def_target: str
-    ) -> QWidget:
+    ) -> tuple[QWidget, QSpinBox]:
         row = make_card("elev")
         lay = QHBoxLayout(row)
         lay.setContentsMargins(8, 4, 8, 4)
@@ -1488,7 +1563,7 @@ class MacroTimelineEditor(QWidget):
         set_button_variant(rm, "icon")
         rm.clicked.connect(lambda _c=False, i=idx: self._remove_action(i))
         lay.addWidget(rm)
-        return row
+        return row, start_sp
 
     def _load_json(self) -> None:
         mdir = app_base_dir() / "macros"
@@ -1621,8 +1696,94 @@ class MacroTimelineEditor(QWidget):
             QMessageBox.critical(self, "儲存失敗", str(exc))
 
 
+class GlobalHotkeysDialog(QDialog):
+    """獨立彈出式全域熱鍵設定視窗（寬敞垂直排版，下拉選單與手把備忘完全不截字）。"""
+
+    def __init__(
+        self,
+        rows: list[GlobalHotkeyRow],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("⌨ 全域熱鍵設定 — Auto_POE2")
+        self.setMinimumSize(640, 390)
+        self.resize(680, 410)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(14)
+
+        root.addWidget(make_label("⌨ 全域控制熱鍵", "h1"))
+        root.addWidget(
+            make_label(
+                "支援鍵盤按鍵或實體手把組合鍵；修改後立即生效並自動儲存至目前配置檔。",
+                "muted",
+            )
+        )
+
+        card = make_card("true")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(16)
+        for row in rows:
+            cl.addWidget(row)
+        root.addWidget(card)
+        root.addStretch()
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        ok_btn = QPushButton("✓ 完成")
+        set_button_variant(ok_btn, "gold")
+        ok_btn.setMinimumWidth(96)
+        ok_btn.setMinimumHeight(34)
+        ok_btn.clicked.connect(self.accept)
+        btns.addWidget(ok_btn)
+        root.addLayout(btns)
+        self.adjustSize()
+
+
+class MacroEditorDialog(QDialog):
+    """獨立彈出式雙軌時間軸工作台視窗（寬敞不擁擠，存檔立即熱套用至主頁巨集槽）。"""
+
+    def __init__(
+        self,
+        editor: MacroTimelineEditor,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._editor = editor
+        self.setWindowTitle("🎹 雙軌巨集時間軸工作台 — Auto_POE2")
+        self.setMinimumSize(920, 620)
+        self.resize(1080, 740)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 12)
+        root.setSpacing(10)
+        root.addWidget(editor, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        foot.addWidget(
+            make_label(
+                "提示：按「💾 儲存並熱套用」立即生效至對應巨集槽；關閉此視窗不影響運行中的巨集與自動跟隨。",
+                "muted",
+            )
+        )
+        foot.addStretch()
+        close_btn = QPushButton("關閉工作台")
+        set_button_variant(close_btn, "ghost")
+        close_btn.clicked.connect(self.close)
+        foot.addWidget(close_btn)
+        root.addLayout(foot)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._editor._recording:
+            self._editor._toggle_record()
+        super().closeEvent(event)
+
+
 class MacroCenterPage(QWidget):
-    """巨集中心 v3（方案 A · 左右雙欄戰術工作室：左欄多槽總管 + 右欄即時雙軌工作台）。"""
+    """巨集中心 v3（清爽 2 欄巨集槽總管 ＋ 彈出式雙軌時間軸工作台＆全域熱鍵彈窗）。"""
 
     def __init__(
         self,
@@ -1642,42 +1803,52 @@ class MacroCenterPage(QWidget):
         self._selected_slot: Optional[MacroSlotCard] = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(12)
 
-        # ── 頂部：標題 + 單列全局熱鍵條（精簡省空間）──
+        # ── 頂部：標題 + 主要操作按鈕 ──
         hdr = QHBoxLayout()
         hdr.setSpacing(10)
         tcol = QVBoxLayout()
-        tcol.setSpacing(1)
-        tcol.addWidget(make_label("巨集中心 v3（戰術工作室 · 左右雙欄）", "h1"))
+        tcol.setSpacing(2)
+        tcol.addWidget(make_label("巨集中心 v3", "h1"))
         tcol.addWidget(
             make_label(
-                "左側點選巨集槽即時於右側修改並熱套用 · 內建「跟隨協同策略」絕不中斷自動跟隨執行緒",
+                "清爽 2 欄槽位總管 · 點卡片「✎ 編輯」彈出寬敞雙軌工作台並熱套用，絕不中斷自動跟隨",
                 "muted",
             )
         )
         hdr.addLayout(tcol, 1)
 
+        self.add_slot_btn = QPushButton("＋ 新增巨集")
+        set_button_variant(self.add_slot_btn, "gold")
+        self.add_slot_btn.setToolTip(f"新增一個巨集槽位（最多 {_MAX_MACRO_SLOTS} 槽）")
+        self.add_slot_btn.clicked.connect(on_add_slot)
+        hdr.addWidget(self.add_slot_btn)
+
+        open_ed_btn = QPushButton("🎹 開啟編輯器")
+        set_button_variant(open_ed_btn, "ghost")
+        open_ed_btn.setToolTip("彈出「雙軌時間軸工作台」視窗建立或修改巨集腳本")
+        open_ed_btn.clicked.connect(self.open_editor_window)
+        hdr.addWidget(open_ed_btn)
+
         if on_stop_all_macros is not None:
-            stop_all_btn = QPushButton("⏹ 急停全部巨集")
+            stop_all_btn = QPushButton("⏹ 急停全部")
             set_button_variant(stop_all_btn, "danger")
             stop_all_btn.setToolTip("立即停止所有運行中巨集並清理巨集禮讓旗標（熱鍵 F12）")
             stop_all_btn.clicked.connect(on_stop_all_macros)
             hdr.addWidget(stop_all_btn)
         root.addLayout(hdr)
 
-        hk_card = make_card("true")
-        hkl = QHBoxLayout(hk_card)
-        hkl.setContentsMargins(12, 7, 12, 7)
-        hkl.setSpacing(14)
-
+        # ── 全域熱鍵：彈窗承載 3 列完整元件，主頁只留 1 列清爽摘要條 ──
         self.row_global_stop = GlobalHotkeyRow(
             "急停全部",
             dispatcher=dispatcher,
             on_changed=lambda v: on_global_hotkey_changed("global_stop", v),
             on_capture_start=on_capture_start,
             on_capture_end=on_capture_end,
+            on_display_updated=self._refresh_global_hk_summary,
+            hint="立即停止所有運行中巨集與自動化動作",
         )
         self.row_phys_route = GlobalHotkeyRow(
             "切換主控",
@@ -1685,6 +1856,8 @@ class MacroCenterPage(QWidget):
             on_changed=lambda v: on_global_hotkey_changed("physical_route_toggle", v),
             on_capture_start=on_capture_start,
             on_capture_end=on_capture_end,
+            on_display_updated=self._refresh_global_hk_summary,
+            hint="實體手把主控權 P1 ↔ P2 切換，同步反轉自動跟隨方向",
         )
         self.row_companion_interact = GlobalHotkeyRow(
             "副手互動(A)",
@@ -1692,64 +1865,104 @@ class MacroCenterPage(QWidget):
             on_changed=lambda v: on_global_hotkey_changed("companion_interact", v),
             on_capture_start=on_capture_start,
             on_capture_end=on_capture_end,
+            on_display_updated=self._refresh_global_hk_summary,
+            hint="免切主控讓副手按 A 進傳送門／撿物／開門",
         )
-        hkl.addWidget(self.row_global_stop)
-        hkl.addWidget(self.row_phys_route)
-        hkl.addWidget(self.row_companion_interact)
-        hkl.addStretch()
-        root.addWidget(hk_card)
+        self._hotkeys_dialog = GlobalHotkeysDialog(
+            [self.row_global_stop, self.row_phys_route, self.row_companion_interact],
+            parent=self,
+        )
 
-        # ── 中央左右雙欄工作室（QSplitter 可微調左右寬度）──
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setHandleWidth(6)
+        hk_strip = make_card("true")
+        hsl = QHBoxLayout(hk_strip)
+        hsl.setContentsMargins(14, 9, 14, 9)
+        hsl.setSpacing(12)
 
-        # 左欄：巨集槽位總管
-        left_card = make_card("true")
-        left_card.setMinimumWidth(330)
-        left_card.setMaximumWidth(450)
-        ll = QVBoxLayout(left_card)
-        ll.setContentsMargins(10, 10, 10, 10)
-        ll.setSpacing(8)
+        hsl.addWidget(make_label("⌨ 全域熱鍵", "h2"))
+        self._hk_summary_stop = make_label("急停：未設", "keycap")
+        self._hk_summary_route = make_label("切換主控：未設", "keycap")
+        self._hk_summary_interact = make_label("副手互動：未設", "keycap")
+        hsl.addWidget(self._hk_summary_stop)
+        hsl.addWidget(self._hk_summary_route)
+        hsl.addWidget(self._hk_summary_interact)
+        hsl.addStretch()
 
-        lhdr = QHBoxLayout()
-        lhdr.setSpacing(6)
-        lhdr.addWidget(make_label("📋 巨集槽總管", "h2"))
-        self.slot_count_lbl = make_label(f"0 / {_MAX_MACRO_SLOTS}", "muted")
-        lhdr.addWidget(self.slot_count_lbl)
-        lhdr.addStretch()
+        self.slot_count_lbl = make_label(f"0 / {_MAX_MACRO_SLOTS} 槽", "muted")
+        hsl.addWidget(self.slot_count_lbl)
 
-        self.add_slot_btn = QPushButton("+ 新增巨集")
-        set_button_variant(self.add_slot_btn, "gold")
-        self.add_slot_btn.setToolTip(f"新增一個巨集槽位（最多 {_MAX_MACRO_SLOTS} 槽）")
-        self.add_slot_btn.clicked.connect(on_add_slot)
-        lhdr.addWidget(self.add_slot_btn)
-        ll.addLayout(lhdr)
+        hk_cfg_btn = QPushButton("⚙ 設定全域熱鍵")
+        set_button_variant(hk_cfg_btn, "ghost")
+        hk_cfg_btn.setToolTip("開啟全域熱鍵設定彈窗（設定鍵盤或手把組合鍵）")
+        hk_cfg_btn.clicked.connect(self._open_hotkeys_dialog)
+        hsl.addWidget(hk_cfg_btn)
+        root.addWidget(hk_strip)
 
+        # ── 中央主體：寬敞 2 欄巨集槽位卡片網格 ──
         slot_scroll = QScrollArea()
         slot_scroll.setWidgetResizable(True)
         slot_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        slot_body = QWidget()
-        self.slots_layout = QVBoxLayout(slot_body)
-        self.slots_layout.setContentsMargins(0, 0, 4, 0)
-        self.slots_layout.setSpacing(7)
-        self.slots_layout.addStretch()
-        slot_scroll.setWidget(slot_body)
-        ll.addWidget(slot_scroll, 1)
-        splitter.addWidget(left_card)
+        slot_scroll.setFrameShape(QFrame.Shape.NoFrame)
 
-        # 右欄：雙軌並行時間軸工作台
+        slot_body = QWidget()
+        body_vbox = QVBoxLayout(slot_body)
+        body_vbox.setContentsMargins(2, 2, 6, 8)
+        body_vbox.setSpacing(12)
+
+        self.slots_grid = QGridLayout()
+        self.slots_grid.setContentsMargins(0, 0, 0, 0)
+        self.slots_grid.setHorizontalSpacing(14)
+        self.slots_grid.setVerticalSpacing(14)
+        self.slots_grid.setColumnStretch(0, 1)
+        self.slots_grid.setColumnStretch(1, 1)
+        body_vbox.addLayout(self.slots_grid)
+
+        self._empty_hint = make_label(
+            "尚未建立任何巨集槽位 — 點擊右上「＋ 新增巨集」開始建立，或點「🎹 開啟編輯器」錄製新腳本。",
+            "muted",
+        )
+        self._empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_hint.setContentsMargins(20, 48, 20, 48)
+        body_vbox.addWidget(self._empty_hint)
+        body_vbox.addStretch(1)
+
+        slot_scroll.setWidget(slot_body)
+        root.addWidget(slot_scroll, 1)
+
+        # ── 獨立彈出式雙軌時間軸工作台 ──
         self.editor = MacroTimelineEditor(
             on_start_record=on_start_record,
             on_stop_record=on_stop_record,
             on_script_saved=on_script_saved,
         )
-        self.editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        splitter.addWidget(self.editor)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([360, 820])
+        self._editor_dialog = MacroEditorDialog(self.editor, parent=self)
+        self._refresh_global_hk_summary()
 
-        root.addWidget(splitter, 1)
+    def _refresh_global_hk_summary(self) -> None:
+        def _fmt(prefix: str, row: GlobalHotkeyRow) -> str:
+            val = row.get_value()
+            key_txt = format_hotkey_display(val) if val else "未設"
+            rem = row.get_remark()
+            return f"{prefix} [{key_txt}] · 🎮{rem}" if rem else f"{prefix} [{key_txt}]"
+
+        self._hk_summary_stop.setText(_fmt("急停", self.row_global_stop))
+        self._hk_summary_route.setText(_fmt("主控", self.row_phys_route))
+        self._hk_summary_interact.setText(_fmt("互動A", self.row_companion_interact))
+
+    def _open_hotkeys_dialog(self) -> None:
+        self._hotkeys_dialog.show()
+        self._hotkeys_dialog.raise_()
+        self._hotkeys_dialog.activateWindow()
+
+    def rebuild_slot_grid(self, slots: list[MacroSlotCard]) -> None:
+        """以乾淨 2 欄網格重新排列所有巨集槽卡片。"""
+        while self.slots_grid.count():
+            item = self.slots_grid.takeAt(0)
+            if item is not None and item.widget() is not None:
+                item.widget().setParent(None)
+        for idx, card in enumerate(slots):
+            self.slots_grid.addWidget(card, idx // 2, idx % 2)
+            card.show()
+        self._empty_hint.setVisible(len(slots) == 0)
 
     @property
     def selected_slot(self) -> Optional[MacroSlotCard]:
@@ -1767,6 +1980,23 @@ class MacroCenterPage(QWidget):
             s.set_selected(s is slot)
         label = Path(slot.script_path).stem if slot.script_path else "新巨集"
         self.editor.bind_slot(slot.slot_index, label, slot.script_path)
+        self._editor_dialog.setWindowTitle(
+            f"🎹 編輯巨集：#{slot.slot_index + 1} {label} — Auto_POE2"
+        )
+
+    def open_editor_for_slot(
+        self, slot: MacroSlotCard, all_slots: list[MacroSlotCard]
+    ) -> None:
+        """綁定指定槽位並彈出雙軌時間軸編輯器視窗。"""
+        self.select_slot_in_studio(slot, all_slots)
+        self.open_editor_window()
+
+    def open_editor_window(self) -> None:
+        """開啟或喚起到前景的雙軌時間軸編輯器彈窗。"""
+        self._editor_dialog.show()
+        self._editor_dialog.raise_()
+        self._editor_dialog.activateWindow()
 
     def open_script_in_editor(self, path: str) -> None:
         self.editor.load_json_path(path)
+        self.open_editor_window()

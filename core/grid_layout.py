@@ -13,6 +13,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from core.calibration_store import (
+    get_calibrated_grid_1080,
+    get_calibrated_point_1080,
+)
 from core.display_utils import REF_SCREEN_H, REF_SCREEN_W
 
 
@@ -182,11 +186,18 @@ WAYSTONE_TAB_12X8_1080 = GridSpec(
     anchor="left",
 )
 
-# 釘選倉庫頁下拉清單預設 1080p 座標（實測 Stock_preview/*.png 校準，可由 UI 一鍵校準覆寫）
+# 釘選倉庫頁下拉清單預設 1080p 座標（實測實機截圖文字中心精準校準，每列步距 ~23.7px，可由 UI 一鍵校準覆寫）
 STASH_DROPDOWN_TABS_1080: dict[str, tuple[int, int]] = {
-    "currency": (760, 102),
-    "waystone_map": (760, 290),
-    "ritual": (760, 412),
+    "currency": (760, 104),
+    "temp1": (760, 130),
+    "temp2": (760, 153),
+    "temp3": (760, 177),
+    "temp4": (760, 201),
+    "temp5": (760, 224),
+    "temp6": (760, 248),
+    "temp7": (760, 272),
+    "waystone_map": (760, 296),
+    "ritual": (760, 415),
     "waystone_folder": (760, 582),
 }
 
@@ -277,10 +288,64 @@ RITUAL_BOTTOM_BTN_1080: tuple[int, int] = (624, 880)
 # 上方貢禮數字列（用於偵測延後點選是否觸發 (-XX) 變動）
 RITUAL_TRIBUTE_BAR_1080: dict[str, int] = {"left": 460, "top": 195, "width": 350, "height": 50}
 
+# ── 手把模式（Gamepad Mode）祭祀介面 1080p 實測校準常數（User_remarks/Ritual/main.png~3.png & p2.png）──
+RITUAL_GAMEPAD_GRID_1080 = GridSpec(
+    name="ritual_gamepad_12x10",
+    cols=12,
+    rows=10,
+    left=79,
+    top=84,
+    width=526,
+    height=438,
+    anchor="left",
+)
+RITUAL_GAMEPAD_REROLL_BTN_1080: tuple[int, int] = (146, 50)
+RITUAL_GAMEPAD_DEFER_BTN_1080: tuple[int, int] = (539, 50)
+RITUAL_GAMEPAD_TRIBUTE_BAR_1080: dict[str, int] = {"left": 188, "top": 26, "width": 308, "height": 46}
+
+# P2 右側雙人同屏祭祀介面（實測 p2.png：水平平移 +1229px，右緣對齊相容 21:9）
+RITUAL_GAMEPAD_P2_GRID_1080 = GridSpec(
+    name="ritual_gamepad_p2_12x10",
+    cols=12,
+    rows=10,
+    left=1308,
+    top=84,
+    width=526,
+    height=438,
+    anchor="right",
+)
+RITUAL_GAMEPAD_P2_REROLL_BTN_1080: tuple[int, int] = (1375, 50)
+RITUAL_GAMEPAD_P2_DEFER_BTN_1080: tuple[int, int] = (1768, 50)
+RITUAL_GAMEPAD_P2_TRIBUTE_BAR_1080: dict[str, int] = {"left": 1424, "top": 26, "width": 308, "height": 46}
+
+# 手把模式中央確認彈窗（P1 與 P2 位置完全相同，實測 4.png 重骰與 5/6.png 向王上貢校準，center 對齊相容 21:9）
+# 共用暗底核心區（覆蓋 2 行重骰窗與 1 行上貢窗交集）
+RITUAL_GAMEPAD_CONFIRM_DIALOG_1080: dict[str, int] = {
+    "left": 740,
+    "top": 468,
+    "width": 440,
+    "height": 142,
+}
+# 2 行「重骰恩賜之物」確認窗左側「接受 (A)」按鈕（4.png）
+RITUAL_GAMEPAD_CONFIRM_ACCEPT_1080: dict[str, int] = {
+    "left": 715,
+    "top": 572,
+    "width": 145,
+    "height": 46,
+}
+# 1 行「向王上貢」確認窗左側「接受 (A)」按鈕（5.png / 6.png）
+RITUAL_GAMEPAD_TRIBUTE_ACCEPT_1080: dict[str, int] = {
+    "left": 750,
+    "top": 558,
+    "width": 142,
+    "height": 44,
+}
+
 
 def scale_grid_to_screen(spec: GridSpec, screen_rect: dict[str, int]) -> GridRect:
     """
     將 1080p 參考 GridSpec 轉換至任意解析度／多螢幕／POE2 遊戲視窗矩形。
+    若本機已於 config/machine_calibration.json 校準該網格，則自動套用校準值。
     """
     sl = float(screen_rect.get("left", 0))
     st = float(screen_rect.get("top", 0))
@@ -288,15 +353,21 @@ def scale_grid_to_screen(spec: GridSpec, screen_rect: dict[str, int]) -> GridRec
     sh = float(screen_rect.get("height", REF_SCREEN_H))
     sy = sh / float(REF_SCREEN_H)
 
-    w = spec.width * sy
-    h = spec.height * sy
-    top = st + spec.top * sy
+    ov = get_calibrated_grid_1080(spec.name)
+    s_left = ov["left"] if ov is not None else spec.left
+    s_top = ov["top"] if ov is not None else spec.top
+    s_width = ov["width"] if ov is not None else spec.width
+    s_height = ov["height"] if ov is not None else spec.height
+
+    w = s_width * sy
+    h = s_height * sy
+    top = st + s_top * sy
 
     if spec.anchor == "right":
-        right_margin_1080 = REF_SCREEN_W - (spec.left + spec.width)
+        right_margin_1080 = REF_SCREEN_W - (s_left + s_width)
         left = sl + sw - right_margin_1080 * sy - w
     else:
-        left = sl + spec.left * sy
+        left = sl + s_left * sy
 
     return GridRect(
         left=left,
@@ -313,8 +384,10 @@ def scale_point_to_screen(
     screen_rect: dict[str, int],
     *,
     anchor: str = "left",
+    point_key: str | None = None,
 ) -> tuple[int, int]:
-    """將 1080p 基準按鈕座標（如祭祀重骰／延後鈕）縮放至目標視窗物理座標。"""
+    """將 1080p 基準按鈕座標縮放至目標視窗物理座標（自動套用本機 machine_calibration.json 覆寫）。"""
+    eff_pt = get_calibrated_point_1080(pt_1080, point_key=point_key)
     sl = float(screen_rect.get("left", 0))
     st = float(screen_rect.get("top", 0))
     sw = float(screen_rect.get("width", REF_SCREEN_W))
@@ -322,11 +395,11 @@ def scale_point_to_screen(
     sy = sh / float(REF_SCREEN_H)
 
     if anchor == "right":
-        right_off = REF_SCREEN_W - pt_1080[0]
+        right_off = REF_SCREEN_W - eff_pt[0]
         x = sl + sw - right_off * sy
     else:
-        x = sl + pt_1080[0] * sy
-    y = st + pt_1080[1] * sy
+        x = sl + eff_pt[0] * sy
+    y = st + eff_pt[1] * sy
     return (int(round(x)), int(round(y)))
 
 

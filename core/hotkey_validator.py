@@ -39,6 +39,9 @@ def collect_registered_hotkeys(pm: ProfileManager) -> dict[str, str]:
     ws_hk = pm.get_waystone_settings().get("waystone_hotkey")
     if ws_hk:
         out["waystone"] = _norm(ws_hk) or ""
+    ss_hk = pm.get_stash_sorter_settings().get("stash_sorter_hotkey")
+    if ss_hk:
+        out["stash_sorter"] = _norm(ss_hk) or ""
     return out
 
 

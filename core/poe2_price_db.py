@@ -143,6 +143,7 @@ class Poe2PriceDatabase:
         self.available_leagues: list[str] = []
         self.divine_in_exalted: float = 100.0
         self.updated_at: float = 0.0
+        self.source: str = ""
         # key = normalized lowercase English name
         self._prices: dict[str, PriceEntry] = {}
         # key = Traditional Chinese name -> English name
@@ -171,6 +172,7 @@ class Poe2PriceDatabase:
             self.available_leagues = [str(x) for x in data.get("available_leagues", [])]
             self.divine_in_exalted = max(1.0, float(data.get("divine_in_exalted", 100.0)))
             self.updated_at = float(data.get("updated_at", 0.0))
+            self.source = str(data.get("source", ""))
             self._zh_to_en = {
                 str(k): str(v) for k, v in (data.get("zh_to_en") or {}).items()
             }
@@ -198,6 +200,7 @@ class Poe2PriceDatabase:
             "available_leagues": self.available_leagues,
             "divine_in_exalted": self.divine_in_exalted,
             "updated_at": self.updated_at,
+            "source": self.source,
             "zh_to_en": self._zh_to_en,
             "prices": {
                 k: {
@@ -221,20 +224,236 @@ class Poe2PriceDatabase:
         on_status: Optional[Callable[[str], None]] = None,
     ) -> dict[str, int | str | float]:
         """
-        從 api.poe2scout.com 同步祭祀預兆、通貨與全部傳奇市價，並更新繁中對照表。
+        雙來源同步 POE2 即時市價：優先使用 poe.ninja POE2 API（季初穩定快速、含完整預兆／通貨／傳奇），
+        若 poe.ninja 失敗則自動退回 poe2scout，並更新繁體中文對照字典。
         """
         def _emit(msg: str) -> None:
             if on_status is not None:
                 on_status(msg)
 
-        _emit("正在查詢 POE2 活躍賽季與 Divine 匯率…")
+        lname = ""
+        div_rate = 100.0
+        avail_leagues: list[str] = []
+        new_prices: dict[str, PriceEntry] = {}
+        used_source = ""
+        ninja_err: Exception | None = None
+
+        try:
+            lname, div_rate, avail_leagues, new_prices = self._sync_from_poe_ninja(
+                league=league, emit=_emit
+            )
+            used_source = "poe.ninja"
+        except Exception as exc:
+            ninja_err = exc
+            logger.warning("poe.ninja POE2 同步失敗，自動切換至 poe2scout：%s", exc)
+            _emit("poe.ninja 連線異常，自動切換至 poe2scout 備援來源…")
+
+        if not new_prices:
+            try:
+                lname, div_rate, avail_leagues, new_prices = self._sync_from_poe2scout(
+                    league=league, emit=_emit
+                )
+                used_source = "poe2scout"
+            except Exception as scout_exc:
+                raise RuntimeError(
+                    f"雙物價來源皆無法連線（poe.ninja：{ninja_err}；poe2scout：{scout_exc}）"
+                ) from scout_exc
+
+        # 繁體中文 ↔ 英文物品名稱對照表（若本地已有大量條目且本次抓失敗仍保留舊表）
+        _emit("正在同步繁體中文 ↔ 英文物品字典…")
+        fetched_dict = fetch_zh_to_en_dictionary()
+        if fetched_dict:
+            self._zh_to_en.update(fetched_dict)
+
+        self.league = lname
+        self.available_leagues = avail_leagues
+        self.divine_in_exalted = div_rate
+        self.source = used_source
+        self._prices = new_prices
+        self.updated_at = time.time()
+        self.save_cache()
+
+        _emit(
+            f"同步完成 [{used_source}]！賽季 {lname} · 1 Div ≈ {div_rate:.0f} Ex · "
+            f"共 {len(new_prices)} 筆市價 · {len(self._zh_to_en)} 筆繁中對照"
+        )
+        return {
+            "league": self.league,
+            "source": self.source,
+            "items": len(self._prices),
+            "zh_dict": len(self._zh_to_en),
+            "divine_in_exalted": self.divine_in_exalted,
+        }
+
+    @staticmethod
+    def _sync_from_poe_ninja(
+        *,
+        league: Optional[str],
+        emit: Callable[[str], None],
+    ) -> tuple[str, float, list[str], dict[str, PriceEntry]]:
+        """從 poe.ninja POE2 API 抓取即時匯率、祭祀預兆、通貨與全分類傳奇報價。"""
+        base = "https://poe.ninja/poe2/api"
+        emit("正在連線 poe.ninja 查詢 POE2 活躍賽季…")
+        idx_data = _http_get_json(f"{base}/data/index-state", timeout=12.0)
+        econ_leagues = idx_data.get("economyLeagues") or []
+        if not econ_leagues:
+            raise RuntimeError("poe.ninja 未回傳任何活躍經濟賽季")
+
+        avail = [str(lg.get("name")) for lg in econ_leagues if lg.get("name")]
+        chosen_name = ""
+        if league:
+            for nm in avail:
+                if nm.lower() == league.lower():
+                    chosen_name = nm
+                    break
+        if not chosen_name:
+            chosen_name = avail[0]
+
+        q_lg = urllib.parse.quote(chosen_name)
+        div_rate = 100.0
+        new_prices: dict[str, PriceEntry] = {}
+
+        # 1. Exchange 通貨與祭祀預兆（Currency / Ritual / Fragments）
+        for ex_type, cat_name in (
+            ("Currency", "currency"),
+            ("Ritual", "ritual"),
+            ("Fragments", "fragments"),
+        ):
+            emit(f"[poe.ninja] 正在同步 {ex_type}（{chosen_name}）…")
+            try:
+                data = _http_get_json(
+                    f"{base}/economy/exchange/current/overview?league={q_lg}&type={ex_type}",
+                    timeout=14.0,
+                )
+            except Exception as exc:
+                logger.warning("poe.ninja Exchange %s 失敗：%s", ex_type, exc)
+                continue
+
+            core = data.get("core") or {}
+            rates = core.get("rates") or {}
+            if rates.get("exalted"):
+                try:
+                    r_val = float(rates["exalted"])
+                    if r_val > 1.0:
+                        div_rate = r_val
+                except (TypeError, ValueError):
+                    pass
+            primary_cur = str(core.get("primary") or "divine").lower()
+
+            id_to_meta: dict[str, dict] = {
+                str(it.get("id")): it
+                for it in (data.get("items") or [])
+                if isinstance(it, dict) and it.get("id")
+            }
+            for line in data.get("lines") or []:
+                if not isinstance(line, dict):
+                    continue
+                lid = str(line.get("id") or "")
+                meta = id_to_meta.get(lid)
+                if not meta:
+                    continue
+                name_en = str(meta.get("name") or "").strip()
+                if not name_en:
+                    continue
+                pv = float(line.get("primaryValue") or 0.0)
+                if pv <= 0.0:
+                    continue
+                if primary_cur == "exalted":
+                    ex_val = pv
+                    div_val = pv / max(1.0, div_rate)
+                else:
+                    div_val = pv
+                    ex_val = pv * div_rate
+                key = name_en.lower()
+                prev = new_prices.get(key)
+                if prev is None or ex_val > prev.price_exalted:
+                    new_prices[key] = PriceEntry(
+                        name_en=name_en,
+                        category=cat_name,
+                        price_divine=div_val,
+                        price_exalted=ex_val,
+                        base_type="",
+                        quantity=int(line.get("volumePrimaryValue") or 0),
+                    )
+
+        # Divine / Exalted 本體保底值（避免 Exchange 主貨幣省略自身）
+        new_prices.setdefault(
+            "divine orb",
+            PriceEntry("Divine Orb", "currency", 1.0, div_rate),
+        )
+        new_prices.setdefault(
+            "exalted orb",
+            PriceEntry("Exalted Orb", "currency", 1.0 / max(1.0, div_rate), 1.0),
+        )
+
+        # 2. 全分類傳奇裝備（Stash Item Overview）
+        unique_types = (
+            ("UniqueArmours", "unique:armour"),
+            ("UniqueWeapons", "unique:weapon"),
+            ("UniqueAccessories", "unique:accessory"),
+            ("UniqueJewels", "unique:jewel"),
+            ("UniqueFlasks", "unique:flask"),
+            ("UniqueCharms", "unique:charm"),
+        )
+        for idx_u, (u_type, cat_name) in enumerate(unique_types, start=1):
+            emit(f"[poe.ninja] 正在同步傳奇 ({idx_u}/{len(unique_types)})：{u_type}…")
+            try:
+                data = _http_get_json(
+                    f"{base}/economy/stash/current/item/overview?league={q_lg}&type={u_type}",
+                    timeout=14.0,
+                )
+            except Exception as exc:
+                logger.warning("poe.ninja Unique %s 失敗：%s", u_type, exc)
+                continue
+
+            core = data.get("core") or {}
+            primary_cur = str(core.get("primary") or "divine").lower()
+            for line in data.get("lines") or []:
+                if not isinstance(line, dict):
+                    continue
+                name_en = str(line.get("name") or "").strip()
+                if not name_en:
+                    continue
+                pv = float(line.get("primaryValue") or 0.0)
+                if pv <= 0.0:
+                    continue
+                if primary_cur == "exalted":
+                    ex_val = pv
+                    div_val = pv / max(1.0, div_rate)
+                else:
+                    div_val = pv
+                    ex_val = pv * div_rate
+                key = name_en.lower()
+                # 傳奇若有多個變體（含已腐化或不同基底），優先取非腐化或較合理代表價（保留最高 listingCount）
+                qty = int(line.get("listingCount") or 0)
+                prev = new_prices.get(key)
+                if prev is None or (not line.get("corrupted") and qty >= prev.quantity):
+                    new_prices[key] = PriceEntry(
+                        name_en=name_en,
+                        category=cat_name,
+                        price_divine=div_val,
+                        price_exalted=ex_val,
+                        base_type=str(line.get("baseType") or ""),
+                        quantity=qty,
+                    )
+
+        if len(new_prices) < 20:
+            raise RuntimeError(f"poe.ninja 回傳報價過少（僅 {len(new_prices)} 筆）")
+        return chosen_name, div_rate, avail, new_prices
+
+    def _sync_from_poe2scout(
+        self,
+        *,
+        league: Optional[str],
+        emit: Callable[[str], None],
+    ) -> tuple[str, float, list[str], dict[str, PriceEntry]]:
+        """備援來源：從 api.poe2scout.com 同步祭祀預兆、通貨與傳奇市價。"""
+        emit("正在查詢 poe2scout 活躍賽季與 Divine 匯率…")
         leagues = fetch_available_leagues()
         if not leagues:
-            raise RuntimeError("無法從 poe2scout 取得賽季清單，請檢查網路連線。")
+            raise RuntimeError("無法從 poe2scout 取得賽季清單")
 
-        self.available_leagues = [
-            str(lg.get("Value")) for lg in leagues if lg.get("Value")
-        ]
+        avail = [str(lg.get("Value")) for lg in leagues if lg.get("Value")]
         chosen = None
         if league:
             chosen = next(
@@ -250,7 +469,7 @@ class Poe2PriceDatabase:
             div_rate = 100.0
         q_league = urllib.parse.quote(lname)
 
-        _emit(f"賽季：{lname}（1 Div ≈ {div_rate:.0f} Ex），正在載入分類目錄…")
+        emit(f"[poe2scout] 賽季：{lname}（1 Div ≈ {div_rate:.0f} Ex），正在載入分類目錄…")
         cats_resp = _http_get_json(f"{_POE2SCOUT_BASE}/Leagues/{q_league}/Items/Categories")
         unique_cats = [
             str(c.get("ApiId"))
@@ -261,10 +480,8 @@ class Poe2PriceDatabase:
             unique_cats = ["accessory", "armour", "flask", "jewel", "map", "weapon"]
 
         new_prices: dict[str, PriceEntry] = {}
-
-        # 1. 祭祀預兆（ritual）、核心通貨（currency）、碎片（fragments）
         for cur_cat in ("ritual", "currency", "fragments"):
-            _emit(f"正在同步 {cur_cat} 市價…")
+            emit(f"[poe2scout] 正在同步 {cur_cat} 市價…")
             self._fetch_paginated_category(
                 new_prices,
                 endpoint=f"{_POE2SCOUT_BASE}/Leagues/{q_league}/Currencies/ByCategory",
@@ -273,10 +490,9 @@ class Poe2PriceDatabase:
                 div_rate=div_rate,
             )
 
-        # 2. 全分類傳奇裝備
         unique_before = len(new_prices)
         for idx, ucat in enumerate(unique_cats, start=1):
-            _emit(f"正在同步傳奇分類 ({idx}/{len(unique_cats)})：{ucat}…")
+            emit(f"[poe2scout] 正在同步傳奇分類 ({idx}/{len(unique_cats)})：{ucat}…")
             self._fetch_paginated_category(
                 new_prices,
                 endpoint=f"{_POE2SCOUT_BASE}/Leagues/{q_league}/Uniques/ByCategory",
@@ -285,12 +501,11 @@ class Poe2PriceDatabase:
                 div_rate=div_rate,
             )
 
-        # 若選擇 Standard（poe2scout 不追蹤 Standard 傳奇），自動借用最新挑戰賽季的 Divine 參考價補齊傳奇
         if len(new_prices) == unique_before and leagues:
             ref_league = str(leagues[0].get("Value") or "")
             if ref_league and ref_league.lower() != lname.lower():
                 q_ref = urllib.parse.quote(ref_league)
-                _emit(f"{lname} 無傳奇報價，自動以 {ref_league} Divine 價補齊傳奇參考…")
+                emit(f"{lname} 無傳奇報價，自動以 {ref_league} Divine 價補齊傳奇參考…")
                 for ucat in unique_cats:
                     self._fetch_paginated_category(
                         new_prices,
@@ -300,28 +515,7 @@ class Poe2PriceDatabase:
                         div_rate=div_rate,
                     )
 
-        # 3. 繁體中文 ↔ 英文物品名稱對照表（若本地已有大量條目且本次抓失敗仍保留舊表）
-        _emit("正在同步繁體中文 ↔ 英文物品字典…")
-        fetched_dict = fetch_zh_to_en_dictionary()
-        if fetched_dict:
-            self._zh_to_en.update(fetched_dict)
-
-        self.league = lname
-        self.divine_in_exalted = div_rate
-        self._prices = new_prices
-        self.updated_at = time.time()
-        self.save_cache()
-
-        _emit(
-            f"同步完成！賽季 {lname} · 共 {len(new_prices)} 筆市價 · "
-            f"{len(self._zh_to_en)} 筆繁中對照"
-        )
-        return {
-            "league": self.league,
-            "items": len(self._prices),
-            "zh_dict": len(self._zh_to_en),
-            "divine_in_exalted": self.divine_in_exalted,
-        }
+        return lname, div_rate, avail, new_prices
 
     @staticmethod
     def _fetch_paginated_category(

@@ -48,6 +48,7 @@ class SettingsPage(QWidget):
         on_toggle_hud_compact: Callable[[bool], None],
         on_reset_hud_pos: Callable[[], None],
         on_app_settings_changed: Callable[[], None] | None = None,
+        on_open_bug_report: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -222,6 +223,12 @@ class SettingsPage(QWidget):
         set_button_variant(self._diag_btn, "ghost")
         self._diag_btn.clicked.connect(self.refresh_diagnostics)
         dh.addWidget(self._diag_btn)
+        if on_open_bug_report is not None:
+            bug_btn = QPushButton("🐛 問題回報 / 診斷包")
+            set_button_variant(bug_btn, "gold")
+            bug_btn.setToolTip("一鍵打包去敏日誌與系統體檢（.zip）、複製摘要或開啟 GitHub Issue")
+            bug_btn.clicked.connect(on_open_bug_report)
+            dh.addWidget(bug_btn)
         dl.addLayout(dh)
 
         self._diag_container = QVBoxLayout()

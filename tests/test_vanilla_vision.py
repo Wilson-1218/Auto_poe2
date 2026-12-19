@@ -130,3 +130,43 @@ def test_minimap_palette_loads_custom_patch_json_and_extracts_yellow_walls(tmp_p
     det = VanillaMinimapDetector(path_wall_downsample=1, palette=pal)
     _, _, wall, _ = det.analyze_minimap(mm)
     assert int(np.count_nonzero(wall[27:34, 15:145])) > 100
+
+
+def test_gold_wall_patch_palette_and_auto_detection_on_screenshot_new2() -> None:
+    """驗證內建黃牆補丁配色與原版模式自動偵測金黃牆，並實測 screenshot_new2.png 雙訊號＋A* 尋路。"""
+    from pathlib import Path
+    from ai.pathfinder import find_path_on_minimap
+    from vision.minimap_palettes import list_minimap_palettes
+
+    pals = list_minimap_palettes()
+    assert "gold_wall_patch" in pals
+
+    # 合成金黃牆小地圖（無藍白牆）：即使維持預設 vanilla 配色也應自動偵測出金黃牆線
+    mm_syn = np.full((275, 362, 3), (16, 16, 16), dtype=np.uint8)
+    cv2.line(mm_syn, (20, 40), (340, 40), (15, 220, 240), 3)
+    cv2.line(mm_syn, (20, 220), (340, 220), (15, 220, 240), 3)
+    det_auto = VanillaMinimapDetector(path_wall_downsample=1, palette="vanilla")
+    _, _, w_auto, _ = det_auto.analyze_minimap(mm_syn)
+    assert int(np.count_nonzero(w_auto[37:44, 30:330])) > 200
+
+    p_img = Path("User_remarks/screenshot_new2.png")
+    if not p_img.is_file():
+        return
+    img = cv2.imdecode(np.fromfile(str(p_img), dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert img is not None
+
+    hv = HybridFollowVision(minimap_palette="vanilla")
+    obs = hv.analyze(img, now=1.0)
+    assert obs.p1_screen is not None and obs.p2_screen is not None
+    assert obs.p1_minimap is not None and obs.p2_minimap is not None
+    # 自動抓到金黃牆藍圖（相較舊版僅 247 格外圈青霧，應遠超 450 格）
+    assert int(np.count_nonzero(obs.wall_mask)) >= 450
+
+    path, margin = find_path_on_minimap(
+        obs.wall_mask,
+        obs.p2_minimap.pos,
+        obs.p1_minimap.pos,
+        grid_scale=obs.wall_path_pixel_step,
+        wall_path_pixel_step=obs.wall_path_pixel_step,
+    )
+    assert len(path) >= 2 and margin >= 1

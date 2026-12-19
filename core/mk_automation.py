@@ -231,6 +231,81 @@ def _make_win_input_structs():
     return _INPUT, _MOUSEINPUT, _KEYBDINPUT
 
 
+def generate_human_bezier_path(
+    start: tuple[int, int],
+    end: tuple[int, int],
+    *,
+    steps: Optional[int] = None,
+    arc_ratio: Optional[float] = None,
+    overshoot_px: Optional[float] = None,
+) -> list[tuple[int, int]]:
+    """
+    產生擬人化三次貝茲滑鼠軌跡（最小加加速度 ease-in-out ＋ 輕微自然弧度 ＋ 長距離微過衝回正）。
+    末點保證精準落於 end，供 move_to(human_mode=True) 與單元測試使用。
+    """
+    sx, sy = float(start[0]), float(start[1])
+    ex, ey = float(end[0]), float(end[1])
+    dx, dy = ex - sx, ey - sy
+    dist = math.hypot(dx, dy)
+    if dist < 4.0:
+        return [(int(round(ex)), int(round(ey)))]
+
+    n_steps = (
+        max(4, int(steps))
+        if steps is not None
+        else max(6, min(28, int(round(5.0 + 4.2 * math.log2(dist / 16.0 + 1.0)))))
+    )
+    # 垂直法向量，賦予手腕移動的自然弧度（不走僵硬直線）
+    nx, ny = -dy / dist, dx / dist
+    bow = (
+        float(arc_ratio)
+        if arc_ratio is not None
+        else random.uniform(0.05, 0.13) * random.choice((-1.0, 1.0))
+    )
+    c1x = sx + dx * random.uniform(0.22, 0.36) + nx * dist * bow * random.uniform(0.7, 1.15)
+    c1y = sy + dy * random.uniform(0.22, 0.36) + ny * dist * bow * random.uniform(0.7, 1.15)
+    c2x = sx + dx * random.uniform(0.64, 0.80) + nx * dist * bow * random.uniform(0.45, 0.95)
+    c2y = sy + dy * random.uniform(0.64, 0.80) + ny * dist * bow * random.uniform(0.45, 0.95)
+
+    # 長距離 (> 260px) 偶爾帶 2~5px 微過衝再輕柔拉回目標點
+    ov = (
+        float(overshoot_px)
+        if overshoot_px is not None
+        else (random.uniform(2.0, 5.5) if dist > 260.0 and random.random() < 0.45 else 0.0)
+    )
+    aim_x = ex + (dx / dist) * ov
+    aim_y = ey + (dy / dist) * ov
+
+    pts: list[tuple[int, int]] = []
+    for i in range(1, n_steps + 1):
+        u = i / float(n_steps)
+        # 最小加加速度（Minimum-Jerk）速度曲線：起步慢、中段快、靠近格子平滑減速
+        t = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+        mt = 1.0 - t
+        px = (
+            mt * mt * mt * sx
+            + 3.0 * mt * mt * t * c1x
+            + 3.0 * mt * t * t * c2x
+            + t * t * t * aim_x
+        )
+        py = (
+            mt * mt * mt * sy
+            + 3.0 * mt * mt * t * c1y
+            + 3.0 * mt * t * t * c2y
+            + t * t * t * aim_y
+        )
+        pts.append((int(round(px)), int(round(py))))
+
+    if ov > 0.5:
+        # 1~2 步輕柔回正至最終目標
+        mid_x = int(round((aim_x + ex) * 0.5))
+        mid_y = int(round((aim_y + ey) * 0.5))
+        pts.append((mid_x, mid_y))
+    if pts[-1] != (int(round(ex)), int(round(ey))):
+        pts.append((int(round(ex)), int(round(ey))))
+    return pts
+
+
 class MKAutomationController:
     """
     帶三重安全閥的滑鼠＋鍵盤自動操作控制器。
@@ -246,6 +321,7 @@ class MKAutomationController:
         require_game_focus: bool = True,
         game_window_keyword: str = "Path of Exile",
         failsafe_move_px: float = 35.0,
+        human_mode: bool = False,
         get_cursor_fn: Optional[Callable[[], tuple[int, int]]] = None,
         focus_check_fn: Optional[Callable[[str], bool]] = None,
     ) -> None:
@@ -253,13 +329,38 @@ class MKAutomationController:
         self.require_game_focus = bool(require_game_focus)
         self.game_window_keyword = str(game_window_keyword or "Path of Exile")
         self.failsafe_move_px = max(0.0, float(failsafe_move_px))
+        self.human_mode = bool(human_mode)
         self._get_cursor = get_cursor_fn or get_cursor_pos
         self._focus_check = focus_check_fn or is_game_window_foreground
         self._expected_pos: Optional[tuple[int, int]] = None
+        self._human_action_count: int = 0
+        self._next_micro_rest_at: int = random.randint(9, 15)
 
     def reset_session(self) -> None:
-        """開始新一輪自動任務前重置預期滑鼠位置。"""
+        """開始新一輪自動任務前重置預期滑鼠位置與擬人節奏計數。"""
         self._expected_pos = None
+        self._human_action_count = 0
+        self._next_micro_rest_at = random.randint(9, 15)
+
+    def human_pause(self, min_sec: float = 0.14, max_sec: float = 0.34) -> None:
+        """擬人化停頓（安全優先：human_mode 關閉時僅做安全檢查，不拖慢單元測試）。"""
+        self.check_safety()
+        if not self.human_mode:
+            return
+        mu = (min_sec + max_sec) * 0.5
+        sigma = max(0.01, (max_sec - min_sec) / 4.0)
+        dur = max(min_sec, min(max_sec, random.gauss(mu, sigma)))
+        self.sleep_jitter(dur, jitter_ratio=0.05)
+
+    def _maybe_micro_rest(self) -> None:
+        """每 9~15 次點擊自動插入一次 0.24~0.58s 的自然換氣停頓，避免節拍器般的固定節奏。"""
+        if not self.human_mode:
+            return
+        self._human_action_count += 1
+        if self._human_action_count >= self._next_micro_rest_at:
+            self._human_action_count = 0
+            self._next_micro_rest_at = random.randint(9, 15)
+            self.human_pause(0.24, 0.58)
 
     def check_safety(self) -> None:
         """
@@ -293,12 +394,7 @@ class MKAutomationController:
                 break
             self.stop_event.wait(min(0.015, rem))
 
-    def move_to(self, x: int, y: int, *, jitter_px: int = 2) -> tuple[int, int]:
-        """將游標移動至指定物理像素（支援多螢幕負座標），並記錄 Fail-Safe 基準點。"""
-        self.check_safety()
-        tx = int(x) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
-        ty = int(y) + (random.randint(-jitter_px, jitter_px) if jitter_px > 0 else 0)
-
+    def _move_cursor_raw(self, tx: int, ty: int) -> None:
         if sys.platform == "win32":
             import ctypes
 
@@ -327,8 +423,41 @@ class MKAutomationController:
                 ),
             )
             _send_win_inputs([inp])
-
         self._expected_pos = (tx, ty)
+
+    def move_to(self, x: int, y: int, *, jitter_px: int = 2) -> tuple[int, int]:
+        """將游標移動至指定物理像素（支援擬人化貝茲曲線與多螢幕負座標），每步皆檢查 Fail-Safe。"""
+        self.check_safety()
+        if jitter_px > 0:
+            if self.human_mode:
+                jx = int(round(max(-jitter_px, min(jitter_px, random.gauss(0.0, jitter_px * 0.48)))))
+                jy = int(round(max(-jitter_px, min(jitter_px, random.gauss(0.0, jitter_px * 0.48)))))
+            else:
+                jx = random.randint(-jitter_px, jitter_px)
+                jy = random.randint(-jitter_px, jitter_px)
+        else:
+            jx, jy = 0, 0
+        tx = int(x) + jx
+        ty = int(y) + jy
+
+        if self.human_mode:
+            cur = self._expected_pos if self._expected_pos is not None else self._get_cursor()
+            dist = math.hypot(tx - cur[0], ty - cur[1])
+            if dist >= 14.0:
+                path = generate_human_bezier_path(cur, (tx, ty))
+                # Fitts's Law 擬人化移動耗時：短距 ~70ms，跨全螢幕 ~240ms
+                total_dur = max(
+                    0.055,
+                    min(0.28, (0.042 + 0.032 * math.log2(dist / 16.0 + 1.0)) * random.uniform(0.85, 1.22)),
+                )
+                step_dt = total_dur / max(1, len(path))
+                for px, py in path:
+                    self.check_safety()
+                    self._move_cursor_raw(px, py)
+                    self.stop_event.wait(max(0.004, step_dt * random.uniform(0.75, 1.25)))
+                return (tx, ty)
+
+        self._move_cursor_raw(tx, ty)
         return (tx, ty)
 
     def _send_key_vk(self, vk: int, *, key_up: bool = False) -> None:
@@ -352,16 +481,18 @@ class MKAutomationController:
         shift: bool = False,
         jitter_px: int = 2,
     ) -> None:
-        """安全移動並點擊指定座標（支援左／右鍵與 Ctrl / Shift 修飾鍵）。"""
+        """安全移動並點擊指定座標（支援擬人化節奏、左／右鍵與 Ctrl / Shift 修飾鍵）。"""
         self.move_to(x, y, jitter_px=jitter_px)
-        self.sleep_jitter(0.025)
+        self.sleep_jitter(0.048 if self.human_mode else 0.025, jitter_ratio=0.30)
 
         if ctrl:
             self._send_key_vk(_VK_CONTROL, key_up=False)
         if shift:
+            if self.human_mode and ctrl:
+                self.sleep_jitter(0.014, jitter_ratio=0.35)
             self._send_key_vk(_VK_SHIFT, key_up=False)
         if ctrl or shift:
-            self.sleep_jitter(0.015)
+            self.sleep_jitter(0.028 if self.human_mode else 0.015, jitter_ratio=0.30)
 
         try:
             self.check_safety()
@@ -372,15 +503,20 @@ class MKAutomationController:
                 _send_win_inputs(
                     [INPUT(type=_INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, down_flag, 0, 0))]
                 )
-                self.sleep_jitter(0.022)
+                self.sleep_jitter(0.042 if self.human_mode else 0.022, jitter_ratio=0.32)
                 _send_win_inputs(
                     [INPUT(type=_INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, up_flag, 0, 0))]
                 )
+                if ctrl or shift:
+                    self.sleep_jitter(0.024 if self.human_mode else 0.012, jitter_ratio=0.28)
         finally:
             if shift:
                 self._send_key_vk(_VK_SHIFT, key_up=True)
             if ctrl:
+                if self.human_mode and shift:
+                    self.sleep_jitter(0.012, jitter_ratio=0.35)
                 self._send_key_vk(_VK_CONTROL, key_up=True)
+        self._maybe_micro_rest()
 
     def shift_click_sequence(
         self,
@@ -422,22 +558,14 @@ class MKAutomationController:
             self._send_key_vk(_VK_SHIFT, key_up=True)
         return clicked
 
-    def copy_item_at(
+    def copy_focused_item(
         self,
-        x: int,
-        y: int,
         *,
         detailed: bool = True,
         retries: int = 2,
         wait_timeout_sec: float = 0.16,
     ) -> Optional[str]:
-        """
-        移至指定格並送出 Ctrl+Alt+C（detailed=True，含前後綴與階層）或 Ctrl+C，
-        安全讀取回傳的 POE2 物品文字（內建清空哨兵避免誤讀上一格舊資料）。
-        """
-        self.move_to(x, y, jitter_px=2)
-        self.sleep_jitter(0.03)
-
+        """不移動滑鼠，直接送出 Ctrl+Alt+C（或 Ctrl+C）讀取目前焦點／手把黃框所在的 POE2 物品文字。"""
         for _ in range(max(1, retries)):
             self.check_safety()
             set_clipboard_text(_CLIPBOARD_SENTINEL)
@@ -462,4 +590,30 @@ class MKAutomationController:
                     return txt
                 time.sleep(0.012)
 
+        return None
+
+    def copy_item_at(
+        self,
+        x: int,
+        y: int,
+        *,
+        detailed: bool = True,
+        retries: int = 2,
+        wait_timeout_sec: float = 0.16,
+    ) -> Optional[str]:
+        """
+        移至指定格並送出 Ctrl+Alt+C（detailed=True，含前後綴與階層）或 Ctrl+C，
+        安全讀取回傳的 POE2 物品文字（內建清空哨兵與重試微幅移鼠喚醒 Tooltip）。
+        """
+        attempts = max(1, retries)
+        for idx in range(attempts):
+            self.move_to(x, y, jitter_px=2 if idx == 0 else 1)
+            self.sleep_jitter(0.032 if idx == 0 else 0.045)
+            txt = self.copy_focused_item(
+                detailed=detailed,
+                retries=1,
+                wait_timeout_sec=wait_timeout_sec,
+            )
+            if txt:
+                return txt
         return None

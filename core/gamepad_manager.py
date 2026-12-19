@@ -8,12 +8,30 @@ Phase 1 - 概念驗證
 
 from __future__ import annotations
 
+import gc
 import logging
 import threading
 
 import vgamepad as vg
 
 logger = logging.getLogger(__name__)
+
+
+def _unplug_vgamepad(gamepad: object) -> None:
+    """立即透過 ViGEmClient 將虛擬手把從系統拔除，釋放 XInput 槽位（不等 Python GC）。"""
+    try:
+        import vgamepad.win.vigem_client as vcli
+    except Exception:
+        return
+    busp = getattr(gamepad, "_busp", None)
+    devicep = getattr(gamepad, "_devicep", None)
+    if busp is None or devicep is None:
+        return
+    try:
+        if vcli.vigem_target_is_attached(devicep):
+            vcli.vigem_target_remove(busp, devicep)
+    except Exception as exc:
+        logger.debug("ViGEm 拔除虛擬手把時忽略例外：%s", exc)
 
 
 class GamepadManager:
@@ -43,6 +61,7 @@ class GamepadManager:
                 self.gamepads.append(gamepad)
                 logger.info("Controller %d 初始化成功", i + 1)
         except Exception as e:
+            self.shutdown()
             raise RuntimeError(
                 f"[GamepadManager] 虛擬手把初始化失敗！\n"
                 f"  原因：{e}\n\n"
@@ -57,17 +76,26 @@ class GamepadManager:
         logger.info("全部 %d 個虛擬手把初始化完成", self.count)
 
     def shutdown(self) -> None:
-        """明確釋放所有虛擬手把狀態。"""
+        """重置並立即從 ViGEmBus 拔除所有虛擬手把，釋放 XInput 槽位避免重啟時越排越後。"""
         with self._lock:
             if self._closed:
                 return
-            for gamepad in self.gamepads:
+            pads = list(self.gamepads)
+            self.gamepads.clear()
+            self._closed = True
+
+            for idx, gamepad in enumerate(pads):
                 try:
                     gamepad.reset()
                     gamepad.update()
                 except Exception:
                     pass
-            self._closed = True
+                _unplug_vgamepad(gamepad)
+                logger.info("Controller %d 已從 ViGEmBus 拔除並釋放槽位", idx + 1)
+            pads.clear()
+
+        # 立即觸發 GC 讓 VGamepad.__del__ 釋放底層 target 指標，確保 XInput 槽位完全回收
+        gc.collect()
 
     def _get_gamepad(self, controller_index: int) -> vg.VX360Gamepad:
         if not 0 <= controller_index < len(self.gamepads):

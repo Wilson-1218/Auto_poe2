@@ -102,6 +102,7 @@ class SharedFollowVision:
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_obs: Optional[FollowObservation] = None
         self._latest_gen: int = 0
+        self._latest_ts: float = 0.0
         self._last_error: Optional[str] = None
         self._paused: bool = False
         self._backend_name: str = "mss-simd"
@@ -145,6 +146,22 @@ class SharedFollowVision:
         with self._lock:
             return self._backend_name
 
+    @property
+    def is_active(self) -> bool:
+        """背景截圖執行緒是否正在運行且未暫停（供 SurvivalMonitor 避免誤讀過期舊幀）。"""
+        with self._lock:
+            return (
+                self._refs > 0
+                and not self._paused
+                and self._thread is not None
+                and self._thread.is_alive()
+            )
+
+    @property
+    def latest_timestamp(self) -> float:
+        with self._lock:
+            return self._latest_ts
+
     def reload_templates(self) -> None:
         with self._vision_lock:
             self._vision.reload_templates()
@@ -175,10 +192,16 @@ class SharedFollowVision:
         thread_to_join: Optional[threading.Thread] = None
         with self._lock:
             self._refs = max(0, self._refs - 1)
-            if self._refs == 0 and self._thread is not None:
-                self._stop_evt.set()
-                thread_to_join = self._thread
-                self._thread = None
+            if self._refs == 0:
+                if self._thread is not None:
+                    self._stop_evt.set()
+                    thread_to_join = self._thread
+                    self._thread = None
+                # 停止自動跟隨後立即清空快取幀，避免智慧保命誤讀已過期的舊畫面
+                self._ready.clear()
+                self._latest_frame = None
+                self._latest_obs = None
+                self._latest_ts = 0.0
         if thread_to_join is not None and thread_to_join.is_alive():
             thread_to_join.join(timeout=1.0)
 
@@ -236,6 +259,7 @@ class SharedFollowVision:
                         self._latest_frame = frame
                         self._latest_obs = obs
                         self._latest_gen += 1
+                        self._latest_ts = time.monotonic()
                         self._last_error = None
                         self._backend_name = cap.backend_name
                     self._ready.set()

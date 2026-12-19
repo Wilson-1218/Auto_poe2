@@ -21,6 +21,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -85,13 +86,20 @@ class RitualPage(QWidget):
         *,
         profile_manager: ProfileManager,
         dispatcher: MainThreadDispatcher,
+        get_manager: Optional[Callable[[], object | None]] = None,
+        get_active_player: Optional[Callable[[], int]] = None,
         on_hotkey_changed: Optional[Callable[[], None]] = None,
+        on_exclusive_automation_changed: Optional[Callable[[bool], None]] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._profiles = profile_manager
         self._dispatcher = dispatcher
+        self._get_manager = get_manager or (lambda: None)
+        self._get_active_player = get_active_player or (lambda: 0)
         self._on_hotkey_changed = on_hotkey_changed
+        self._on_exclusive_changed = on_exclusive_automation_changed
+        self._exclusive_held: bool = False
         self._price_db = Poe2PriceDatabase()
         self._price_db.load_cache()
 
@@ -105,6 +113,9 @@ class RitualPage(QWidget):
         self._loading: bool = False
         self._whitelist_items: list[str] = []
         self._blacklist_items: list[str] = []
+        self._last_records: list[RitualEvaluatedItem] = []
+        self._last_report: Optional[RitualRunReport] = None
+        self._run_trace: list[str] = []
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setSingleShot(True)
         self._countdown_timer.timeout.connect(self._launch_bot_thread)
@@ -127,7 +138,8 @@ class RitualPage(QWidget):
         return format_hotkey_display(self._hotkey_str) if self._hotkey_str else "未設定"
 
     def shutdown_hotkeys(self) -> None:
-        """關閉／重啟程式時安全卸除祭祀全域快捷鍵。"""
+        """關閉／重啟程式時安全卸除祭祀全域快捷鍵並釋放獨佔暫停。"""
+        self._set_exclusive_pause(False)
         if self._hk_session is not None:
             self._hk_session.cancel()
             self._hk_session = None
@@ -163,6 +175,7 @@ class RitualPage(QWidget):
         """立即觸發急停（可由頁面按鈕或全域 F12 呼叫）。"""
         if self._countdown_timer.isActive():
             self._countdown_timer.stop()
+            self._set_exclusive_pause(False)
             self._set_running_ui(False)
             self._set_status("已取消掃描倒數。", "#94A0B8")
         if self.is_running:
@@ -190,10 +203,10 @@ class RitualPage(QWidget):
         hdr = QHBoxLayout()
         tcol = QVBoxLayout()
         tcol.setSpacing(2)
-        tcol.addWidget(make_label("祭祀快速選貨（Beta · 鍵鼠自動化）", "h1"))
+        tcol.addWidget(make_label("祭祀快速選貨（Beta · P1/P2 手把 & 鍵鼠雙模式）", "h1"))
         tcol.addWidget(
             make_label(
-                "串接 poe2scout 即時市價＋繁中自動翻譯 · 優先延後（Defer）→ 最後一頁高價直買 → 自動刷新",
+                "串接 poe.ninja / poe2scout 雙來源即時市價 · 執行時自動暫停跟隨／巨集／保命防干擾 · 支援 P1+P2 雙人同屏",
                 "muted",
             )
         )
@@ -222,7 +235,7 @@ class RitualPage(QWidget):
         dl = QVBoxLayout(db_card)
         dl.setContentsMargins(16, 14, 16, 14)
         dl.setSpacing(10)
-        dl.addWidget(make_label("🌐 線上物價資料庫（poe2scout + 繁中字典）", "h2"))
+        dl.addWidget(make_label("🌐 線上物價資料庫（poe.ninja 為主 ＋ poe2scout 備援）", "h2"))
 
         lg_row = QHBoxLayout()
         lg_row.setSpacing(8)
@@ -272,7 +285,39 @@ class RitualPage(QWidget):
         cl = QVBoxLayout(cfg_card)
         cl.setContentsMargins(16, 14, 16, 14)
         cl.setSpacing(10)
-        cl.addWidget(make_label("⚙ 選貨策略、快捷鍵與三重安全閥", "h2"))
+        cl.addWidget(make_label("⚙ 選貨策略、操作模式與三重安全閥", "h2"))
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        mode_row.addWidget(make_label("遊戲介面模式：", "muted"))
+        self._mode_combo = QComboBox()
+        self._mode_combo.setMinimumHeight(28)
+        self._mode_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._mode_combo.setMinimumContentsLength(10)
+        self._mode_combo.addItem("🎮 手把模式（P1/P2）", "gamepad")
+        self._mode_combo.addItem("🖱 鍵鼠模式", "kb_mouse")
+        self._mode_combo.setToolTip(
+            "依 POE2 遊戲目前使用的控制介面切換：\n"
+            "• 手把模式：滑鼠查價 ＋ 虛擬手把閉環定位（Y直買 / 長按Y+A重骰 / RB+A暫緩 / LB+A上貢）\n"
+            "• 鍵鼠模式：網格位於中左 (306,266)，純鍵鼠點擊（Ctrl+左鍵直買 / 點擊延後與刷新）"
+        )
+        self._mode_combo.currentIndexChanged.connect(lambda _: self._on_ui_changed())
+        mode_row.addWidget(self._mode_combo, 1)
+
+        self._gp_player_combo = QComboBox()
+        self._gp_player_combo.setMinimumHeight(28)
+        self._gp_player_combo.setMaximumWidth(156)
+        self._gp_player_combo.addItem("👥 自動雙人 P1→P2", "auto_both")
+        self._gp_player_combo.addItem("🟡 僅 P1（左）", "p1")
+        self._gp_player_combo.addItem("🔵 僅 P2（右）", "p2")
+        self._gp_player_combo.setToolTip(
+            "手把模式操作對象：選「自動雙人」時若 P1（左）與 P2（右）同時開祭祀，會自動先跑完 P1 再無縫跑 P2！"
+        )
+        self._gp_player_combo.currentIndexChanged.connect(lambda _: self._on_ui_changed())
+        mode_row.addWidget(self._gp_player_combo)
+        cl.addLayout(mode_row)
 
         hk_row = QHBoxLayout()
         hk_row.setSpacing(6)
@@ -409,8 +454,26 @@ class RitualPage(QWidget):
         tl.setSpacing(8)
 
         thdr = QHBoxLayout()
+        thdr.setSpacing(6)
         thdr.addWidget(make_label("📋 即時掃描與市價判定清單", "h2"))
         thdr.addStretch()
+
+        self._copy_out_btn = QPushButton("📋 複製清單")
+        set_button_variant(self._copy_out_btn, "ghost")
+        self._copy_out_btn.setToolTip(
+            "將完整掃描清單、市價判定與逐步驟操作紀錄複製到剪貼簿，可直接貼上回報排查"
+        )
+        self._copy_out_btn.clicked.connect(self._copy_output_list)
+        thdr.addWidget(self._copy_out_btn)
+
+        self._export_out_btn = QPushButton("💾 匯出清單")
+        set_button_variant(self._export_out_btn, "ghost")
+        self._export_out_btn.setToolTip(
+            "將完整清單與執行日誌儲存為文字檔至 logs/ritual_runs/ 資料夾"
+        )
+        self._export_out_btn.clicked.connect(self._export_output_list)
+        thdr.addWidget(self._export_out_btn)
+
         clr_btn = QPushButton("清除紀錄")
         set_button_variant(clr_btn, "ghost")
         clr_btn.clicked.connect(self._clear_table)
@@ -480,6 +543,12 @@ class RitualPage(QWidget):
                     if t.strip()
                 ]
             self._refresh_list_badges()
+            ctrl_mode = str(cfg.get("control_mode", "gamepad") or "gamepad")
+            m_idx = self._mode_combo.findData(ctrl_mode)
+            self._mode_combo.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+            gp_tgt = str(cfg.get("gamepad_target_players", "auto_both") or "auto_both")
+            p_idx = self._gp_player_combo.findData(gp_tgt)
+            self._gp_player_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
             self._auto_refresh_cb.setChecked(bool(cfg.get("auto_refresh_prices", True)))
             self._refresh_div_hint()
         finally:
@@ -515,6 +584,8 @@ class RitualPage(QWidget):
         self._profiles.set_ritual_settings(
             {
                 "ritual_hotkey": self._hotkey_str,
+                "control_mode": str(self._mode_combo.currentData() or "gamepad"),
+                "gamepad_target_players": str(self._gp_player_combo.currentData() or "auto_both"),
                 "league": str(self._league_combo.currentData() or ""),
                 "min_value_exalted": float(self._min_ex_spin.value()),
                 "max_rerolls": int(self._reroll_spin.value()),
@@ -654,8 +725,9 @@ class RitualPage(QWidget):
             if self._price_db.updated_at > 0
             else "—"
         )
+        src_tag = f"[{self._price_db.source}] " if self._price_db.source else ""
         self._db_summary_lbl.setText(
-            f"賽季：{self._price_db.league} · 1 Div ≈ {self._price_db.divine_in_exalted:.0f} Ex · "
+            f"{src_tag}賽季：{self._price_db.league} · 1 Div ≈ {self._price_db.divine_in_exalted:.0f} Ex · "
             f"{self._price_db.item_count} 筆市價 · {self._price_db.zh_dict_count} 筆繁中對照（{ts_str}）"
         )
         self._refresh_div_hint()
@@ -737,6 +809,8 @@ class RitualPage(QWidget):
         app_cfg = self._profiles.get_app_settings()
         wl_tokens = tuple(self._whitelist_items)
         bl_tokens = tuple(self._blacklist_items)
+        ctrl_mode = str(self._mode_combo.currentData() or "gamepad")
+        gp_tgt = str(self._gp_player_combo.currentData() or "auto_both")
         cfg = RitualBotConfig(
             min_value_exalted=float(self._min_ex_spin.value()),
             defer_first=self._defer_first_cb.isChecked(),
@@ -747,6 +821,8 @@ class RitualPage(QWidget):
             include_omens_currency=self._omen_cb.isChecked(),
             whitelist_names=wl_tokens,
             blacklist_names=bl_tokens,
+            control_mode=ctrl_mode,
+            gamepad_target_players=gp_tgt,
             capture_target=str(app_cfg.get("capture_monitor", "auto") or "auto"),
             game_window_keyword=str(
                 app_cfg.get("game_window_keyword", "Path of Exile") or "Path of Exile"
@@ -766,13 +842,18 @@ class RitualPage(QWidget):
                 except Exception:
                     rules = []
 
+        # 執行祭祀前自動暫停自動跟隨、所有巨集、保命監控與手把透傳，避免互相搶手把／干擾游標
+        self._set_exclusive_pause(True)
+
         bot = RitualBot(
             price_db=self._price_db,
             config=cfg,
             custom_rules=rules,
             stop_event=self._stop_evt,
+            gamepad_manager=self._get_manager(),
+            gamepad_index=self._get_active_player(),
             on_status=lambda m: self._dispatcher.post(
-                lambda msg=m: self._set_status(msg, "#CBD5E1")
+                lambda msg=m: self._on_bot_status(msg)
             ),
             on_item_evaluated=lambda rec: self._dispatcher.post(
                 lambda r=rec: self._append_record(r)
@@ -786,18 +867,39 @@ class RitualPage(QWidget):
         self._bot_thread = threading.Thread(target=_worker, daemon=True, name="RitualBot")
         self._bot_thread.start()
 
+    def _set_exclusive_pause(self, active: bool) -> None:
+        if self._exclusive_held == active:
+            return
+        self._exclusive_held = active
+        if self._on_exclusive_changed is not None:
+            try:
+                self._on_exclusive_changed(active)
+            except Exception:
+                pass
+
+    def _on_bot_status(self, msg: str) -> None:
+        now = time.time()
+        ms = int((now - int(now)) * 1000)
+        ts = f"{time.strftime('%H:%M:%S', time.localtime(now))}.{ms:03d}"
+        self._run_trace.append(f"[{ts}] {msg}")
+        self._set_status(msg, "#CBD5E1")
+
     def _on_bot_finished(self, report: RitualRunReport) -> None:
+        self._last_report = report
+        self._set_exclusive_pause(False)
         self._set_running_ui(False)
         if report.aborted_reason:
+            self._run_trace.append(f"[END] 中止：{report.aborted_reason}")
             self._set_status(f"⚠ 已中止：{report.aborted_reason}", "#FBBF24")
             return
         mode = "試跑預覽" if self._dry_run_cb.isChecked() else "自動執行"
         trib_note = " · 已點「向王上貢」" if report.tributed_to_king else ""
-        self._set_status(
+        summary = (
             f"✓ {mode}結束：掃描 {report.pages_scanned} 頁 / {report.items_scanned} 件，"
-            f"達標 {report.items_wanted} 件（直買 {report.bought_count} · 延後 {report.deferred_count}{trib_note}）。",
-            "#4ADE80",
+            f"達標 {report.items_wanted} 件（直買 {report.bought_count} · 延後 {report.deferred_count}{trib_note}）。"
         )
+        self._run_trace.append(f"[END] {summary}")
+        self._set_status(summary, "#4ADE80")
 
     def _set_running_ui(self, running: bool) -> None:
         self._run_btn.setEnabled(not running)
@@ -809,8 +911,85 @@ class RitualPage(QWidget):
 
     def _clear_table(self) -> None:
         self._table.setRowCount(0)
+        self._last_records.clear()
+        self._last_report = None
+        self._run_trace.clear()
+
+    def format_output_list(self) -> str:
+        """輸出完整的祭祀掃描清單、市價判定與逐步驟操作日誌（供複製或匯出排查）。"""
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        mode_lbl = self._mode_combo.currentText()
+        gp_tgt = self._gp_player_combo.currentText()
+        dry_txt = "Dry-Run 試跑" if self._dry_run_cb.isChecked() else "實戰執行"
+        src = self._price_db.source or "cache"
+        lines: list[str] = [
+            f"=== Auto_POE2 祭祀掃描結果 ({now_str}) ===",
+            f"模式：{mode_lbl} | 對象：{gp_tgt} | {dry_txt} | 門檻：{self._min_ex_spin.value():.1f} Ex",
+            f"物價：[{src}] {self._price_db.league or '—'} (1 Div ≈ {self._price_db.divine_in_exalted:.0f} Ex)",
+        ]
+        if self._last_report is not None:
+            r = self._last_report
+            lines.append(
+                f"總結：掃描 {r.pages_scanned} 頁 / {r.items_scanned} 件 · 達標 {r.items_wanted} 件"
+                f"（直買 {r.bought_count} · 延後 {r.deferred_count} · 上貢={'是' if r.tributed_to_king else '否'}）"
+                + (f" · 中止={r.aborted_reason}" if r.aborted_reason else "")
+            )
+        lines.append("")
+        lines.append("| 頁 | 格 | 物品名稱 | 英文原名 | Div | Ex | 狀態 | 判定原因 |")
+        lines.append("|---|---|---|---|---:|---:|---|---|")
+        for rec in self._last_records:
+            if rec.executed == "dry_run":
+                badge = _DECISION_BADGE.get(rec.decision, ("—", ""))[0]
+            else:
+                badge = _EXEC_BADGE.get(rec.executed, ("—", ""))[0]
+            title = rec.item.display_title
+            if rec.item.stack_size > 1:
+                title = f"{title} ×{rec.item.stack_size}"
+            page_tag = f"{rec.player_label}·{rec.page}" if rec.player_label else f"P{rec.page}"
+            div_s = f"{rec.total_divine:.3f}" if rec.price else "—"
+            ex_s = f"{rec.total_exalted:.1f}" if rec.price else "—"
+            lines.append(
+                f"| {page_tag} | ({rec.col},{rec.row}) | {title} | {rec.name_en or '—'} "
+                f"| {div_s} | {ex_s} | {badge} | {rec.reason} |"
+            )
+        if self._run_trace:
+            lines.append("")
+            lines.append("--- 執行步驟時間軸 ---")
+            lines.extend(self._run_trace)
+        return "\n".join(lines) + "\n"
+
+    def _copy_output_list(self) -> None:
+        if not self._last_records and not self._run_trace:
+            self._set_status("目前清單為空，請先執行一次掃描後再複製。", "#94A0B8")
+            return
+        text = self.format_output_list()
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        self._set_status(
+            f"📋 已複製完整清單（{len(self._last_records)} 筆物品 · {len(self._run_trace)} 筆步驟）至剪貼簿！",
+            "#4ADE80",
+        )
+
+    def _export_output_list(self) -> None:
+        if not self._last_records and not self._run_trace:
+            self._set_status("目前清單為空，請先執行一次掃描後再匯出。", "#94A0B8")
+            return
+        out_dir = Path(app_base_dir()) / "logs" / "ritual_runs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"ritual_{time.strftime('%Y%m%d_%H%M%S', time.localtime())}.txt"
+        out_path = out_dir / fname
+        out_path.write_text(self.format_output_list(), encoding="utf-8")
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(str(out_path))
+        self._set_status(
+            f"💾 已匯出至 {out_path}（路徑已同步複製到剪貼簿）",
+            "#4ADE80",
+        )
 
     def _append_record(self, rec: RitualEvaluatedItem) -> None:
+        self._last_records.append(rec)
         row = self._table.rowCount()
         self._table.insertRow(row)
 
@@ -822,8 +1001,9 @@ class RitualPage(QWidget):
         title = rec.item.display_title
         if rec.item.stack_size > 1:
             title = f"{title} ×{rec.item.stack_size}"
+        page_tag = f"{rec.player_label}·{rec.page}" if rec.player_label else f"P{rec.page}"
         vals = [
-            f"P{rec.page}",
+            page_tag,
             f"({rec.col},{rec.row})",
             title,
             rec.name_en or "—",

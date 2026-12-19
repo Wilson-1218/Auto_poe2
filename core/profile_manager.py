@@ -497,6 +497,8 @@ class ProfileManager:
 
     _RITUAL_DEFAULTS: dict = {
         "ritual_hotkey": "f7",
+        "control_mode": "gamepad",
+        "gamepad_target_players": "auto_both",
         "league": "",
         "min_value_exalted": 30.0,
         "max_rerolls": 0,
@@ -691,6 +693,35 @@ class ProfileManager:
 
     def set_hud_settings(self, settings: dict, *, persist: bool = True) -> None:
         self.data["hud_settings"] = settings
+        if persist:
+            self.save()
+
+    # ── 倉庫清點與分類（Stash Sorter）設定 ─────────────────────────────────
+
+    _STASH_SORTER_DEFAULTS: dict = {
+        "source_tab": "temp1",
+        "source_grid_key": "stash_24x24",
+        "dry_run": True,
+        "click_source_tab_first": True,
+        "human_mode": True,
+        "verify_placements": True,
+        "use_ocr_tabs": True,
+        "enable_health_check": True,
+        "fallback_target_tab": "keep",
+        "stash_sorter_hotkey": "",
+        "plan_a_params": {},
+        "rules": [],  # 空陣列時由 UI / 引擎自動載入方案 A 預設規則
+    }
+
+    def get_stash_sorter_settings(self) -> dict:
+        saved = self.data.setdefault("stash_sorter_settings", {})
+        for k, v in self._STASH_SORTER_DEFAULTS.items():
+            if k not in saved:
+                saved[k] = _deep_copy(v) if isinstance(v, (dict, list)) else v
+        return saved
+
+    def set_stash_sorter_settings(self, settings: dict, *, persist: bool = True) -> None:
+        self.data["stash_sorter_settings"] = settings
         if persist:
             self.save()
 

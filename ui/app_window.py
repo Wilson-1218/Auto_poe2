@@ -80,6 +80,7 @@ from core.profile_manager import (
     macro_script_to_relative,
 )
 from core.session_stats import SessionStats
+from ui.bug_report_dialog import BugReportDialog, capture_widget_png
 from ui.controller_page import ControllerPage
 from ui.craft_page import CraftPage
 from ui.dashboard_page import DashboardPage
@@ -100,6 +101,7 @@ from ui.ritual_page import RitualPage
 from ui.season_memo_dialog import SeasonMemoDialog
 from ui.settings_page import SettingsPage
 from ui.simulation_lifecycle import create_shared_follow_vision
+from ui.stash_sorter_page import StashSorterPage
 from ui.survival_page import SurvivalPage
 from ui.vigem_install_dialog import VigemInstallDialog
 from ui.waystone_page import WaystonePage
@@ -199,6 +201,10 @@ class AppWindow(QMainWindow):
         self._last_dash_remarks_sig: object = None
         self._tray: Optional[QSystemTrayIcon] = None
         self._suppress_profile_combo: bool = False
+        self._last_crash_dialog_ts: float = 0.0
+        self._exclusive_bot_active: bool = False
+        self._exclusive_paused_macros: list[MacroSlotCard] = []
+        self._exclusive_mapper_was_paused: bool = False
 
         self._focus_timer = QTimer(self)
         self._focus_timer.setInterval(350)
@@ -316,7 +322,10 @@ class AppWindow(QMainWindow):
         self._ritual_page = RitualPage(
             profile_manager=self._profiles,
             dispatcher=self._dispatcher,
+            get_manager=lambda: self._manager,
+            get_active_player=lambda: self._active_player,
             on_hotkey_changed=self._sync_all_status_views,
+            on_exclusive_automation_changed=self._on_exclusive_automation_changed,
         )
         self._craft_page = CraftPage(
             profile_manager=self._profiles,
@@ -328,6 +337,12 @@ class AppWindow(QMainWindow):
             dispatcher=self._dispatcher,
             on_hotkey_changed=self._sync_all_status_views,
         )
+        self._stash_sorter_page = StashSorterPage(
+            profile_manager=self._profiles,
+            dispatcher=self._dispatcher,
+            on_hotkey_changed=self._sync_all_status_views,
+            on_exclusive_automation_changed=self._on_exclusive_automation_changed,
+        )
         self._settings_page = SettingsPage(
             on_save_all=self._save_all_profile_settings,
             on_reload_profile=self._reload_profile_from_disk,
@@ -338,6 +353,7 @@ class AppWindow(QMainWindow):
             on_toggle_hud_compact=self._on_hud_compact_toggled,
             on_reset_hud_pos=self._hud.reset_position,
             on_app_settings_changed=self._on_settings_guard_changed,
+            on_open_bug_report=self._open_bug_report,
         )
 
         for key, widget in [
@@ -348,6 +364,7 @@ class AppWindow(QMainWindow):
             ("ritual", self._ritual_page),
             ("craft", self._craft_page),
             ("waystone", self._waystone_page),
+            ("stash_sorter", self._stash_sorter_page),
             ("controllers", self._controller_page),
             ("settings", self._settings_page),
         ]:
@@ -480,8 +497,8 @@ class AppWindow(QMainWindow):
             ),
             (
                 "macros",
-                "🎬  巨集中心 v2",
-                "支援雙軌錄製、時間軸編輯與 5 種觸發模式（單次／循環／按住／定時／主控連動）\n"
+                "🎬  巨集中心 v3",
+                "清爽 2 欄巨集槽管理＋彈出式雙軌時間軸工作台，支援 5 種觸發模式與跟隨協同策略\n"
                 "注意：隨時可按 F12 急停所有巨集",
             ),
             (
@@ -501,6 +518,12 @@ class AppWindow(QMainWindow):
                 "🗺  換界石分類 Beta",
                 "5 階段全自動換界石流水線：地圖倉取未腐化 T15 → 通貨倉 Shift 連點滿 6 詞（高級開預兆＋混沌×1）→ 瓦爾 → 評分 → Ctrl+Shift 分頁放 WayStones 資料夾\n"
                 "注意：請先將倉庫右側頁籤清單釘選鎖定（🔒）並確認點位校準",
+            ),
+            (
+                "stash_sorter",
+                "📦  倉庫分類 Beta",
+                "自動清點 Temp1（24×24 / 12×12）並依自訂優先規則表批次分類搬運至 Temp3～Temp6（可自由新增更多頁）\n"
+                "注意：開跑前自動鎖定保護背包原有物品（如第 0 欄通貨），建議先開 Dry-Run 預覽再實戰搬運",
             ),
             (
                 "controllers",
@@ -546,11 +569,20 @@ class AppWindow(QMainWindow):
         memo_btn.clicked.connect(self._open_season_memo)
         lay.addWidget(memo_btn)
 
-        restart_btn = QPushButton("↻ 重啟程式")
+        util_row = QHBoxLayout()
+        util_row.setSpacing(6)
+        bug_btn = QPushButton("🐛 回報")
+        set_button_variant(bug_btn, "ghost")
+        bug_btn.setToolTip("一鍵打包去敏診斷檔 (.zip)、複製摘要或前往 GitHub 回報 Bug")
+        bug_btn.clicked.connect(self._open_bug_report)
+        util_row.addWidget(bug_btn, 1)
+
+        restart_btn = QPushButton("↻ 重啟")
         set_button_variant(restart_btn, "ghost")
         restart_btn.setToolTip("立即關閉並重新啟動程式以套用最新程式碼改動（自動回到目前分頁）")
         restart_btn.clicked.connect(self._restart_application)
-        lay.addWidget(restart_btn)
+        util_row.addWidget(restart_btn, 1)
+        lay.addLayout(util_row)
 
         return rail
 
@@ -580,6 +612,48 @@ class AppWindow(QMainWindow):
             parent=self,
         )
         dlg.exec()
+
+    def _open_bug_report(
+        self,
+        *,
+        crash_file: Path | None = None,
+        crash_excerpt: str = "",
+    ) -> None:
+        app_cfg = self._profiles.get_app_settings()
+        kw = str(app_cfg.get("game_window_keyword", "Path of Exile") or "Path of Exile")
+        dlg = BugReportDialog(
+            active_page=self._current_page_key,
+            sim_running=self._is_running,
+            profile_path=self._profiles.path,
+            game_window_keyword=kw,
+            capture_screenshot_fn=lambda: capture_widget_png(self),
+            crash_file=crash_file,
+            crash_excerpt=crash_excerpt,
+            parent=self,
+        )
+        dlg.exec()
+
+    def notify_unhandled_crash(self, crash_path: Path, full_text: str) -> None:
+        """由全域崩潰鉤子呼叫（可能來自背景執行緒）：安全派發至主執行緒彈出回報提示（附 10 秒防洗頻節流）。"""
+        now = time.monotonic()
+        if now - self._last_crash_dialog_ts < 10.0:
+            return
+        self._last_crash_dialog_ts = now
+        self._dispatcher.post(
+            lambda p=crash_path, txt=full_text: self._show_crash_prompt(p, txt)
+        )
+
+    def _show_crash_prompt(self, crash_path: Path, full_text: str) -> None:
+        ans = QMessageBox.critical(
+            self,
+            "程式發生未預期例外",
+            f"偵測到未捕捉的例外錯誤，詳細堆疊已自動儲存至：\n{crash_path}\n\n"
+            "是否立即開啟「問題回報與診斷打包」視窗以便匯出診斷包或提交回報？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._open_bug_report(crash_file=crash_path, crash_excerpt=full_text)
 
     # ── 模擬啟停生命週期 ──────────────────────────────────────────────
 
@@ -669,6 +743,10 @@ class AppWindow(QMainWindow):
         self._focus_timer.stop()
         self._stats_timer.stop()
         self._focus_paused = False
+        if self._exclusive_bot_active:
+            self._ritual_page.stop_bot()
+            self._stash_sorter_page.stop_bot()
+            self._on_exclusive_automation_changed(False)
         self._controller_page.force_cancel_capture()
         if self._macro_recorder.is_recording:
             self._on_stop_macro_record()
@@ -692,6 +770,7 @@ class AppWindow(QMainWindow):
             self._mapper.set_physical_output_override(None)
             self._mapper.stop()
             self._mapper = None
+        self._physical_listener = None
         if self._manager is not None:
             for i in range(CONTROLLER_COUNT):
                 try:
@@ -736,6 +815,10 @@ class AppWindow(QMainWindow):
     def _on_select_macro_slot(self, slot: MacroSlotCard) -> None:
         if slot in self._macro_slots:
             self._macro_page.select_slot_in_studio(slot, self._macro_slots)
+
+    def _on_open_macro_editor_for_slot(self, slot: MacroSlotCard) -> None:
+        if slot in self._macro_slots:
+            self._macro_page.open_editor_for_slot(slot, self._macro_slots)
 
     def _on_macro_script_saved(self, saved_path: str) -> None:
         """雙軌工作台存檔後，自動綁定空槽並熱重載所有指向同一檔案的巨集槽位。"""
@@ -820,7 +903,7 @@ class AppWindow(QMainWindow):
         if self._macro_recorder.is_recording:
             self._macro_recorder.on_physical_button(event.code, event.value)
         # 3. 通知處於「連動觸發（主控開打）」的巨集槽（同步按下與放開狀態，支援「按住XX時」）
-        if event.value in (0, 1):
+        if event.value in (0, 1) and not self._exclusive_bot_active:
             vbtn = self._resolve_phys_button_for_recorder(event.code)
             if vbtn:
                 is_down = event.value == 1
@@ -848,7 +931,7 @@ class AppWindow(QMainWindow):
         rt = int(state.right_trigger)
         if not self._combat_lt_down and lt >= 128:
             self._combat_lt_down = True
-            if not self._focus_paused:
+            if not self._focus_paused and not self._exclusive_bot_active:
                 for slot in self._macro_slots:
                     slot.notify_active_input("LT", pressed=True)
                 self._maybe_trigger_coop_dodge("LT")
@@ -859,7 +942,7 @@ class AppWindow(QMainWindow):
 
         if not self._combat_rt_down and rt >= 128:
             self._combat_rt_down = True
-            if not self._focus_paused:
+            if not self._focus_paused and not self._exclusive_bot_active:
                 for slot in self._macro_slots:
                     slot.notify_active_input("RT", pressed=True)
                 self._maybe_trigger_coop_dodge("RT")
@@ -870,6 +953,53 @@ class AppWindow(QMainWindow):
 
         if self._mapper is not None:
             self._mapper.on_physical_analog(state)
+
+    def _on_exclusive_automation_changed(self, active: bool) -> None:
+        """
+        祭祀等獨佔型自動化啟動／結束時，統一暫停／恢復所有其他背景功能（絕不砍掉自動跟隨執行緒）：
+          - 自動跟隨：零延遲外部暫停（pause_for_macro / resume_after_macro）
+          - 執行中巨集：暫停全部運行中巨集並於結束後自動恢復，同時鎖定主控開打連動與雙人同步閃避
+          - 智慧保命監控：外部暫停（set_external_pause）避免喝水／防禦搶按手把
+          - 實體手把透傳（InputMapper）：釋放殘留按鍵、暫停透傳並重置雙虛擬手把，防止搖桿微飄移干擾游標
+        """
+        if active:
+            if self._exclusive_bot_active:
+                return
+            self._exclusive_bot_active = True
+            self._follow_page.pause_for_macro("__ritual_exclusive__")
+            self._survival_page.set_external_pause(True)
+
+            self._exclusive_paused_macros = []
+            for slot in self._macro_slots:
+                eng = getattr(slot, "_engine", None)
+                if eng is not None and eng.is_running and not eng.is_paused:
+                    eng.pause()
+                    self._exclusive_paused_macros.append(slot)
+
+            if self._mapper is not None:
+                self._exclusive_mapper_was_paused = bool(self._mapper.paused)
+                self._mapper.flush_physical_held_state()
+                self._mapper.paused = True
+            if self._manager is not None:
+                for i in range(CONTROLLER_COUNT):
+                    try:
+                        self._manager.reset_all(i)
+                    except Exception:
+                        pass
+        else:
+            if not self._exclusive_bot_active:
+                return
+            self._exclusive_bot_active = False
+            if self._mapper is not None:
+                self._mapper.paused = self._exclusive_mapper_was_paused
+            for slot in self._exclusive_paused_macros:
+                eng = getattr(slot, "_engine", None)
+                if eng is not None and eng.is_running and eng.is_paused:
+                    eng.resume()
+            self._exclusive_paused_macros.clear()
+            self._survival_page.set_external_pause(self._focus_paused)
+            self._follow_page.resume_after_macro("__ritual_exclusive__")
+        self._sync_all_status_views(force_full=True)
 
     # ── 綁定與熱鍵 ────────────────────────────────────────────────────
 
@@ -1149,6 +1279,7 @@ class AppWindow(QMainWindow):
         self._ritual_page.stop_bot()
         self._craft_page.stop_bot()
         self._waystone_page.stop_bot()
+        self._stash_sorter_page.stop_bot()
         any_running = any(s.is_running for s in self._macro_slots)
         for slot in self._macro_slots:
             slot.stop(play_sound=False)
@@ -1197,15 +1328,15 @@ class AppWindow(QMainWindow):
             on_macro_cycle_end=self._on_macro_cycle_end,
             on_edit_script=self._macro_page.open_script_in_editor,
             on_select_slot=self._on_select_macro_slot,
+            on_open_editor=self._on_open_macro_editor_for_slot,
             on_status_changed=self._sync_all_status_views,
         )
         card.on_hotkey_changed = lambda k, s=card: self._on_slot_hotkey_changed(s, k)
         card.on_script_path_changed = lambda p, s=card: self._on_slot_script_changed(s, p)
         card.on_target_changed = lambda tgt, s=card: self._on_slot_target_changed(s, tgt)
 
-        lay = self._macro_page.slots_layout
-        lay.insertWidget(lay.count() - 1, card)
         self._macro_slots.append(card)
+        self._macro_page.rebuild_slot_grid(self._macro_slots)
 
         saved_hk = self._profiles.get_macro_hotkeys().get(f"slot_{idx}")
         if saved_hk:
@@ -1243,6 +1374,7 @@ class AppWindow(QMainWindow):
         slot.hide()
         slot.setParent(None)
         slot.deleteLater()
+        self._macro_page.rebuild_slot_grid(self._macro_slots)
 
         new_hk = {
             k: v
@@ -1387,6 +1519,7 @@ class AppWindow(QMainWindow):
         self._ritual_page.reload_ui_from_profile()
         self._craft_page.reload_ui_from_profile()
         self._waystone_page.reload_ui_from_profile()
+        self._stash_sorter_page.reload_ui_from_profile()
         saved_hk = self._profiles.get_macro_hotkeys()
         self._global_stop_hotkey = (
             normalize_hotkey_spec(str(saved_hk.get("global_stop", ""))) or None
@@ -1419,6 +1552,7 @@ class AppWindow(QMainWindow):
             slot.setParent(None)
             slot.deleteLater()
         self._macro_slots.clear()
+        self._macro_page.rebuild_slot_grid(self._macro_slots)
         self._init_macro_slots_from_profile()
 
     # ── 多流派設定檔管理 ──────────────────────────────────────────────
@@ -1544,7 +1678,7 @@ class AppWindow(QMainWindow):
             self._follow_page.pause_for_macro("__focus__")
             self._survival_page.set_external_pause(True)
         else:
-            self._survival_page.set_external_pause(False)
+            self._survival_page.set_external_pause(self._exclusive_bot_active)
             self._follow_page.resume_after_macro("__focus__")
         self._refresh_session_stats_ui()
         self._sync_all_status_views()
@@ -1624,6 +1758,8 @@ class AppWindow(QMainWindow):
         self._craft_page.shutdown_hotkeys()
         self._waystone_page.stop_bot()
         self._waystone_page.shutdown_hotkeys()
+        self._stash_sorter_page.stop_bot()
+        self._stash_sorter_page.shutdown_hotkeys()
         self._follow_page.slot.flush_pending_save()
         self._survival_page.flush_pending_save()
         self._stop_simulation()
@@ -1917,6 +2053,8 @@ class AppWindow(QMainWindow):
         self._craft_page.shutdown_hotkeys()
         self._waystone_page.stop_bot()
         self._waystone_page.shutdown_hotkeys()
+        self._stash_sorter_page.stop_bot()
+        self._stash_sorter_page.shutdown_hotkeys()
         self._follow_page.slot.flush_pending_save()
         self._survival_page.flush_pending_save()
         self._stop_simulation()

@@ -57,7 +57,7 @@ def analyze_globe_in_frame(
     player_index: int,
     origin_x: int = 0,
     origin_y: int = 0,
-    hud_conf_threshold: float = 0.25,
+    hud_conf_threshold: float = 0.32,
 ) -> PlayerVitals:
     """
     從完整 1080p BGR 幀（或局部裁切幀，透過 origin_x/origin_y 指定左上角座標）
@@ -146,6 +146,10 @@ def analyze_globe_in_frame(
     es_pct = ci_es_pct if is_ci_globe else es_arc_pct
     has_es = is_ci_globe or es_arc_pct >= 3.0
 
+    # 防過場／棕黃選單誤判：血、盾、魔同時全空且金線信心未達極高門檻（0.55）時，視為非戰鬥 HUD
+    if life_pct < 0.5 and es_pct < 0.5 and mana_pct < 0.5 and hud_conf < 0.55:
+        return PlayerVitals(100.0, 0.0, 100.0, False, False, False, round(hud_conf, 3))
+
     return PlayerVitals(
         life_pct=round(life_pct, 1),
         es_pct=round(es_pct, 1),
@@ -158,7 +162,7 @@ def analyze_globe_in_frame(
 
 
 def is_game_hud_visible(
-    frame_bgr: np.ndarray, *, hud_conf_threshold: float = 0.25
+    frame_bgr: np.ndarray, *, hud_conf_threshold: float = 0.32
 ) -> bool:
     """
     極速檢查 1080p 畫面是否顯示 POE2 戰鬥 HUD（檢查左下／右下球體中央金線）。

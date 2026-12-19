@@ -271,9 +271,9 @@ class SurvivalMonitor:
                 pass
 
     def _grab_both_vitals(self, sct: mss.mss) -> tuple[PlayerVitals, PlayerVitals]:
-        # 優先複用 SharedFollowVision 的現成正規化幀，零額外截圖開銷
+        # 僅在 SharedFollowVision 實際運行中且影格新鮮（< 1.0s）時複用，避免跟隨停止後讀到凍住的過期舊幀
         sv = self.shared_vision
-        if sv is not None:
+        if sv is not None and sv.is_active and (time.monotonic() - sv.latest_timestamp) < 1.0:
             try:
                 frame, _ = sv.get_latest(timeout=0.05)
                 if frame is not None and frame.shape[0] >= 600 and frame.shape[1] >= 800:
