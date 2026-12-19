@@ -66,12 +66,12 @@ STASH_GRID_SPECS: dict[str, GridSpec] = {
 
 # 預設右側釘選倉庫頁標籤（對應 core.grid_layout.STASH_DROPDOWN_TABS_1080）
 STASH_TAB_LABELS: dict[str, str] = {
-    "temp1": "Temp1（四倍倉）",
-    "temp2": "Temp2（四倍倉）",
-    "temp3": "Temp3（四倍倉）",
-    "temp4": "Temp4（四倍倉）",
-    "temp5": "Temp5（四倍倉）",
-    "temp6": "Temp6（四倍倉）",
+    "temp1": "暫存 Dump（Temp1 四倍倉）",
+    "temp2": "潛力 Check（Temp2 待查價）",
+    "temp3": "底材 Base（Temp3 81+胚）",
+    "temp4": "珠寶 Jewel（Temp4 珠寶）",
+    "temp5": "飾品 Acc（Temp5 飾品）",
+    "temp6": "回收 Scrap（Temp6 拆解）",
     "temp7": "Temp7",
     "currency": "通貨 Currency",
     "waystone_map": "地圖",

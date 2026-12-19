@@ -707,6 +707,7 @@ class ProfileManager:
         "verify_placements": True,
         "use_ocr_tabs": True,
         "enable_health_check": True,
+        "auto_bg_trade_pricing": True,
         "fallback_target_tab": "keep",
         "stash_sorter_hotkey": "",
         "plan_a_params": {},

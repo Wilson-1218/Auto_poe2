@@ -486,6 +486,12 @@ def test_stash_vision_health_check_and_ocr_tab_parsing() -> None:
     # 3. OCR 文字正規化與座標換算（涵蓋中英夾雜空白）
     assert normalize_ocr_tab_key("通 貨 Currency") == "currency"
     assert normalize_ocr_tab_key("TempI") == "temp1"
+    assert normalize_ocr_tab_key("暫 存 Dump") == "temp1"
+    assert normalize_ocr_tab_key("潛 力 Check") == "temp2"
+    assert normalize_ocr_tab_key("。 底 材 Base") == "temp3"
+    assert normalize_ocr_tab_key("。 珠 寶 Jewel") == "temp4"
+    assert normalize_ocr_tab_key("飾 品 Acc") == "temp5"
+    assert normalize_ocr_tab_key("回 收 Scrap") == "temp6"
     assert normalize_ocr_tab_key("Tem p4") == "temp4"
     assert normalize_ocr_tab_key("地 圖") == "waystone_map"
     assert normalize_ocr_tab_key("WaySton es") == "waystone_folder"
@@ -848,6 +854,35 @@ def test_stash_sorter_page_tunable_params_and_catalog_checkbox_selection(tmp_pat
     page._apply_plan_b_5tab_preset()
     assert page._p_temp2_cb.isChecked() is True
     assert any(r.target_tab == "temp2" and r.min_score >= 48 for r in page._rules)
+    assert page._auto_trade_cb.isChecked() is True
+
+    # 測試實戰整理結束後自動啟動背景低速 Trade2 查價（且 Dry-Run 不自動觸發）
+    started_batches: list[int] = []
+    page._trade_queue.start = lambda entries, **_kw: (started_batches.append(len(entries)), True)[1]  # type: ignore[method-assign]
+    cat.replace_tab_entries(
+        "temp2",
+        [
+            CatalogEntry(
+                tab="temp2",
+                col=0,
+                row=0,
+                item_class="項鍊",
+                rarity="rare",
+                name="新神鍊",
+                base_type="蒼藍項鍊",
+                display_title="新神鍊 · 蒼藍項鍊",
+                item_level=82,
+                mods=["+120 最大生命", "+2 全部法術技能等級"],
+            )
+        ],
+    )
+    from automation.stash_sorter_bot import StashSortReport
+
+    page._on_bot_finished(StashSortReport(items_found=1, items_moved=0), was_dry_run=True)
+    assert started_batches == []
+    page._on_bot_finished(StashSortReport(items_found=1, items_moved=1), was_dry_run=False)
+    assert len(started_batches) == 1 and started_batches[0] >= 1
+
     page.shutdown_hotkeys()
     app.processEvents()
 
